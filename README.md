@@ -202,7 +202,7 @@ Run it again to bring the checkout up to date: a fast-forward is applied, and a 
 keeps the old tip on a branch `pr12345-old-<sha>`. Local changes stop the update instead of being
 lost. A PR already merged into its base branch is reviewed against the base commit GitHub reports
 for it, so its own commits show. Explanations and line notes are written in the background unless
-you pass `--no-explain`. So are the call paths of the whole range (not per commit, which would cost one run per commit).
+you pass `--no-explain`. Call paths wait for **Map call paths**.
 The checkout skips Git LFS downloads (ScyllaDB's LFS files are PGO profiles that review does not need).
 
 **Pull** in the header does the same update while prv runs, then serves the range from the new fork
@@ -300,8 +300,7 @@ of the commit for a commit's notes, removed when the run ends. A run on the comm
 with no tracked changes, reads the checkout itself and so sees its submodules.
 
 There is no cost cap by default. Pass `--max-budget-usd` to `prv explain`, `prv callpaths` or `prv new_review`
-to set one. `prv new_review` applies the cap to the explanations and to the call paths separately, so the two
-together can cost twice the cap. `prv callpaths --commits` applies it to each commit's run.
+to set one. `prv new_review` applies it to the explanations. `prv callpaths --commits` applies it to each commit's run.
 
 ## Files
 

@@ -3049,14 +3049,6 @@ class Callpaths(Explainer):
     def load(self):
         return self._read(self.path, check_callpaths_doc)
 
-    def current(self):
-        """True when the stored range paths were mapped on the range's base and head."""
-        try:
-            pr = (self.load() or {}).get("pr")
-            return bool(pr) and (pr.get("base"), pr["rev"]) == (self.repo.base, self.repo.head_sha())
-        except (GitError, OSError, ValueError):
-            return False  # a bad file is replaced by the next run
-
     def _store(self, key, entry):
         with self.lock:  # one writer in this process; a load-modify-save from two threads would lose one
             try:
@@ -3105,12 +3097,12 @@ class Callpaths(Explainer):
         self._store(pid, entry)
         return entry
 
-    def start(self, model=CALLPATHS_MODEL, commit=None, blocked=None, budget=None):
+    def start(self, model=CALLPATHS_MODEL, commit=None, blocked=None):
         """commit: a commit view's sha, or None for the range. Returns as Explainer.start()."""
         job = {"running": True, "kind": "commit" if commit else "pr", "commit": commit, "model": model,
                "tools": [], "tool_count": 0, "error": None, "cost": None, "created": None}
-        return self._launch(job, blocked, lambda on_tool: self.generate_commit(commit, model, budget, on_tool)
-                            if commit else self.generate(model, budget, on_tool))
+        return self._launch(job, blocked, lambda on_tool: self.generate_commit(commit, model, None, on_tool)
+                            if commit else self.generate(model, None, on_tool))
 
     def for_view(self, view):
         """The range's call paths in "all", a commit's in its view, placed on the view's diff."""
@@ -5071,10 +5063,10 @@ def new_review_main(argv):
                          f"seconds (default: \"reference\" in {config_path()}; without one, clone from GitHub)")
     ap.add_argument("--upstream-url", help="fetch URL for `upstream` (default: the GitHub repository)")
     ap.add_argument("--no-explain", action="store_true",
-                    help="do not write explanations, line notes and the range's call paths")
+                    help="do not write explanations and line notes")
     ap.add_argument("--model", default=MODELS[0], choices=MODELS, help="for explanations (default: %(default)s)")
     ap.add_argument("--max-budget-usd", type=float,
-                    help="stop claude past this cost, for the explanations and the call paths each (default: no limit)")
+                    help="stop claude past this cost, for the explanations (default: no limit)")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int)
     ap.add_argument("--open", action="store_true")
@@ -5233,9 +5225,9 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
         if github:
             github.start()
         if explain:
+            # Call paths wait for Map call paths: a run costs money and may fail with an error banner,
+            # and not every review opens the card.
             explainer.start(*auto_explain, kind="prepare")
-            if not callpaths.current():  # the range only: per commit multiplies the cost
-                callpaths.start(CALLPATHS_MODEL, budget=auto_explain[1])
         if args.open:
             threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
         httpd.serve_forever()

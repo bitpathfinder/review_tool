@@ -1474,6 +1474,36 @@ class NewReviewTest(unittest.TestCase):
         self.assertIn("open http://127.0.0.1:", lines[1], err)
         self.assertIn("no commits in the range, so no explanations are written", lines[2])
 
+    def test_new_review_leaves_call_paths_to_the_button(self):
+        # A failed call paths run showed an error before the reviewer asked for call paths.
+        env = dict(os.environ, PATH=os.path.dirname(self.gh) + os.pathsep + os.environ["PATH"])
+        p = subprocess.Popen([sys.executable, prv.__file__, "new_review", "7", "--repo", "o/r", "--reference",
+                              self.reference, "--upstream-url", self.up, "--claude", "/bin/false",
+                              "--host", "127.0.0.1", "--port", "0"], cwd=self.parent, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        watchdog = threading.Timer(60, p.kill)
+        watchdog.start()
+        line, got, ex = "", None, None
+        try:
+            line = [p.stdout.readline() for _ in range(2)][1]
+            if "open http://" in line:
+                url, tok = line.split("open ", 1)[1].strip().split("/?t=")
+                # serve_forever() answers only after the startup jobs were started.
+                get = lambda path: json.loads(urllib.request.urlopen(
+                    urllib.request.Request(url + path, headers={"X-Prv-Token": tok}), timeout=30).read())
+                got, ex = get("/api/callpaths?view=all"), get("/api/explain?view=all")
+        finally:
+            watchdog.cancel()
+            p.terminate()
+            try:
+                err = p.communicate(timeout=10)[1]
+            except subprocess.TimeoutExpired:
+                p.kill()
+                err = p.communicate()[1]
+        self.assertIn("open http://", line, err)
+        self.assertIsNotNone(ex["job"])  # the explanations still start
+        self.assertIsNone(got["job"])
+
     def new_review_cmd(self):
         """`prv new_review 7` serving on a random local port, and the env with the fake gh."""
         cmd = [sys.executable, prv.__file__, "new_review", "7", "--repo", "o/r", "--reference", self.reference,
@@ -4719,7 +4749,6 @@ class ServerTest(unittest.TestCase):
         d = x["doc"]
         head = self.git("rev-parse", "HEAD")
         self.assertEqual((d["summary"], d["model"], d["cost"], d["rev"], d["current"]), ("CP range", "sonnet", 0.25, head, True))
-        self.assertTrue(self.cp.current())  # prv new_review does not map the same range again
         p1, p2 = d["paths"]  # a stack without frames is dropped
         self.assertEqual((p1["title"], p1["anchor"], p1["end"], p1["stale"]),
                          ("P1", {"path": "a.txt", "side": "old", "line": 2}, {"side": "new", "line": 2}, False))
@@ -4751,7 +4780,6 @@ class ServerTest(unittest.TestCase):
         d = self.callpaths()["doc"]
         self.assertEqual((d["current"], [(p["anchor"], p["stale"]) for p in d["paths"]]),
                          (False, [(None, True), (None, False)]))
-        self.assertFalse(self.cp.current())
         self.assertEqual(self.callpaths("wt")["doc"], None)
 
     def test_callpaths_and_review_read_the_commit_they_are_about(self):
