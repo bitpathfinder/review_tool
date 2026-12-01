@@ -828,11 +828,21 @@ class GitHubTest(unittest.TestCase):
                          [{"path": "a.txt", "side": "new", "line": 6}, {"path": "a.txt", "side": "new", "line": 4}])
         far = {**v["threads"][0], "line": 6 + prv.SINCE_NEAR + 1, "original_line": 6 + prv.SINCE_NEAR + 1}
         self.assertIsNone(prv.place_on_diff(far, self.repo.diff(self.git_head())["files"], near=True))
+        # A comment written on this commit: line is the head's number, original_line the commit's.
+        own = {**far, "original_line": 6, "original_commit": self.git_head()}
+        files = self.repo.diff(self.git_head())["files"]
+        self.assertEqual(prv.place_on_diff(own, files, near=self.git_head()), {"path": "a.txt", "side": "new", "line": 6})
+        self.assertIsNone(prv.place_on_diff(own, files, near="f" * 40))
         self.assertIsNotNone(prv.place_on_diff(far, self.repo.diff("all")["files"]))
         # A thread on an added "line 4" is not the commit's context line with that text.
         self.assertEqual(v["threads"][2]["hunk"].rsplit("\n", 1)[-1], " line 4")
         added = {**v["threads"][2], "hunk": v["threads"][2]["hunk"].rsplit("\n", 1)[0] + "\n+line 4"}
         self.assertIsNone(prv.place_on_diff(added, self.repo.diff(self.git_head())["files"], near=True))
+        # Unless it was written on this commit: its hunk is the PR's diff up to the commit, where a line an
+        # earlier commit added is "+", and original_line is exact.
+        mine = {**added, "side": "RIGHT", "line": 30, "original_line": 4, "original_commit": self.git_head()}
+        self.assertEqual(prv.place_on_diff(mine, files, near=self.git_head()), {"path": "a.txt", "side": "new", "line": 4})
+        self.assertIsNone(prv.place_on_diff({**mine, "original_line": 5}, files, near=self.git_head()))
         self.assertFalse(gh.fetching)
         # The cache serves the next start before its first fetch.
         self.assertEqual(prv.GitHub(self.repo, self.gh).for_view("all")["pr"]["number"], 55)
@@ -915,7 +925,7 @@ class GitHubTest(unittest.TestCase):
         self.assertEqual(reply, {"path": "repos/scylla/db/pulls/55/comments/1/replies", "body": {"body": "a reply"}})
         self.assertEqual(gh.drafts(), [])
 
-    def test_comment_written_in_a_commit_goes_on_the_heads_lines(self):
+    def test_comment_written_in_a_commit_goes_on_that_commit(self):
         g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=self.root,
                                       check=True, capture_output=True)
         lines = lambda *ls: "".join(f"{l}\n" for l in ls)
@@ -931,27 +941,83 @@ class GitHubTest(unittest.TestCase):
         gh = self.review_pr(head, **{"POST repos/scylla/db/pulls/55/reviews": {"html_url": "https://github.com/r"}})
         at = lambda view, side, line, end=None: {"view": view, "path": "a.txt", "start": {"side": side, "line": line},
                                                  "end": {"side": side, "line": end or line}, "head": head}
+        # GitHub numbers a review of c1 by the PR's diff up to c1: c1's own line numbers.
         d = gh.save_draft("on c1", at(c1, "new", 6))  # "new five": line 8 at the head
-        self.assertEqual((d["start"], d["end"], d["commit"], d["cstart"]),
-                         ({"side": "new", "line": 8}, {"side": "new", "line": 8}, c1, {"side": "new", "line": 6}))
+        self.assertEqual((d["start"], d["end"], d["commit"], d["on"], d["cstart"], d["shown"]),
+                         ({"side": "new", "line": 6}, {"side": "new", "line": 6}, c1, c1, {"side": "new", "line": 6},
+                          {"path": "a.txt", "start": {"side": "new", "line": 8}, "end": {"side": "new", "line": 8}}))
+        # A later commit changes "new six" (and, in a range, the line between its ends): GitHub still takes
+        # the comment on c1, and "All changes" has no place to show it.
+        for line in (7, (6, 8)):
+            d = gh.save_draft("changed later", at(c1, "new", *(line if isinstance(line, tuple) else (line,))))
+            self.assertEqual((d["start"]["line"], d["on"], "shown" in d), ((line if isinstance(line, tuple) else (line,))[0], c1, False))
+            gh.delete_draft(d["id"])
         # A removed line is numbered as the base has it: line 8 is line 10 in c1.
         self.assertEqual(gh.save_draft("on c2", at(head, "old", 10))["start"], {"side": "old", "line": 8})
-        for view, side, line, why in ((c1, "new", 7, "a later commit"), (c1, "new", 10, "a later commit"),
-                                      (head, "old", 7, "an earlier commit"), (self.repo.base, "new", 1, "not in the PR"),
-                                      # Its ends are unchanged, but a later commit changes "new six" between them.
-                                      (c1, "new", (6, 8), "a later commit")):
+        for view, side, line, why in ((head, "old", 7, "an earlier commit"), (self.repo.base, "new", 1, "not in the PR"),
+                                      # Line 1 is outside the hunks of the PR's diff up to c1.
+                                      (c1, "new", 1, "one hunk")):
             with self.assertRaises(prv.ChangeError, msg=(view, line)) as cm:
-                gh.save_draft("x", at(view, side, *(line if isinstance(line, tuple) else (line,))))
+                gh.save_draft("x", at(view, side, line))
             self.assertIn(why, str(cm.exception))
-        # Lines 8 and 9 of c1, "line 6" and "line 7", are unchanged at the head.
-        r = gh.save_draft("x", at(c1, "new", 8, 9))
-        self.assertEqual((r["start"], r["end"]), ({"side": "new", "line": 10}, {"side": "new", "line": 11}))
-        gh.delete_draft(r["id"])
         self.assertEqual(len(prv.GitHub(self.repo, self.gh).drafts()), 2)  # the commit fields pass the load check
+        # An older draft has the head's lines and no "on": it goes in the head's review, as it did.
+        with gh.dlock:
+            gh._drafts.append({"id": "old1", "created": 1.0, "body": "older draft", "path": "a.txt", "head": head,
+                               "start": {"side": "new", "line": 10}, "end": {"side": "new", "line": 10},
+                               "commit": c1, "cstart": {"side": "new", "line": 8}, "cend": {"side": "new", "line": 8}})
+            gh._save_drafts_locked()
+        self.assertEqual(len(prv.GitHub(self.repo, self.gh).drafts()), 3)
         gh.submit("COMMENT", "")
-        self.assertEqual(self.posts()[0]["body"]["comments"], [
-            {"path": "a.txt", "body": "on c1", "line": 8, "side": "RIGHT"},
-            {"path": "a.txt", "body": "on c2", "line": 8, "side": "LEFT"}])
+        # The head's review first, then c1's own Comment review.
+        self.assertEqual([p["body"] for p in self.posts()], [
+            {"commit_id": head, "event": "COMMENT", "body": "", "comments": [
+                {"path": "a.txt", "body": "on c2", "line": 8, "side": "LEFT"},
+                {"path": "a.txt", "body": "older draft", "line": 10, "side": "RIGHT"}]},
+            {"commit_id": c1, "event": "COMMENT", "body": "", "comments": [
+                {"path": "a.txt", "body": "on c1", "line": 6, "side": "RIGHT"}]}])
+        self.assertEqual(gh.drafts(), [])
+
+    def test_comments_on_older_commits_post_apart(self):
+        g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=self.root,
+                                      check=True, capture_output=True)
+        c1 = self.git_head()
+        with open(os.path.join(self.root, "a.txt"), "a") as fh:
+            fh.write("tail\n")
+        g("commit", "-qam", "c2")
+        c2 = self.git_head()
+        with open(os.path.join(self.root, "b.txt"), "w") as fh:
+            fh.write("b\n")
+        g("add", "b.txt"); g("commit", "-qm", "c3")
+        head = self.git_head()
+        gh = self.review_pr(head)
+        at = lambda view, line: {"view": view, "path": "a.txt", "start": {"side": "new", "line": line},
+                                 "end": {"side": "new", "line": line}, "head": head}
+        gh.save_draft("on c2", at(c2, 12))
+        gh.save_draft("on c1", at(c1, 6))
+        # Request changes needs something on the head's review; comments on older commits do not count.
+        with self.assertRaises(prv.ChangeError) as cm:
+            gh.submit("REQUEST_CHANGES", " ")
+        self.assertIn("needs a summary", str(cm.exception))
+        # Only older-commit comments: no head review; c1's posts before c2's. A refused commit keeps its draft.
+        calls = []
+
+        def post(gh_, path, cwd, data):
+            calls.append(data["commit_id"])
+            if data["commit_id"] == c1:
+                raise OSError("HTTP 422")
+            return {"html_url": "https://github.com/r2"}
+        with mock.patch.object(prv, "gh_post", side_effect=post):
+            r = gh.submit("COMMENT", "")
+        self.assertEqual(calls, [c1, c2])
+        self.assertEqual((r["review"], len(r["errors"])), ("https://github.com/r2", 1))
+        self.assertIn(c1[:10], r["errors"][0])
+        self.assertEqual([d["body"] for d in gh.drafts()], ["on c1"])
+        # Every review refused: nothing was posted, an error.
+        with mock.patch.object(prv, "gh_post", side_effect=OSError("HTTP 422")):
+            with self.assertRaises(prv.ChangeError):
+                gh.submit("COMMENT", "")
+        self.assertEqual(len(gh.drafts()), 1)
 
     def test_comment_written_in_a_commit_follows_renames(self):
         g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=self.root,
@@ -970,17 +1036,17 @@ class GitHubTest(unittest.TestCase):
         gh = self.review_pr(head, **{"POST repos/scylla/db/pulls/55/reviews": {"html_url": "https://github.com/r"}})
         at = lambda side, line: {"view": c, "path": "b.txt", "start": {"side": side, "line": line},
                                  "end": {"side": side, "line": line}, "head": head}
-        # The base names the file a.txt, where the removed line is line 8; the head names it c.txt.
+        # c names the file b.txt; the base names it a.txt, where the removed line is line 8; the head names it c.txt.
         d = gh.save_draft("removed", at("old", 9))
-        self.assertEqual((d["path"], d["start"], d["cpath"], d["cstart"]),
-                         ("c.txt", {"side": "old", "line": 8}, "b.txt", {"side": "old", "line": 9}))
+        self.assertEqual((d["path"], d["start"], d["cstart"], d["shown"]["path"], d["shown"]["start"]),
+                         ("b.txt", {"side": "old", "line": 8}, {"side": "old", "line": 9}, "c.txt", {"side": "old", "line": 8}))
         d = gh.save_draft("kept", at("new", 6))
-        self.assertEqual((d["path"], d["start"], d["cpath"]), ("c.txt", {"side": "new", "line": 6}, "b.txt"))
-        self.assertEqual(len(prv.GitHub(self.repo, self.gh).drafts()), 2)  # cpath passes the load check
+        self.assertEqual((d["path"], d["start"], d["shown"]["path"]), ("b.txt", {"side": "new", "line": 6}, "c.txt"))
+        self.assertEqual(len(prv.GitHub(self.repo, self.gh).drafts()), 2)
         gh.submit("COMMENT", "")
-        self.assertEqual(self.posts()[0]["body"]["comments"], [
-            {"path": "c.txt", "body": "removed", "line": 8, "side": "LEFT"},
-            {"path": "c.txt", "body": "kept", "line": 6, "side": "RIGHT"}])
+        self.assertEqual(self.posts()[0]["body"], {"commit_id": c, "event": "COMMENT", "body": "", "comments": [
+            {"path": "b.txt", "body": "removed", "line": 8, "side": "LEFT"},
+            {"path": "b.txt", "body": "kept", "line": 6, "side": "RIGHT"}]})
 
     def test_commit_lines_map_through_a_path_that_reads_as_a_glob(self):
         # The pathspec "p[1].txt" as a glob matches p1.txt too; its two new top lines must not shift p[1].txt.

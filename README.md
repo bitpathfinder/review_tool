@@ -243,19 +243,23 @@ and press **Save to review**, or press **Reply** under a GitHub thread. The ques
 mode per browser. prv
 saves the text as a pending comment in `<git-dir>/prv/github-drafts.json` and shows it under its line,
 with edit and delete. **Review** in the header lists the pending comments and posts them, with an
-optional summary, as one GitHub review:
+optional summary, as a GitHub review:
 Comment, Approve or Request changes. Replies go to their threads in the same step. prv asks before it
 posts. A comment or reply that GitHub refuses stays pending. A comment goes on lines of one hunk of the
 PR's diff, as GitHub requires, so lines that only "Whole file" or the unfold buttons show take none.
 
-A review goes to one commit, the PR head. A comment written in a commit's view goes on the same lines of
-code at the head: added and unchanged lines as the head numbers them, removed lines as the base does. It
-shows in that commit's view and in "All changes". Lines that a later commit changes, and removed lines that an earlier
-commit of the PR added, have no place in the head's diff; prv refuses them. **GitHub comment** is
-disabled while the reviewed head is not the PR's head on GitHub.
+A comment written in a commit's view goes on that commit, as in GitHub's commit-by-commit review. It
+shows in that commit's view, and in "All changes" unless a later commit changes its lines; GitHub then marks
+it outdated. A GitHub review goes to one commit, so the head's review carries the summary and the event,
+and each older commit written on gets a Comment review of its own, posted after the head's. When GitHub
+refuses one commit's review, its comments stay pending and the other commits still post. Request changes
+needs a summary or a comment on the head; comments on older commits do not count. GitHub numbers
+a commit's lines in the PR's diff up to that commit, which has no removed lines that an earlier commit of
+the PR added; prv refuses comments on them. **GitHub comment** is disabled while the reviewed head is not
+the PR's head on GitHub.
 
 Review is refused when HEAD is not the PR head GitHub reports, or when a pending line comment was written
-on an older head, since GitHub places a comment by its line number in the PR head. Pull, or delete the
+on an older head, since GitHub places a comment by its line number. Pull, or delete the
 stale comment and write it again.
 
 ## Claude sessions

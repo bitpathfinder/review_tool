@@ -506,6 +506,10 @@ class Repo:
             message = git(self.root, "show", "-s", "--format=%an <%ae>, %ad%n%n%B", view)
         return {"view": view, "message": message, "files": parse_diff(text)}
 
+    def diff_from_base(self, commit):
+        """Files of the PR's diff up to commit, the diff GitHub numbers a review of commit by."""
+        return parse_diff(git(self.root, "diff", *self.DIFF_OPTS, self.base, commit, "--"))
+
     def _since_diff(self, old, opts, pre, tail):
         """The old tip's changes replayed onto the base, against head: what the author changed
         since old, without the base's own changes. Conflicted files are left out."""
@@ -3643,7 +3647,8 @@ def gh_threads(comments):
     for c in sorted(comments, key=lambda c: c["created"]):
         t = roots.get(c["reply_to"]) if c["reply_to"] else None
         if t is None:
-            t = roots[c["id"]] = {**{k: c[k] for k in ("id", "path", "side", "line", "original_line", "hunk")},
+            t = roots[c["id"]] = {**{k: c.get(k) for k in ("id", "path", "side", "line", "original_line", "hunk",
+                                                           "original_commit")},
                                   "comments": []}
             out.append(t)
         t["comments"].append({k: c[k] for k in ("user", "body", "created", "url")})
@@ -3655,7 +3660,8 @@ def place_on_diff(t, files, since=False, near=False):
     the PR head on GitHub, so the commented line's text (the last line of diff_hunk) decides.
     since: a since view, where a commented line that the author changed is a removed line.
     near: only a line within SINCE_NEAR of GitHub's, as in a since view, and of the same kind (added,
-    removed or context); for a commit view."""
+    removed or context); for a commit view, the commit's sha. A right-side comment written on that commit
+    is on its original_line, which the commit numbers; line is the head's number."""
     if since and t["side"] == "LEFT":
         return None  # a base line; the old side of a since view holds the old tip's lines
     want = t["hunk"].rstrip("\n").rsplit("\n", 1)[-1]
@@ -3663,6 +3669,11 @@ def place_on_diff(t, files, since=False, near=False):
         return None
     old = t["side"] == "LEFT"
     num = t["line"] or t["original_line"] or 0
+    # Written on this commit: original_line is exact. Its diff_hunk is the PR's diff up to the commit, where a
+    # line that an earlier commit added is "+" while this commit's view shows it as context.
+    own = bool(near and not old and t.get("original_commit") == near and t["original_line"])
+    if own:
+        num = t["original_line"]
     best = None
     for f in files:
         if file_path(f) != t["path"]:
@@ -3672,7 +3683,7 @@ def place_on_diff(t, files, since=False, near=False):
                 if ln["s"] != want[1:]:
                     continue
                 # A commit shows a later commit's added line as context: only the same kind of line is it.
-                if near and ln["t"] != want[0]:
+                if near and not own and ln["t"] != want[0]:
                     continue
                 if ln["t"] == "-" and (old or since):
                     cand, at = {"side": "old", "line": ln["o"]}, ln["o"]
@@ -3684,7 +3695,7 @@ def place_on_diff(t, files, since=False, near=False):
                     continue
                 # A since view leaves unchanged lines out, so a far match is another line with the
                 # same text, such as a "return 0;".
-                if (since or near) and abs(at - num) > SINCE_NEAR:
+                if (since or near) and abs(at - num) > (0 if own else SINCE_NEAR):
                     continue
                 if best is None or abs(at - num) < best[0]:
                     best = (abs(at - num), cand)
@@ -3725,12 +3736,19 @@ def check_gh_draft(d):
         return False
     if "reply_to" in d:
         return type(d["reply_to"]) is int
-    # commit, cstart and cend: a comment written in a commit's view, on these lines of the commit;
-    # cpath: the file's path there when a later commit renames it.
+    # commit, cstart and cend: a comment written in a commit's view, on these lines of the commit. on: the
+    # commit the review goes to (else the head), and path, start and end are its lines there; shown: the
+    # lines at the head, for "All changes". cpath: an older draft's path in the commit, posted on the head.
+    shown = d.get("shown")
+    if ("on" in d or "shown" in d) and "commit" not in d:
+        return False
     return (isinstance(d.get("path"), str) and pos(d.get("start")) and pos(d.get("end")) and isinstance(d.get("head"), str)
             and ("commit" not in d or (isinstance(d["commit"], str) and re.fullmatch(r"[0-9a-f]{40}", d["commit"])
                                        and pos(d.get("cstart")) and pos(d.get("cend"))
-                                       and isinstance(d.get("cpath", ""), str))))
+                                       and isinstance(d.get("cpath", ""), str)
+                                       and d.get("on", d["commit"]) == d["commit"]
+                                       and (shown is None or (isinstance(shown, dict) and isinstance(shown.get("path"), str)
+                                                              and pos(shown.get("start")) and pos(shown.get("end")))))))
 
 
 def renamed(root, a, b, path):
@@ -3775,36 +3793,35 @@ def map_lines(root, a, b, path, lo, hi, bpath):
     return lo + shift, hi + shift
 
 
-def commit_lines_at_head(repo, commit, path, start, end):
-    """(path, start, end) of lines start and end of path in commit's view, as GitHub takes them: the path and new
-    lines as the PR head has them, removed lines as the base has them. Raises ChangeError when a later commit
-    changes the lines, or an earlier one added the removed lines."""
+def commit_lines(repo, commit, path, start, end, onto):
+    """(path, start, end) of lines start and end of path in commit's view, as GitHub takes them on a review of
+    commit onto: the path and new lines as onto has them, removed lines as the base has them. Raises ChangeError
+    when a commit between commit and onto changes the lines, or an earlier one added the removed lines."""
     if not is_ancestor(repo.root, commit, repo.head) or is_ancestor(repo.root, commit, repo.base):
         raise ChangeError("that commit is not in the PR any more; reload the page", 409)
     f = next((f for f in repo.diff(commit)["files"] if file_path(f) == path), None)
     if f is None:
         raise ChangeError(f"{path} is not in that commit")
-    head = repo.head_sha()
-    hpath = renamed(repo.root, commit, head, path)  # None: a later commit deletes the file
+    opath = path if onto == commit else renamed(repo.root, commit, onto, path)  # None: a later commit deletes it
 
-    def at_head(side, lo, hi):
+    def at(side, lo, hi):
         if side == "new":
-            r = map_lines(repo.root, commit, head, path, lo, hi, hpath)
+            r = (lo, hi) if onto == commit else map_lines(repo.root, commit, onto, path, lo, hi, opath)
             why = "a later commit of the PR changes these lines"
         else:  # removed lines: GitHub's old side is the base
             old = f.get("old_path") or path
             r = map_lines(repo.root, f"{commit}^", repo.base, old, lo, hi, renamed(repo.root, f"{commit}^", repo.base, old))
-            why = "an earlier commit of the PR added these removed lines"
+            why = "an earlier commit of the PR added these removed lines, so GitHub's diff does not have them"
         if r is None:
-            raise ChangeError(f"{why}, so GitHub has no place for the comment; write it in \"All changes\"")
+            raise ChangeError(why)
         return r
     # A range on one side is checked line by line: a later change inside it would put other code under the comment.
     if start["side"] == end["side"]:
-        lo, hi = at_head(start["side"], min(start["line"], end["line"]), max(start["line"], end["line"]))
+        lo, hi = at(start["side"], min(start["line"], end["line"]), max(start["line"], end["line"]))
         a, b = (lo, hi) if start["line"] <= end["line"] else (hi, lo)
     else:
-        a, b = at_head(start["side"], start["line"], start["line"])[0], at_head(end["side"], end["line"], end["line"])[0]
-    return hpath or path, {"side": start["side"], "line": a}, {"side": end["side"], "line": b}
+        a, b = at(start["side"], start["line"], start["line"])[0], at(end["side"], end["line"], end["line"])[0]
+    return opath or path, {"side": start["side"], "line": a}, {"side": end["side"], "line": b}
 
 
 def gh_range(files, path, start, end):
@@ -3893,14 +3910,24 @@ class GitHub:
                     pass
             if (view != "all" and not commit) or not isinstance(anchor.get("path"), str) or not (start and end):
                 raise ChangeError("a GitHub comment goes on lines of \"All changes\" or of a commit")
-            # GitHub numbers lines as the PR head has them: submit() checks that HEAD is still this one.
+            # The lines are numbered from this head's commits: submit() checks that HEAD is still this one.
             if anchor.get("head") != self.repo.head_sha():
                 raise ChangeError("HEAD moved since the page drew these lines; reload the page", 409)
-            path, cstart, cend = anchor["path"], start, end
-            if commit:  # one review goes to one commit, the head: a commit's lines are renumbered as the head has them
-                path, start, end = commit_lines_at_head(self.repo, commit, anchor["path"], start, end)
+            path, cstart, cend, shown = anchor["path"], start, end, None
+            if not commit:
+                files = self.repo.diff("all")["files"]
+            else:
+                # Posted on its own commit, as GitHub's commit-by-commit review does: GitHub numbers the lines
+                # in the PR's diff up to that commit, and marks the comment outdated once a later commit changes them.
+                path, start, end = commit_lines(self.repo, commit, path, start, end, commit)
+                try:  # where "All changes" shows it: the same lines at the head, unless a later commit changes them
+                    hpath, hs, he = commit_lines(self.repo, commit, path, cstart, cend, anchor["head"])
+                    shown = {"path": hpath, "start": hs, "end": he}
+                except ChangeError:
+                    pass
+                files = self.repo.diff_from_base(commit)
             # GitHub refuses the whole review over one line outside its diff, such as a "Whole file" line.
-            span = gh_range(self.repo.diff("all")["files"], path, start, end)
+            span = gh_range(files, path, start, end)
             if not span:
                 raise ChangeError("GitHub takes comments only on lines of one hunk of the PR's diff, "
                                   "and a range that ends on a removed line cannot start on an added one")
@@ -3923,9 +3950,9 @@ class GitHub:
                 d = {"id": uuid.uuid4().hex[:12], "created": time.time(), "body": body, "path": path,
                      "start": start, "end": end, "head": anchor["head"]}
                 if commit:
-                    d.update(commit=commit, cstart=cstart, cend=cend)
-                    if path != anchor["path"]:  # a later commit renames the file
-                        d["cpath"] = anchor["path"]
+                    d.update(commit=commit, cstart=cstart, cend=cend, on=commit)
+                    if shown:
+                        d["shown"] = shown
                 self._drafts.append(d)
             self._save_drafts_locked()
             return dict(d)
@@ -3942,9 +3969,10 @@ class GitHub:
             return True
 
     def submit(self, event, body):
-        """Posts the drafts: the new comments as one review with event and body, then each reply. A posted
-        draft is removed at once, so a failure part way and a retry post nothing twice. Returns
-        {"review": url or None, "replies": n, "errors": [...]}; raises ChangeError when nothing was posted."""
+        """Posts the drafts: the new comments as one review on the head with event and body, those written on an
+        older commit as a Comment review on that commit, then each reply. A posted draft is removed at once, so a
+        failure part way and a retry post nothing twice. Returns {"review": url of the first review posted, or None,
+        "replies": n, "errors": [...]}; raises ChangeError when nothing was posted."""
         if event not in ("COMMENT", "APPROVE", "REQUEST_CHANGES"):
             raise ChangeError("unknown review event")
         if len(body) > MAX_GH_BODY:
@@ -3961,19 +3989,25 @@ class GitHub:
             drafts = self.drafts()
             lines = [d for d in drafts if "path" in d]
             replies = [d for d in drafts if "reply_to" in d]
+            # A review goes to one commit: the head's carries the summary and the event, each older commit
+            # written on gets a Comment review of its own. submit() refuses a local HEAD that is not GitHub's.
+            local = self.repo.head_sha()
+            older = {}
+            for d in lines:
+                if d.get("on") and d["on"] != local:
+                    older.setdefault(d["on"], []).append(d)
             out = {"review": None, "replies": 0, "errors": []}
             review = bool(lines or body.strip() or event != "COMMENT")
             if not review and not replies:
                 raise ChangeError("nothing to post: write a comment or a summary, or pick Approve or Request changes")
             # GitHub refuses an empty Request changes; refused here with a clear message, before anything posts.
-            if event == "REQUEST_CHANGES" and not lines and not body.strip():
-                raise ChangeError("Request changes needs a summary or a line comment")
+            if event == "REQUEST_CHANGES" and not body.strip() and len(lines) == sum(map(len, older.values())):
+                raise ChangeError("Request changes needs a summary or a line comment on the PR's head")
             if review:
                 try:
                     head = self._api(path)["head"]["sha"]
                 except (OSError, ValueError, KeyError, TypeError) as e:
                     raise ChangeError(f"cannot read the PR from GitHub: {e}")
-                local = self.repo.head_sha()
                 if local != head:
                     raise ChangeError(f"HEAD {local[:10]} is not the PR head {head[:10]} on GitHub, so line numbers "
                                       "would not match; pull, or push, first")
@@ -3982,21 +4016,43 @@ class GitHub:
                     raise ChangeError(f"{len(stale)} comment(s) were written on another HEAD; delete them or write them "
                                       "again on this one")
                 side = lambda s: "LEFT" if s == "old" else "RIGHT"
-                comments = []
-                for d in lines:
-                    c = {"path": d["path"], "body": d["body"], "line": d["end"]["line"], "side": side(d["end"]["side"])}
-                    if d["start"] != d["end"]:
-                        c.update(start_line=d["start"]["line"], start_side=side(d["start"]["side"]))
-                    comments.append(c)
-                try:
-                    r = gh_post(self.gh, f"{path}/reviews", self.repo.root,
-                                {"commit_id": head, "event": event, "body": body, "comments": comments})
-                except GhTimeout as e:  # the drafts stay; the message tells to check the PR before a retry
-                    raise ChangeError(f"no answer from GitHub about the review: {e}")
-                except OSError as e:
-                    raise ChangeError(f"GitHub refused the review, nothing was posted: {e}")
-                out["review"] = str(r.get("html_url") or "") if isinstance(r, dict) else ""
-                self._forget({d["id"] for d in lines})
+
+                def comments(ds):
+                    cs = []
+                    for d in ds:
+                        c = {"path": d["path"], "body": d["body"], "line": d["end"]["line"], "side": side(d["end"]["side"])}
+                        if d["start"] != d["end"]:
+                            c.update(start_line=d["start"]["line"], start_side=side(d["start"]["side"]))
+                        cs.append(c)
+                    return cs
+                mine = [d for d in lines if not d.get("on") or d["on"] == head]
+                order = {c: i for i, c in enumerate(git(self.repo.root, "rev-list", "--reverse", f"{self.repo.base}..{head}").split())}
+                # The head's review goes first: when GitHub refuses it, nothing was posted.
+                if mine or body.strip() or event != "COMMENT":
+                    try:
+                        r = gh_post(self.gh, f"{path}/reviews", self.repo.root,
+                                    {"commit_id": head, "event": event, "body": body, "comments": comments(mine)})
+                    except GhTimeout as e:  # the drafts stay; the message tells to check the PR before a retry
+                        raise ChangeError(f"no answer from GitHub about the review: {e}")
+                    except OSError as e:
+                        raise ChangeError(f"GitHub refused the review, nothing was posted: {e}")
+                    out["review"] = str(r.get("html_url") or "") if isinstance(r, dict) else ""
+                    self._forget({d["id"] for d in mine})
+                # Commits in PR order; a refused one keeps its drafts, and the others still post.
+                for c in sorted(older, key=lambda c: order.get(c, len(order))):
+                    try:
+                        r = gh_post(self.gh, f"{path}/reviews", self.repo.root,
+                                    {"commit_id": c, "event": "COMMENT", "body": "", "comments": comments(older[c])})
+                    except GhTimeout as e:
+                        out["errors"].append(f"no answer from GitHub about the comments on {c[:10]}; check the PR "
+                                             f"before posting them again: {e}")
+                        continue
+                    except OSError as e:
+                        out["errors"].append(f"GitHub refused the comments on {c[:10]}: {e}")
+                        continue
+                    if out["review"] is None:
+                        out["review"] = str(r.get("html_url") or "") if isinstance(r, dict) else ""
+                    self._forget({d["id"] for d in older[c]})
             for d in replies:
                 try:
                     gh_post(self.gh, f"{path}/comments/{d['reply_to']}/replies", self.repo.root, {"body": d["body"]})
@@ -4097,6 +4153,7 @@ class GitHub:
                              "head": (pr.get("head") or {}).get("sha", ""), "body": body}
                 cs = [{"id": c["id"], "reply_to": c.get("in_reply_to_id"), "path": c.get("path") or "",
                        "side": c.get("side") or "RIGHT", "line": c.get("line"), "original_line": c.get("original_line"),
+                       "original_commit": c.get("original_commit_id") or "",
                        "hunk": c.get("diff_hunk") or "", "user": (c.get("user") or {}).get("login", ""),
                        "body": c.get("body") or "", "created": c.get("created_at") or "", "url": c.get("html_url") or ""}
                       for c in self._api(f"repos/{o}/{r}/pulls/{n}/comments?per_page=100", paginate=True)]
@@ -4181,7 +4238,7 @@ class GitHub:
                 if not since:
                     raise
                 files = []  # a typed sha with no history: the main pane shows why; the threads go to the list
-            out["threads"] = [{**t, "anchor": place_on_diff(t, files, since, near=commit)} for t in d["threads"]]
+            out["threads"] = [{**t, "anchor": place_on_diff(t, files, since, near=commit and view)} for t in d["threads"]]
             if commit:  # most threads are on other commits' lines; the GitHub card lists them in "All changes"
                 out["threads"] = [t for t in out["threads"] if t["anchor"]]
         return out
@@ -6538,12 +6595,13 @@ function drawGitHub(){
     const row = lowestRow(at[0], at[1], at[1]);
     row.insertAdjacentHTML('afterend', `<tr class="trow ghrow" data-gh="${ti}"><td colspan="${colCount(row)}">${ghThreadHtml(t, ti, `GitHub · ${esc(t.path.split('/').pop())}:${lineRef(t.anchor)}`, fm)}</td></tr>`);
   });
-  // GitHub numbers lines as the PR head has them, which is what "All changes" shows; a draft written in a
-  // commit's view also keeps that commit's lines, and shows there too.
+  // A draft written in a commit's view shows there, on the commit's lines, and in "All changes" on the same
+  // lines at the head unless a later commit changes them. An older draft (no d.on) has the head's lines.
   // A draft written on another HEAD would land on whatever line has its number now; the Review card lists it.
   const head = S.meta?.commits.at(-1)?.sha;
   for (const d of (g.drafts || []).filter(d => d.path && d.head === head)) {
-    const r = S.view === 'all' ? d : d.commit === S.view ? {path: d.cpath || d.path, start: d.cstart, end: d.cend} : null;
+    const r = d.commit === S.view ? {path: d.cpath || d.path, start: d.cstart, end: d.cend}
+      : S.view === 'all' ? (d.on ? d.shown : d) : null;
     const at = r && lineK({path: r.path, side: r.end.side, line: r.end.line});
     if (!at) continue;
     const row = lowestRow(at[0], at[1], at[1]);
@@ -6671,7 +6729,7 @@ function openReview(keep){
   const c = $('#reviewcard'), g = S.gh, ds = g?.drafts || [];
   if (!g?.pr) return;
   const body = keep ? $('.rbody', c)?.value || '' : '', ev = keep ? $('input[name=rev]:checked', c)?.value : 'COMMENT';
-  const where = d => d.path ? `${esc(d.path)}:${rangeRef(d)}${d.commit ? ` (written on ${d.commit.slice(0, 7)})` : ''}` : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`;
+  const where = d => d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`;
   $('#pushcard').hidden = $('#pullcard').hidden = true;
   c.innerHTML = `<div><b>Review of PR #${g.pr.number}</b> ${esc(g.pr.title)}</div>`
     + (ds.length ? `<ul>${ds.map(d => `<li>${where(d)}: ${esc(d.body.split('\n')[0].slice(0, 120))} <a data-ghdel="${esc(d.id)}">delete</a></li>`).join('')}</ul>`
@@ -6686,7 +6744,8 @@ $('#ghreview').addEventListener('click', () => { const c = $('#reviewcard'); if 
 async function submitReview(b){
   const c = $('#reviewcard'), ev = $('input[name=rev]:checked', c).value, body = $('.rbody', c).value, g = S.gh;
   const ds = g?.drafts || [], nl = ds.filter(d => d.path).length, nr = ds.length - nl;
-  const what = [nl && `${nl} line comment${nl === 1 ? '' : 's'}`, nr && `${nr} repl${nr === 1 ? 'y' : 'ies'}`, body.trim() && 'the summary']
+  const head = S.meta?.commits.at(-1)?.sha, nc = new Set(ds.filter(d => d.on && d.on !== head).map(d => d.on)).size;
+  const what = [nl && `${nl} line comment${nl === 1 ? '' : 's'}${nc ? ` (some on ${nc === 1 ? 'an older commit, posted as a separate Comment review' : `${nc} older commits, posted as one Comment review per commit`})` : ''}`, nr && `${nr} repl${nr === 1 ? 'y' : 'ies'}`, body.trim() && 'the summary']
     .filter(Boolean).join(', ') || 'no text';
   const label = {COMMENT: 'Comment', APPROVE: 'Approve', REQUEST_CHANGES: 'Request changes'}[ev];
   if (!confirm(`Post to GitHub PR #${g.pr.number} as "${label}": ${what}?`)) return;
