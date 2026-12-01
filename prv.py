@@ -3585,6 +3585,38 @@ def gh_api(gh, path, cwd, paginate=False):
     return [_loads(x) for x in text.splitlines() if x.strip()] if paginate else _loads(text)
 
 
+GH_RESOLVED_QUERY = """query($owner: String!, $name: String!, $n: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $n) {
+    reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor }
+      nodes { isResolved comments(first: 1) { nodes { fullDatabaseId } } } } } } }"""
+
+
+def gh_resolved(gh, cwd, owner, name, n):
+    """{first comment id: resolved} of a PR's review threads. GraphQL: the REST API has no resolved state.
+    Raises OSError or ValueError."""
+    # -f, not -F, for owner and name: -F would turn an all-digit name into a number. fullDatabaseId comes as a
+    # string; databaseId is deprecated since its Int type cannot hold ids past 2**31, which comment ids are.
+    cmd = [gh, "api", "graphql", "--paginate", "-f", "query=" + GH_RESOLVED_QUERY, "-f", f"owner={owner}",
+           "-f", f"name={name}", "-F", f"n={int(n)}", "--jq",
+           ".data.repository.pullRequest.reviewThreads.nodes[] | {id: .comments.nodes[0].fullDatabaseId, resolved: .isResolved}"]
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise OSError("gh api graphql: timed out")
+    if r.returncode != 0:
+        raise OSError(f"gh api graphql: {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
+    out = {}
+    for x in r.stdout.decode("utf-8", "replace").splitlines():
+        if x.strip():
+            t = _loads(x)
+            i = t.get("id") if isinstance(t, dict) else None
+            if isinstance(i, str) and re.fullmatch(r"[0-9]{1,20}", i):
+                i = int(i)
+            if type(i) is int and isinstance(t.get("resolved"), bool):
+                out[i] = t["resolved"]
+    return out
+
+
 class GhTimeout(OSError):
     """gh api gave no answer in time: GitHub may have taken the request."""
 
@@ -4069,6 +4101,12 @@ class GitHub:
                        "body": c.get("body") or "", "created": c.get("created_at") or "", "url": c.get("html_url") or ""}
                       for c in self._api(f"repos/{o}/{r}/pulls/{n}/comments?per_page=100", paginate=True)]
                 out["threads"] = gh_threads(cs)
+                try:
+                    resolved = gh_resolved(self.gh, repo.root, o, r, n)
+                    for t in out["threads"]:
+                        t["resolved"] = resolved.get(t["id"], False)
+                except (OSError, ValueError) as e:  # the threads still show, all unresolved
+                    out["resolved_error"] = str(e) or type(e).__name__
                 conv = [{"user": (c.get("user") or {}).get("login", ""), "body": c.get("body") or "",
                          "created": c.get("created_at") or "", "url": c.get("html_url") or "", "kind": "comment"}
                         for c in self._api(f"repos/{o}/{r}/issues/{n}/comments?per_page=100", paginate=True)]
@@ -4131,6 +4169,7 @@ class GitHub:
             d, fetching = self.data, self.fetching
         pr = d.get("pr")
         out = {"fetching": fetching, "fetched": d.get("fetched"), "error": d.get("error"), "pr": pr,
+               "resolved_error": d.get("resolved_error"),
                "own": bool(self.login and pr and pr.get("user") == self.login),
                "jira": [{"key": k, "url": self.jira_url + k} for k in d.get("jira") or [] if isinstance(k, str)],
                "threads": [], "conversation": d.get("conversation") or [], "drafts": self.drafts()}
@@ -5318,6 +5357,8 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 .thread.gh{border-left:3px solid var(--muted)}
 .thread.gh .thead a{cursor:pointer}
 .thread.gh.draft{border-left-color:var(--accent)}
+.thread.gh.folded>:not(.thead){display:none}
+.thread.gh.folded>.m.gh.draft{display:block}.thread.gh.folded>.ghcomposer{display:flex}
 .m.gh.draft{background:var(--bg2)}
 .m.gh a[data-ghedit],.m.gh a[data-ghdel],.ghact a,#reviewcard a[data-ghdel]{cursor:pointer;color:var(--accent)}
 .ghact{padding:4px 10px;font-size:12px}
@@ -5494,6 +5535,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <header><span class="title" id="title">prv</span><span class="range" id="range"></span><span class="ghlinks" id="ghpr"></span><span class="prtitle" id="prtitle"></span><span class="ghlinks" id="ghlinks"></span><span class="sp"></span>
 <button id="tfold" hidden title="Hide or show the Claude threads in this view; a hidden thread keeps a one-line header">Hide threads</button>
 <button id="ghfold" hidden title="Hide or show the GitHub review threads beside the diff; your pending comments stay">Hide GitHub</button>
+<button id="ghresolved" hidden title="Shrink the resolved GitHub threads to one line, or show them whole">Hide resolved</button>
 <button id="xtoggle" hidden title="Show or hide the explanations next to the diff">Notes</button>
 <button id="back" hidden title="Back to where you jumped to a definition from (b)">← Back</button>
 <button id="chprev" title="Previous change (p)" aria-label="Previous change">↑</button><button id="chnext" title="Next change (n)" aria-label="Next change">↓</button>
@@ -6295,6 +6337,8 @@ $('#main').addEventListener('click', e => {
   if (xb) return expandHunk(xb);
   const ga = e.target.closest('[data-ghask]');
   if (ga) return ghDiscuss(S.gh?.threads?.[+ga.dataset.ghask]);
+  const gf = e.target.closest('[data-ghfold]');
+  if (gf) return ghFoldThread(gf);
   const gc = e.target.closest('[data-ghconv]');
   if (gc) return ghDiscuss(null, S.gh?.conversation?.[+gc.dataset.ghconv]);
   if (e.target.closest('[data-ghrefresh]')) return api('/api/github/refresh', {method:'POST', body:'{}'}).then(loadGitHub, err => alert(err.message));
@@ -6487,12 +6531,12 @@ function drawGitHub(){
   const el = $('#ghcard');
   if (!el || !S.diff) return ghFoldLabel();
   if (!g || g.disabled) { el.hidden = true; return ghFoldLabel(); }
-  const threads = g.threads || [], conv = g.conversation || [], loose = [];
+  const threads = g.threads || [], conv = g.conversation || [], loose = [], fm = ghFoldMap();
   threads.forEach((t, ti) => {
     const at = t.anchor && lineK(t.anchor);
     if (!at) { loose.push(ti); return; }
     const row = lowestRow(at[0], at[1], at[1]);
-    row.insertAdjacentHTML('afterend', `<tr class="trow ghrow" data-gh="${ti}"><td colspan="${colCount(row)}"><div class="thread gh"><div class="thead"><span>GitHub · ${esc(t.path.split('/').pop())}:${lineRef(t.anchor)}</span><span class="sp"></span><a data-ghask="${ti}">Discuss with Claude</a></div>${ghComments(t.comments)}${ghReplies(t)}</div></td></tr>`);
+    row.insertAdjacentHTML('afterend', `<tr class="trow ghrow" data-gh="${ti}"><td colspan="${colCount(row)}">${ghThreadHtml(t, ti, `GitHub · ${esc(t.path.split('/').pop())}:${lineRef(t.anchor)}`, fm)}</td></tr>`);
   });
   // GitHub numbers lines as the PR head has them, which is what "All changes" shows; a draft written in a
   // commit's view also keeps that commit's lines, and shows there too.
@@ -6512,14 +6556,17 @@ function drawGitHub(){
   if (g.error) h += `<div class="err">GitHub: ${esc(g.error)}</div>`;
   const parts = [];
   if (g.pr) parts.push(`<a ${ext(g.pr.url)}>PR #${g.pr.number}</a> ${esc(g.pr.title)}`, esc(g.pr.state + (g.pr.draft ? ', draft' : '')),
-    `${threads.length} review thread${threads.length === 1 ? '' : 's'}`, `${conv.length} comment${conv.length === 1 ? '' : 's'}`);
+    `${threads.length} review thread${threads.length === 1 ? '' : 's'}${threads.some(t => t.resolved) ? `, ${threads.filter(t => t.resolved).length} resolved` : ''}`,
+    `${conv.length} comment${conv.length === 1 ? '' : 's'}`);
   else if (!g.fetching) parts.push('No GitHub pull request found for this branch; start prv with <code>--pr N</code> to name one.');
+  if (g.resolved_error) parts.push(`<span title="${esc(g.resolved_error)}">resolved state unknown</span>`);
   if (g.fetching) parts.push('<span class="spin">Reading GitHub</span>');
   else if (g.fetched) parts.push('read ' + esc(new Date(g.fetched * 1000).toLocaleString()));
   h += `<div class="xmeta"><span>${parts.join(' · ')}</span><span class="sp"></span>${g.fetching ? '' : '<button data-ghrefresh>Refresh</button>'}</div>`;
   if (loose.length) h += `<details ${S.view === 'all' ? 'open' : ''}><summary>Review threads not beside the diff (${loose.length}): outdated, or on lines this diff does not show</summary>${loose.map(ti => {
     const t = threads[ti];
-    return `<div class="thread gh"><div class="thead"><span>${esc(t.path)}:${t.line ?? t.original_line ?? ''}${t.line == null ? ' · outdated' : ''}</span><span class="sp"></span><a data-ghask="${ti}">Discuss with Claude</a></div><pre class="ghhunk">${esc(t.hunk.split('\n').slice(-6).join('\n'))}</pre>${ghComments(t.comments)}${ghReplies(t)}</div>`;
+    return ghThreadHtml(t, ti, `${esc(t.path)}:${t.line ?? t.original_line ?? ''}${t.line == null ? ' · outdated' : ''}`, fm,
+      `<pre class="ghhunk">${esc(t.hunk.split('\n').slice(-6).join('\n'))}</pre>`);
   }).join('')}</details>`;
   if (conv.length) h += `<details><summary>Conversation (${conv.length})</summary>${conv.map((c, ci) => `<div class="thread gh"><div class="thead"><span>@${esc(c.user)}</span><span class="sp"></span><a data-ghconv="${ci}">Discuss with Claude</a></div>${ghComments([c])}</div>`).join('')}</details>`;
   // Polls rebuild the same card; skip the write so open <details> and a text selection survive.
@@ -6533,7 +6580,46 @@ function ghFoldLabel(){
   document.body.classList.toggle('ghhide', hidden);
   $('#ghfold').hidden = !document.querySelector('#main tr.ghrow:not(.ghdraft)');
   $('#ghfold').textContent = hidden ? 'Show GitHub' : 'Hide GitHub';
+  $('#ghresolved').hidden = !(S.gh?.threads || []).some(t => t.resolved);
+  $('#ghresolved').textContent = ghHideResolved() ? 'Show resolved' : 'Hide resolved';
 }
+// GitHub threads shrunk to one line, per browser and repository. {first comment id: 'hide' | 'show'}: a thread's
+// own choice, over the "Hide resolved" button's.
+function ghFoldKey(){ return 'prv:ghfold:' + S.meta.root; }
+function ghFoldMap(){
+  if (!S.meta) return {};
+  try { const v = JSON.parse(ls.get(ghFoldKey()) || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; }
+  catch(e){ return {}; }
+}
+function ghHideResolved(){ return !!S.meta && ls.get('prv:ghresolved:' + S.meta.root) === '1'; }
+function ghFolded(t, fm){
+  const own = t.id != null && fm[t.id];
+  return own ? own === 'hide' : ghHideResolved() && !!t.resolved;
+}
+function ghThreadHtml(t, ti, where, fm, extra = ''){
+  const f = ghFolded(t, fm), c = t.comments[0], q = c ? `@${c.user}: ${c.body.replace(/\s+/g, ' ').trim()}` : '';
+  const fold = t.id == null ? '' : `<a data-ghfold="${ti}" title="${f ? FOLD_SHOW : FOLD_HIDE}">${f ? 'show' : 'hide'}</a>`;
+  return `<div class="thread gh${f ? ' folded' : ''}"><div class="thead"><span>${where}${t.resolved ? ' · resolved' : ''}</span><span class="tq" title="${esc(q)}">${esc(q.slice(0, 200))}</span><span class="sp"></span><a data-ghask="${ti}">Discuss with Claude</a>${fold}</div>${extra}${ghComments(t.comments)}${ghReplies(t)}</div>`;
+}
+function ghFoldThread(a){
+  const t = S.gh?.threads?.[+a.dataset.ghfold], th = a.closest('.thread');
+  if (!t || t.id == null) return;
+  const on = !th.classList.contains('folded'), fm = ghFoldMap();
+  // A choice equal to the button's is dropped, so the button decides for the thread again.
+  if (on === (ghHideResolved() && !!t.resolved)) delete fm[t.id]; else fm[t.id] = on ? 'hide' : 'show';
+  ls.set(ghFoldKey(), JSON.stringify(fm));
+  th.classList.toggle('folded', on);
+  a.textContent = on ? 'show' : 'hide';
+  a.title = on ? FOLD_SHOW : FOLD_HIDE;
+}
+$('#ghresolved').addEventListener('click', () => {
+  const a = S.diff && pageAnchor(), fm = ghFoldMap();
+  ls.set('prv:ghresolved:' + S.meta.root, ghHideResolved() ? '0' : '1');
+  for (const t of S.gh?.threads || []) if (t.resolved && t.id != null) delete fm[t.id];  // the button decides for all of them
+  ls.set(ghFoldKey(), JSON.stringify(fm));
+  renderGitHub();
+  if (a) keepAnchor(a);
+});
 $('#ghfold').addEventListener('click', () => {
   const a = S.diff && pageAnchor();
   ls.set('prv:ghhide:' + S.meta.root, ghHidden() ? '0' : '1');

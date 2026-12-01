@@ -227,9 +227,14 @@ A sha typed into the box works too. The view has two parts:
   (`git merge-tree`, git 2.40 or newer) and compared with HEAD, so a rebase onto a newer master adds
   nothing. A file whose replay conflicts is left out; its commits above still compare.
 
-GitHub review threads show beside the lines they were written on, including lines the author has
-since changed, unless the new base moved that line more than 20 lines. **Hide GitHub** in the header hides
-them; your pending comments stay.
+GitHub review threads show beside the lines they were written on, including lines the author has since
+changed, unless the new base moved that line more than 20 lines. **Hide GitHub** in the header hides them;
+your pending line comments stay. **hide** on a thread shrinks it to one line, keeping your pending replies
+and an open reply, and **Hide resolved** in the header does that for every thread resolved on GitHub. A
+thread's own choice wins over the button; pressing the button drops the choices on the resolved threads
+the view shows. Both are kept per browser. The resolved state comes from `gh api graphql` on each read of
+GitHub; if that call fails, the GitHub card says "resolved state unknown" and the threads show as
+unresolved.
 
 ## GitHub review
 

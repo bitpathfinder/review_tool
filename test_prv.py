@@ -837,6 +837,38 @@ class GitHubTest(unittest.TestCase):
         # The cache serves the next start before its first fetch.
         self.assertEqual(prv.GitHub(self.repo, self.gh).for_view("all")["pr"]["number"], 55)
 
+    def test_resolved_threads_marked(self):
+        pr = {"repos/scylla/db/pulls/55/comments": [self.comment(1, 7, "+new five"), self.comment(2, None, "+x", reply_to=1),
+                                                     self.comment(3, 2, " line 4", side="LEFT"), self.comment(4, None, "+gone")],
+              "repos/scylla/db/pulls/55/reviews": [], "repos/scylla/db/issues/55/comments": [],
+              "repos/scylla/db/pulls/55": {"number": 55, "title": "T", "state": "open", "head": {"sha": "abc"}}}
+        # GitHub sends the id, a BigInt, as a string. A thread GitHub did not list, and lines that are not a
+        # thread, leave it unresolved.
+        gh = self.fetch({**pr, "graphql": [{"id": "1", "resolved": True}, {"id": 3, "resolved": False},
+                                           {"id": "4x", "resolved": True}, {"id": " 4", "resolved": True},
+                                           {"id": 4.0, "resolved": True}, [4, True], {"id": 4}]}, pr=55)
+        v = gh.for_view("all")
+        self.assertEqual(([t["id"] for t in v["threads"]], [t["resolved"] for t in v["threads"]], v["resolved_error"], v["error"]),
+                         ([1, 3, 4], [True, False, False], None, None))
+        # A failed GraphQL read keeps the threads, says why, and is not the PR's error.
+        v = self.fetch({**pr, "graphql": "!"}, pr=55).for_view("all")
+        self.assertEqual(([t.get("resolved") for t in v["threads"]], v["error"]), ([None, None, None], None))
+        self.assertIn("gh api graphql: HTTP 404", v["resolved_error"])
+
+    def test_resolved_query_keeps_names_as_strings(self):
+        # `gh api -F` would send an all-digit owner or name as a number, which GitHub rejects.
+        argv = os.path.join(self.tmp.name, "argv")
+        with open(self.gh, "w") as fh:
+            fh.write(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {argv}\necho '{{\"id\": \"3319073046\", \"resolved\": true}}'\n")
+        self.assertEqual(prv.gh_resolved(self.gh, self.root, "123", "456", 7), {3319073046: True})
+        with open(argv) as fh:
+            text = fh.read()
+        a = text.split("\n")
+        self.assertEqual((a[:3], a[a.index("owner=123") - 1], a[a.index("name=456") - 1], a[a.index("n=7") - 1]),
+                         (["api", "graphql", "--paginate"], "-f", "-f", "-F"))
+        # databaseId is a 32-bit Int, and review comment ids are past 2**31.
+        self.assertEqual((text.count("fullDatabaseId"), len(re.findall(r"\bdatabaseId", text))), (2, 0))
+
     def git_head(self):
         return prv.git(self.root, "rev-parse", "HEAD").strip()
 
@@ -2057,6 +2089,57 @@ def node_eval(expr, names):
            for f in names]
     js = "".join(fns) + f"process.stdout.write(JSON.stringify({expr}));"
     return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class GhFoldTest(unittest.TestCase):
+    NAMES = ["esc", "FOLD_HIDE", "ghFoldKey", "ghFoldMap", "ghHideResolved", "ghFolded", "ghThreadHtml", "ghFoldThread"]
+
+    def run_js(self, store, expr):
+        """expr after the page's GitHub fold functions, with store as localStorage and repository /r."""
+        pre = (f"(() => {{ const st = {json.dumps(store)}; globalThis.S = {{meta: {{root: '/r'}}}};"
+               "globalThis.ls = {get: k => st[k] ?? null, set: (k, v) => { st[k] = v; }};"
+               "globalThis.ghComments = () => '<M>'; globalThis.ghReplies = () => '<R>';"
+               f"return {expr}; }})()")
+        return node_eval(pre, self.NAMES)
+
+    def folded(self, store):
+        ts = "[{id: 1, resolved: true}, {id: 2, resolved: false}, {id: 3}, {id: null, resolved: true}]"
+        return self.run_js(store, f"{ts}.map(t => ghFolded(t, ghFoldMap()))")
+
+    def test_a_thread_choice_beats_hide_resolved(self):
+        self.assertEqual(self.folded({}), [False, False, False, False])
+        self.assertEqual(self.folded({"prv:ghresolved:/r": "1"}), [True, False, False, True])
+        own = {"prv:ghfold:/r": json.dumps({"1": "show", "2": "hide", "null": "show"})}
+        self.assertEqual(self.folded({**own, "prv:ghresolved:/r": "1"}), [False, True, False, True])
+        self.assertEqual(self.folded(own), [False, True, False, False])
+        # localStorage is shared by every prv served on the port, and by hand edits.
+        for bad in ["[1]", "{", "5", "null"]:
+            self.assertEqual(self.folded({"prv:ghfold:/r": bad, "prv:ghresolved:/r": "1"}), [True, False, False, True], bad)
+
+    def test_thread_markup(self):
+        t = "{id: 7, resolved: true, comments: [{user: 'u', body: 'a\\n <b>'}]}"
+        h = self.run_js({"prv:ghresolved:/r": "1"}, f"ghThreadHtml({t}, 4, 'W', ghFoldMap(), '<X>')")
+        self.assertIn('class="thread gh folded"', h)
+        self.assertIn("<span>W · resolved</span>", h)
+        self.assertIn('title="@u: a &lt;b&gt;">@u: a &lt;b&gt;</span>', h)  # one line, escaped
+        self.assertIn('<a data-ghfold="4" title="Show the whole thread">show</a></div><X><M><R>', h)
+        # A thread read before prv kept ids cannot be told apart, so it has no hide link.
+        h = self.run_js({}, "ghThreadHtml({id: null, comments: []}, 0, 'W', {})")
+        self.assertEqual(('class="thread gh"' in h, "data-ghfold" in h, "resolved" in h), (True, False, False))
+
+    def test_a_click_equal_to_the_button_drops_the_choice(self):
+        # Two threads drawn under "Hide resolved": the resolved one folded, the other whole.
+        js = """(() => {
+          S.gh = {threads: [{id: 3319073046, resolved: true}, {id: 2, resolved: false}]};
+          const el = (ti, folded) => { const cl = new Set(folded ? ['folded'] : []);
+            const th = {classList: {contains: c => cl.has(c), toggle: (c, on) => on ? cl.add(c) : cl.delete(c)}};
+            return {dataset: {ghfold: String(ti)}, closest: () => th, textContent: '', title: ''}; };
+          const a0 = el(0, true), a1 = el(1, false), out = [];
+          for (const a of [a0, a0, a1]) { ghFoldThread(a); out.push([a.textContent, st['prv:ghfold:/r']]); }
+          return out; })()"""
+        self.assertEqual(self.run_js({"prv:ghresolved:/r": "1"}, js),
+                         [["hide", '{"3319073046":"show"}'], ["show", "{}"], ["show", '{"2":"hide"}']])
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
