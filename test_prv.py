@@ -2,6 +2,7 @@
 """Tests for prv. Run: python3 -m unittest test_prv.py"""
 import contextlib
 import fcntl
+import importlib.util
 import io
 import json
 import os
@@ -6498,6 +6499,168 @@ class WalkthroughTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("not a walkthrough branch", r.stderr)
         self.assertEqual(self.git("rev-parse", "work"), self.base)
+
+    def test_notes_link_marks_and_places_in_the_walkthrough_lines(self):
+        steps = [{"path": "src/a.cc", "line": 3, "label": "1", "marker": "m", "note": "Next: mark 2, then `a.cc:7`."},
+                 {"path": "src/a.cc", "line": 7, "label": "2", "marker": "m", "note": "Lines src/a.cc:6-8 and b.py:1."},
+                 {"path": "b.py", "line": 2, "label": "3", "marker": "m", "note": "Back to Mark 1."}]
+        spec = self.write_spec(steps)
+        with open(spec) as fh:
+            data = json.load(fh)
+        data["summary"] = "Start at mark 1."
+        with open(spec, "w") as fh:
+            json.dump(data, fh)
+        r = self.run_script("create", spec, "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        wt = os.path.join(self.root, "wt-test")
+        with open(os.path.join(self.git("rev-parse", "--absolute-git-dir", cwd=wt), "prv", "walkthrough-notes.json")) as fh:
+            notes = json.load(fh)
+        self.assertEqual(notes["summary"], "Start at [mark 1](#goto=src/a.cc:3&view=all).")
+        self.assertEqual([n["text"] for n in notes["notes"]], [
+            "**1.** Next: [mark 2](#goto=src/a.cc:8&view=all), then [`a.cc:9`](#goto=src/a.cc:9&view=all).",
+            "**2.** Lines [src/a.cc:7-10](#goto=src/a.cc:7-10&view=all) and [b.py:1](#goto=b.py:1&view=all).",
+            "**3.** Back to [Mark 1](#goto=src/a.cc:3&view=all)."])
+        with open(os.path.join(wt, "src", "a.cc")) as fh:
+            a = fh.read().splitlines()
+        # The lines each link shows are the ones the note named at base, and a mark link shows its mark.
+        self.assertEqual(a[8], "int f7();")
+        self.assertEqual(a[6:10], ["int f6();", "// WALKTHROUGH 2: m", "int f7();", "int f8();"])
+        self.assertEqual(a[2], "// WALKTHROUGH 1: m")
+
+    def test_a_note_is_linked_with_its_label_in_front(self):
+        # "**1.** - x" is a paragraph, so the indented row below it is code, not the list item's text.
+        note = "- x\n\n    `a.cc:4` y"
+        spec = self.write_spec([{"path": "src/a.cc", "line": 3, "label": "1", "marker": "m", "note": note}])
+        r = self.run_script("create", spec, "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.git("rev-parse", "--absolute-git-dir", cwd=os.path.join(self.root, "wt-test")),
+                               "prv", "walkthrough-notes.json")) as fh:
+            self.assertEqual(json.load(fh)["notes"][0]["text"], "**1.** " + note)
+
+    def test_a_non_utf8_file_name_and_a_null_summary_do_not_stop_create(self):
+        with open(os.path.join(os.fsencode(self.repo), b"bad\xff.txt"), "w"):
+            pass
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "odd name")
+        spec = self.write_spec([{"path": "src/a.cc", "line": 3, "label": "1", "marker": "m", "note": "a.cc:4"}])
+        with open(spec) as fh:
+            data = json.load(fh)
+        data["summary"] = None
+        with open(spec, "w") as fh:
+            json.dump(data, fh)
+        r = self.run_script("create", spec, "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.git("rev-parse", "--absolute-git-dir", cwd=os.path.join(self.root, "wt-test")),
+                               "prv", "walkthrough-notes.json")) as fh:
+            notes = json.load(fh)
+        self.assertEqual(notes["summary"], None)
+        self.assertEqual(notes["notes"][0]["text"], "**1.** [a.cc:5](#goto=src/a.cc:5&view=all)")
+
+
+def load_walkthrough():
+    spec = importlib.util.spec_from_file_location("walkthrough", WalkthroughTest.SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class WalkthroughLinkTest(unittest.TestCase):
+    """walkthrough.py's links from "mark N" and base path:line references to the walkthrough commit's lines."""
+    STEPS = [{"path": "src/a.cc", "line": 3, "label": "1"}, {"path": "src/a.cc", "line": 7, "label": "2"},
+             {"path": "b.py", "line": 2, "label": "10"}]
+    MARKS = {0: 3, 1: 8, 2: 2}
+    FILES = {"src/a.cc", "b.py", "other.cc", "x/util.hh", "y/util.hh"}
+
+    def setUp(self):
+        self.w = load_walkthrough()
+
+    def link(self, md, steps=None, marks=None, files=None):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            out = self.w.Linker(steps or self.STEPS, marks or self.MARKS, files or self.FILES).markdown(md)
+        return out, err.getvalue()
+
+    def test_marks_link_by_label(self):
+        out, _ = self.link("mark 1, Mark 2. mark 10; not mark 3, remark 1, mark 1.5 or mark 10x")
+        self.assertEqual(out, "[mark 1](#goto=src/a.cc:3&view=all), [Mark 2](#goto=src/a.cc:8&view=all). "
+                              "[mark 10](#goto=b.py:2&view=all); not mark 3, remark 1, mark 1.5 or mark 10x")
+
+    def test_a_label_of_two_steps_is_not_linked(self):
+        steps = self.STEPS[:2] + [{"path": "b.py", "line": 2, "label": "1"}]
+        out, err = self.link("mark 1 and mark 2", steps)
+        self.assertEqual(out, "mark 1 and [mark 2](#goto=src/a.cc:8&view=all)")
+        self.assertIn("labels used by more than one step are not linked: 1", err)
+
+    def test_steps_without_labels_still_shift_places(self):
+        out, _ = self.link("a.cc:5 and mark 1", [{"path": "src/a.cc", "line": 3}], {0: 3})
+        self.assertEqual(out, "[a.cc:6](#goto=src/a.cc:6&view=all) and mark 1")
+
+    def test_places_shift_past_the_marks_above_them(self):
+        # Line 2 is above both marks, line 3 is the first step's own line (its code, below its mark),
+        # and a range across the second mark moves its end by two.
+        out, _ = self.link("src/a.cc:2, a.cc:3, ./src/a.cc:6-7, `a.cc:9`, b.py:1, other.cc:4, `a.cc`")
+        self.assertEqual(out, "[src/a.cc:2](#goto=src/a.cc:2&view=all), [a.cc:4](#goto=src/a.cc:4&view=all), "
+                              "[./src/a.cc:7-9](#goto=src/a.cc:7-9&view=all), [`a.cc:11`](#goto=src/a.cc:11&view=all), "
+                              "[b.py:1](#goto=b.py:1&view=all), [other.cc:4](#goto=other.cc:4&view=all), `a.cc`")
+
+    def test_a_name_of_several_files_is_not_linked(self):
+        steps = [{"path": "x/util.hh", "line": 1, "label": "1"}]
+        out, err = self.link("util.hh:2 and x/util.hh:2", steps, {0: 1})
+        self.assertEqual(out, "util.hh:2 and [x/util.hh:3](#goto=x/util.hh:3&view=all)")
+        self.assertIn("util.hh names 2 files, one with marks; not linked: write its full path", err)
+
+    def test_code_and_links_are_left_alone(self):
+        md = ("```\nmark 1 a.cc:3\n~~~\n```\n~~~~text\nmark 1\n~~~~\n\n    mark 2 a.cc:3\n    mark 1\n"
+              "para\n    mark 1 continues the paragraph\n"
+              "`mark 1`, [see mark 2](#goto=x.cc:1), <http://h/a.cc:3>, http://h/a.cc:3, ``a.cc:3``")
+        out, _ = self.link(md)
+        self.assertEqual(out.split("\n")[:11], md.split("\n")[:11])
+        self.assertEqual(out.split("\n")[11:], [
+            "    [mark 1](#goto=src/a.cc:3&view=all) continues the paragraph",
+            "`mark 1`, [see mark 2](#goto=x.cc:1), <http://h/a.cc:3>, http://h/a.cc:3, "
+            "[``a.cc:4``](#goto=src/a.cc:4&view=all)"])
+
+    def test_fences_in_containers_and_wrapped_spans_are_left_alone(self):
+        # A link written inside a code block or link text would show as its markdown source.
+        for md in ["- item:\n  - sub:\n    ```\n    a.cc:3 mark 1\n    ```", "> ```\n> a.cc:3 mark 1\n> ```",
+                   "see `foo\nbar a.cc:3` here", "see [the\nmark 1](#goto=x.cc:1)",
+                   "```\n    ```\nmark 1 inside\n```"]:
+            out, _ = self.link(md + "\nthen mark 2")
+            self.assertEqual(out, md + "\nthen [mark 2](#goto=src/a.cc:8&view=all)")
+        out, _ = self.link("```foo``` is inline code, mark 1")  # a backtick fence's info has no backtick
+        self.assertEqual(out, "```foo``` is inline code, [mark 1](#goto=src/a.cc:3&view=all)")
+        # A paragraph is linked whole, but a backtick never pairs across blocks, nor "mark" with a list's number.
+        for md in ["- a stray ` tick\n- see `a.cc:3` now", "# h `x\npara `a.cc:3`", "para `x\n> see `a.cc:3`",
+                   "| a ` b |\n| `a.cc:3` |"]:
+            out, _ = self.link(md)
+            self.assertEqual(out, md.replace("`a.cc:3`", "[`a.cc:4`](#goto=src/a.cc:4&view=all)"))
+        self.assertEqual(self.link("after the mark\n1. first")[0], "after the mark\n1. first")
+
+    def test_indented_code_counts_from_the_list_item_or_quote_text(self):
+        # Text indented 4 under a list item is the item's paragraph: unlinked, the page would link it unshifted.
+        for md in ["1. one:\n\n    see `a.cc:3`", "- a\n\n    - sub `a.cc:3`", "- a\n  - b\n\n      c `a.cc:3`"]:
+            self.assertEqual(self.link(md)[0], md.replace("`a.cc:3`", "[`a.cc:4`](#goto=src/a.cc:4&view=all)"))
+        # Code inside an item, in a quote, after a list or right after a heading or a fence shows a link as source.
+        for md in ["- a\n\n      `a.cc:3`", "- a\n  - b\n\n  back\n\n      `a.cc:3`", "- a\n\npara\n\n    `a.cc:3`",
+                   "> intro\n>\n>     `a.cc:3`", "# H\n    `a.cc:3`", "```\nx\n```\n    `a.cc:3`", "> - a\n\n    `a.cc:3`",
+                   "- a\n# h\n\n    `a.cc:3`", "Year:\n2023. foo\n\n    `a.cc:3`"]:
+            self.assertEqual(self.link(md)[0], md)
+
+    def test_a_file_name_that_is_not_utf8_is_percent_encoded(self):
+        out, _ = self.link("a.cc:2", [{"path": "d\udcff/a.cc", "line": 1, "label": "1"}], {0: 1}, {"d\udcff/a.cc"})
+        self.assertEqual(out, "[a.cc:3](#goto=d%FF/a.cc:3&view=all)")
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_the_page_reads_its_hrefs_and_places(self):
+        href = self.w.goto_href("c++/a b(1)&#%.h", 3, 5)
+        self.assertEqual(node_eval(f"parseGoto({json.dumps(href)})", ("parseGoto",)),
+                         {"path": "c++/a b(1)&#%.h", "line": 3, "end": 5, "view": "all"})
+        self.assertNotRegex(href, r"[\s()<>]")  # nothing that ends a markdown link
+        text = ("see commitlog.cc:2083 and db/commitlog/segment.hh:10-20, not http://host.com:8080 or 10:30, "
+                "x/y.cc:5, (a.py:3), b.cc:0, c.cc:1234567890.")
+        page = node_eval(f"[...{json.dumps(text)}.matchAll(PLACE_TEXT_RE)].map(m => m.slice(1))",
+                         ("PATH_PART", "LINE_NO", "PLACE_TEXT_RE"))
+        self.assertEqual([list(m.groups()) for m in self.w.PLACE_RE.finditer(text)], page)
 
 
 if __name__ == "__main__":

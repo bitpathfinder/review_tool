@@ -26,6 +26,16 @@ Step paths are relative to the repository root, and not inside a submodule; rela
 paths, to the spec's directory.
 Each mark is inserted above its line, so prv can anchor a note there even when the line
 itself is outside the change.
+
+Links in the summary and the notes: "mark N", where N is a step's label, becomes
+[mark N](#goto=PATH:LINE&view=all) with the mark's line in the walkthrough commit. A path:line
+or path:line-end, bare or alone in inline code, counts lines like the steps do; when it names one
+file of the repository it becomes a link the same way, with its numbers shifted past the marks
+in that file.
+&view=all keeps them on the walkthrough commit's lines in any view. Hand-written #goto= links are
+kept as written, so they need the walkthrough commit's numbers. Fenced code blocks and other inline
+code are left alone. A label used by two steps is not linked, nor is a file name matching several
+files (write the full path); the script warns.
 """
 import argparse
 import fcntl
@@ -38,6 +48,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 
 COMMENT = {
     ".py": "#", ".sh": "#", ".bash": "#", ".yaml": "#", ".yml": "#", ".toml": "#",
@@ -108,6 +119,161 @@ def insert_marks(root, steps):
             above = sum(1 for j in idx if steps[j]["line"] < steps[i]["line"])
             mark_line[i] = steps[i]["line"] + above
     return mark_line
+
+
+# Also inside list items and block quotes, at any indent: a fence taken for one only leaves text unlinked.
+FENCE_RE = re.compile(r"^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})")
+# Rows that start a block (list items, headings, table rows) and rows that are one whole block (headings,
+# table rows): a paragraph ends there, so a stray backtick does not pair with one in the next block.
+BLOCK_RE = re.compile(r"[ \t]*(?:(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)|#{1,6}(?:[ \t]|$)|\|)")
+ONE_ROW_RE = re.compile(r"[ \t]*(?:#{1,6}(?:[ \t]|$)|\|)")
+# For indented code, which inside a quote or a list item counts from the quote's or the item's text.
+QUOTE_RE = re.compile(r"(?: {0,3}>[ ]?)*")
+ITEM_RE = re.compile(r" *(?:[-*+]|(\d{1,9})[.)])( +|$)")
+HEADING_RE = re.compile(r" {0,3}#{1,6}(?: |$)")
+THEMATIC_RE = re.compile(r" {0,3}([-*_])(?: *\1){2,} *$")
+# Left as they are: code spans (group 1 the backticks, 2 the content), links and images, autolinks, URLs.
+INLINE_RE = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)|!?\[[^\]]*\]\([^)]*\)|<[^>\s]+>|\b[A-Za-z][\w+.-]*://\S+", re.S)
+# The places prv's page links (PLACE_TEXT_RE in prv.py), with the lines its parseGoto takes.
+PLACE = r"(?<![\w/.-])((?:[\w.+-]+/)*[\w+-][\w.+-]*\.[A-Za-z]\w{0,9}):([1-9]\d{0,8})(?:-([1-9]\d{0,8}))?(?![\w-])"
+PLACE_RE = re.compile(PLACE)
+
+
+def goto_href(path, line, end):
+    # Percent-encoded where a markdown link or the page's parseGoto would cut or change the path;
+    # surrogateescape: git ls-files gives a file name that is not UTF-8 that way; the page cannot open its link.
+    path = urllib.parse.quote(path.encode("utf-8", "surrogateescape"), safe="/._-~")
+    return (f"#goto={path}:{line}{f'-{end}' if end > line else ''}"
+            "&view=all")
+
+
+class Linker:
+    """Turns "mark N" and base path:line references into links to the walkthrough commit's lines."""
+
+    def __init__(self, steps, marks, files):
+        self.files = files
+        self.targets = {}  # path -> the base lines marked in it
+        for s in steps:
+            self.targets.setdefault(s["path"], []).append(s["line"])
+        labels = [str(s["label"]) for s in steps if s.get("label")]
+        twice = sorted({l for l in labels if labels.count(l) > 1})
+        if twice:
+            warn(f"labels used by more than one step are not linked: {', '.join(twice)}")
+        self.marks = {str(s["label"]): (s["path"], marks[i]) for i, s in enumerate(steps)
+                      if s.get("label") and str(s["label"]) not in twice}
+        alt = "|".join(re.escape(l) for l in sorted(self.marks, key=len, reverse=True))
+        # Without labels, two groups that never match keep the place's groups at 3-5.
+        # Not across a line break: "mark\n1. item" is the end of a paragraph and a list.
+        mark = rf"(?<![\w-])((?i:mark)[ \t]+({alt}))(?![\w-]|\.\w)" if alt else r"(?!)(.)(.)"
+        self.text_re = re.compile(f"{mark}|{PLACE}")
+
+    def resolve(self, path):
+        """The one repository file path names, as prv's place_paths finds it; None for none or several."""
+        path = path[2:] if path.startswith("./") else path
+        hits = [path] if path in self.files else [f for f in self.files if f.endswith("/" + path)]
+        if len(hits) == 1:
+            return hits[0]
+        if any(h in self.targets for h in hits):
+            # The page would offer the files at the unshifted line.
+            warn(f"{path} names {len(hits)} files, one with marks; not linked: write its full path")
+        return None
+
+    def shift(self, line, path):
+        return line + sum(1 for t in self.targets.get(path, ()) if t <= line)
+
+    def place(self, m):
+        """(link text, href) for a place match, or None when it names no one repository file."""
+        full = self.resolve(m[1])
+        if not full:
+            return None
+        line = self.shift(int(m[2]), full)
+        end = self.shift(int(m[3]), full) if m[3] else line
+        return f"{m[1]}:{line}" + (f"-{end}" if m[3] else ""), goto_href(full, line, max(end, line))
+
+    def text(self, s):
+        def one(m):
+            if m[1]:
+                path, line = self.marks[m[2]]
+                return f"[{m[1]}]({goto_href(path, line, line)})"
+            p = self.place(m.group(3, 3, 4, 5))
+            return f"[{p[0]}]({p[1]})" if p else m[0]
+        return self.text_re.sub(one, s)
+
+    def line(self, s):
+        out, at = [], 0
+        for m in INLINE_RE.finditer(s):
+            out.append(self.text(s[at:m.start()]))
+            tok, at = m[0], m.end()
+            pm = m[1] and PLACE_RE.fullmatch(m[2].strip())
+            p = pm and self.place(pm.group(0, 1, 2, 3))
+            out.append(f"[{m[1]}{p[0]}{m[1]}]({p[1]})" if p else tok)
+        out.append(self.text(s[at:]))
+        return "".join(out)
+
+    def markdown(self, md):
+        out, para, fence, prev = [], [], None, ""
+        # Open list items as (quote depth, column of their text); whether the last row was paragraph text.
+        items, in_para, prev_depth = [], False, 0
+
+        def flush():
+            # A paragraph at once: a code span or link text may wrap across its lines.
+            if para:
+                out.append(self.line("\n".join(para)))
+                para.clear()
+
+        for row in md.split("\n"):
+            f = FENCE_RE.match(row)
+            col = f and len(row[:f.start(1)].expandtabs(4))
+            q = QUOTE_RE.match(row)
+            depth, body = row[:q.end()].count(">"), row[q.end():].expandtabs(4)
+            if fence:
+                # A closer indented 4 more than its opener is the block's code, as in a fence about markdown.
+                if (f and f[1][0] == fence[0][0] and len(f[1]) >= len(fence[0]) and col - fence[1] < 4
+                        and not row[f.end():].strip()):
+                    fence = None
+                out.append(row)
+                prev, prev_depth = row, depth
+                continue
+            opener = f and (f[1][0] == "~" or "`" not in row[f.end():])  # ```x``` is inline code
+            indent, blank, item = len(body) - len(body.lstrip(" ")), not body.strip(), None
+            if not blank:
+                # An ordered list that does not start at 1 cannot interrupt a paragraph.
+                item = not THEMATIC_RE.match(body) and ITEM_RE.match(body)
+                if item and item[1] and in_para and not items and int(item[1]) != 1:
+                    item = None
+                # A row left of an item's text ends the item, unless it continues a paragraph lazily.
+                if not in_para or item or opener or HEADING_RE.match(body) or THEMATIC_RE.match(body) or depth > prev_depth:
+                    while items and (items[-1][0] > depth or items[-1][0] == depth and indent < items[-1][1]):
+                        items.pop()
+            base = items[-1][1] if items and items[-1][0] == depth else 0
+            # Indented code cannot interrupt a paragraph.
+            code = not blank and not opener and indent >= base + 4 and not in_para
+            if item and not code:
+                # The text starts 1-4 spaces past the marker; with more, or none, one space past it.
+                gap = len(item[2])
+                items.append((depth, item.end(2) - gap + (gap if 1 <= gap <= 4 and item.end() < len(body) else 1)))
+            in_para = not (blank or code or opener or HEADING_RE.match(body) or THEMATIC_RE.match(body))
+            prev_depth = depth
+            if opener:
+                flush()
+                fence = (f[1], col)
+                out.append(row)
+            elif code or blank:
+                flush()
+                out.append(row)
+            else:
+                # A quote starts a block; a plain row after a quoted one continues the quote's paragraph.
+                if (BLOCK_RE.match(row) or ONE_ROW_RE.match(prev)
+                        or row.lstrip().startswith(">") and not prev.lstrip().startswith(">")):
+                    flush()
+                para.append(row)
+            prev = row
+        flush()
+        return "\n".join(out)
+
+
+def warn(msg):
+    print(f"walkthrough: {msg}", file=sys.stderr)
 
 
 def prv_bin(args):
@@ -182,11 +348,19 @@ def create(args):
     head = git("rev-parse", "HEAD", cwd=wt)
     retry = f"fix it, then `walkthrough.py clean {name}` and create again"
 
+    # Bytes: text=True would stop at a file name that is not UTF-8.
+    r = subprocess.run(["git", "ls-files", "-z"], cwd=wt, capture_output=True)
+    if r.returncode != 0:
+        die(f"git ls-files failed: {r.stderr.decode('utf-8', 'replace').strip()}; {retry}")
+    linker = Linker(steps, marks, set(r.stdout.decode("utf-8", "surrogateescape").split("\0")) - {""})
+    # A summary that is not a string goes to prv as it is, as before links (prv drops it).
+    link = lambda t: linker.markdown(t) if isinstance(t, str) else t
     notes = {
-        "summary": spec.get("summary", ""),
+        "summary": link(spec.get("summary", "")),
         "commits": [{"sha": head, "summary": "Walkthrough marks only. Not for any PR."}],
         "notes": [{"path": s["path"], "line": marks[i], "side": "new",
-                   "text": (f"**{s['label']}.** " if s.get("label") else "") + s.get("note", s.get("marker", ""))}
+                   # Linked with its label: "**1.** - x" is a paragraph, not the list the note alone starts.
+                   "text": link((f"**{s['label']}.** " if s.get("label") else "") + s.get("note", s.get("marker", "")))}
                   for i, s in enumerate(steps)],
     }
     git_dir = git("rev-parse", "--absolute-git-dir", cwd=wt)

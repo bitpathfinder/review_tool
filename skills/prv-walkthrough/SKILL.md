@@ -29,7 +29,8 @@ Read the code first. Pick 3-10 places, in the order a reader should see them, an
 one write down the file, the line, a one-line mark and a note. Good notes:
 
 - say what the line does and why it matters for the question, in 2-5 sentences;
-- name the next step ("hands the request to `dispatch()`, mark 4");
+- name the next step ("hands the request to `dispatch()`, mark 4"); "mark N", `path:line` and
+  `dispatch()` become links on the page (step 3);
 - put a small ASCII diagram in a code block when the point is a sequence or a memory layout;
 - separate what was tested from what was read in the code.
 
@@ -68,6 +69,16 @@ Save it outside the repository (a scratch directory):
 - One step per line. Two points about one line go into one note.
 - `marker` and `label` must be one line. The note gets `**label.**` in front of it. A step with no `note`,
   `marker` or `label` gets an empty note, which prv drops.
+- Links, in the summary and the notes: write "mark N" with a step's label, and `path:line` or
+  `path:line-end` (bare, or alone in inline code) with the same line numbers as `line`. The script
+  turns "mark N" into `[mark N](#goto=PATH:MARK_LINE&view=all)`, and a place naming one file of the
+  repository into a link the same way, its numbers shifted past the marks above it in that file, so
+  the page jumps to the code the note names in any commit's view. Fenced code blocks and other
+  inline code stay as they are, and so does a hand-written `[text](#goto=...)` link, which therefore
+  needs the walkthrough commit's line numbers. Inline code naming a function, such as
+  `dispatch()`, opens its definition on the page. A label used by two steps is not linked, and
+  neither is a file name that matches several files; the script warns when one of them has marks.
+  Write the full path then.
 - `show_from` (optional): prv shows `show_from..HEAD` instead of `base..HEAD`. Set it to the
   PR's merge base to show the PR's own diff together with the marks.
 - `comment` (optional, per step): the comment prefix, when the file type is not one the

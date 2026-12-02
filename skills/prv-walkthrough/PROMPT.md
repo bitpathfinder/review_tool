@@ -34,6 +34,9 @@ checkout, never push or build the scratch branch.
    {"summary": "the question and the short answer, markdown",
     "commits": [{"sha": "<scratch commit sha>", "summary": "Walkthrough marks only. Not for any PR."}],
     "notes":   [{"path": "<file>", "line": <MARK's line>, "side": "new", "text": "**N.** <note>"}]}
+   In the texts, write a reference to another step as `[mark N](#goto=<file>:<its mark's line>&view=all)`,
+   and a place as `[file:line](#goto=<file>:<line>&view=all)`, its line shifted past the marks above it in
+   that file, so the reader can click it in any commit's view.
    Import it from the worktree: `prv explain --import NOTES.json <base>..HEAD`.
    It must report as many notes as steps; fewer means a wrong line, so fix it and import again.
 
