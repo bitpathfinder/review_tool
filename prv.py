@@ -583,6 +583,20 @@ class Repo:
         {"defs": [{path, line, kind, scope}], "left_out": files not searched, as too many or too large}."""
         if not isinstance(name, str) or not NAME_RE.match(name):
             raise GitError("not a name")
+        index, left = self._index(view)
+        return {"defs": self._defs_of(index, name), "left_out": left}
+
+    def definitions_many(self, view, names):
+        """{name: definitions} from one index: a rendered note looks up each of its code spans, and the
+        working tree's index is built again for every call. Names that are not names are left out."""
+        index, _ = self._index(view)
+        return {n: self._defs_of(index, n) for n in names if isinstance(n, str) and NAME_RE.match(n)}
+
+    @staticmethod
+    def _defs_of(index, name):
+        return [{"path": p, "line": n, "kind": k, "scope": sc} for p, n, k, sc in sorted(index.get(name, []))]
+
+    def _index(self, view):
         view = self.check_view(view)
         # A commit view's files never change; other committed views' for one base and head; the working tree's do.
         # The files are read at this head; the file list is not, so an index built across a commit is not kept.
@@ -599,9 +613,7 @@ class Repo:
                 if len(self._defs) >= 8:
                     self._defs.clear()
                 self._defs[key] = hit
-        index, left = hit
-        return {"defs": [{"path": p, "line": n, "kind": k, "scope": sc} for p, n, k, sc in sorted(index.get(name, []))],
-                "left_out": left}
+        return hit
 
     def _tag_index(self, view, head=None):
         ctags = universal_ctags()
@@ -3237,6 +3249,28 @@ def goto_place(repo, body):
     return place
 
 
+def place_paths(repo, path, view):
+    """The files a link's PATH names in the view's tree: PATH itself, else every file whose path ends in
+    /PATH. Notes and answers often name a file by its base name. Raises ChangeError."""
+    path = path.removeprefix("./") if isinstance(path, str) else path
+    if not (isinstance(path, str) and rel_path_ok(path)):
+        raise ChangeError("bad path")
+    if view and view not in ("all", "wt"):
+        try:
+            rev = repo.check_view(view)
+        except GitError:
+            raise ChangeError(f"{str(view)[:40]} is not a commit of this checkout") from None
+        if rev.startswith(SINCE):  # not a tree-ish: ls-tree would fail with git's own message
+            raise ChangeError("goto takes \"all\", \"wt\" or a commit of the range")
+        out = git(repo.root, "ls-tree", "-r", "--name-only", "-z", rev)
+    elif view == "wt":  # "All changes" is the head's tree: an untracked file there has nothing to show
+        out = git(repo.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    else:
+        out = git(repo.root, "ls-tree", "-r", "--name-only", "-z", repo.head_sha())
+    files = set(out.split("\0")) - {""}
+    return [path] if path in files else sorted(f for f in files if f.endswith("/" + path))
+
+
 def write_server_file(git_dir, host, port, token):
     """<git-dir>/prv/server.json: where `prv goto` finds this prv. Owner-only, as it holds the token."""
     path = os.path.join(git_dir, "prv", "server.json")
@@ -3363,7 +3397,25 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                     if not v.startswith(SINCE):
                         return self._json({"error": "range-diff needs a since view"}, 400)
                     return self._json({"range": repo.range_diff(v[len(SINCE):])})
+                if u.path == "/api/place":
+                    # A place link clicked in a note or an answer: checked as `prv goto` places are, for this page only.
+                    body = {k: v[0] for k, v in q.items() if k in ("path", "view")}
+                    try:
+                        for k in ("line", "end"):
+                            if k in q:
+                                body[k] = int(q[k][0])
+                        paths = place_paths(repo, body.get("path"), body.get("view"))
+                        if len(paths) != 1:
+                            return self._json({"paths": paths[:50]})
+                        return self._json({"place": goto_place(repo, {**body, "path": paths[0]})})
+                    except ValueError:
+                        return self._json({"error": "bad line"}, 400)
+                    except ChangeError as e:
+                        return self._json({"error": str(e)}, e.status)
                 if u.path == "/api/defs":
+                    if "names" in q:  # code spans of rendered markdown, which become links when defined
+                        names = q["names"][0].split(",")[:200]
+                        return self._json({"defs": repo.definitions_many(q.get("view", ["all"])[0], names)})
                     return self._json(repo.definitions(q.get("view", ["all"])[0], q.get("name", [""])[0]))
                 if u.path == "/api/since":
                     return self._json({"tips": repo.since_tips(github.head_sha() if github else None)})
@@ -5805,7 +5857,7 @@ span.queued{color:var(--accent)}
 .m .err{color:var(--err);white-space:pre-wrap;font-size:12px}
 .m .foot{font-size:11px;color:var(--muted);margin-top:4px}
 .md{overflow-x:auto}.md pre{background:var(--bg2);padding:8px;border-radius:6px;overflow:auto}
-.md code{font-family:ui-monospace,monospace;font-size:12px}.md p{margin:.4em 0}
+.md code{font-family:ui-monospace,monospace;font-size:12px}.md a[data-symlink]{cursor:pointer;color:var(--accent)}.md p{margin:.4em 0}
 .plain{white-space:pre-wrap}
 .composer{padding:8px 10px;display:flex;flex-direction:column;gap:6px}
 .composer textarea{width:100%;min-height:60px;padding:6px 8px;resize:vertical}
@@ -5989,6 +6041,7 @@ async function setView(v, scrollTo){
   S.view = v; S.diff = null; S.sel = null; S.sel0 = null; S.range = null; S.rdopen = new Set();
   const seq = S.seq = (S.seq || 0) + 1;
   S.diffHead = S.meta && headSha();  // read before the fetch: an older head only costs `prv goto` a reload
+  symCache = new Map();  // a reloaded view may define other names
   S.back = []; $('#back').hidden = true; $('#defpop').hidden = true; $('#srcpop').hidden = true;  // their places are lines of the old view
   // The old view's notes column; loadExplain sets it again. A Notes click before then must not restore it.
   document.body.classList.remove('xon'); S.xplaced = false;
@@ -6629,11 +6682,162 @@ function renderMd(text){
   if (window.marked && window.DOMPurify) {
     // Markdown comes from Claude or an imported file: data-*, id and class would reach the page's own click handlers and selectors,
     // a label's for= clicks a header button, a <style> element restyles the whole page, and a <textarea> is what submit() reads.
-    try { return `<div class="md">${DOMPurify.sanitize(marked.parse(text), {ALLOW_DATA_ATTR:false, FORBID_ATTR:['id', 'class', 'style', 'for'],
-      FORBID_TAGS:['style', 'form', 'input', 'textarea', 'select', 'button']})}</div>`; } catch(e){}
+    let h;
+    try { h = DOMPurify.sanitize(marked.parse(text), {ALLOW_DATA_ATTR:false, FORBID_ATTR:['id', 'class', 'style', 'for'],
+      FORBID_TAGS:['style', 'form', 'input', 'textarea', 'select', 'button']}); } catch(e){}
+    if (h !== undefined) {
+      try { h = linkMd(h); } catch(e){}  // no links rather than no markdown
+      return `<div class="md">${h}</div>`;
+    }
   }
   return `<div class="plain">${esc(text)}</div>`;
 }
+// Links in rendered markdown: places such as `commitlog.cc:120` open like `prv goto`, and inline code naming
+// something the view's files define opens its definition. Markdown cannot carry data-* (renderMd strips them),
+// so data-sym and data-symlink below are the page's own.
+const SRC_EXT = 'c|cc|cpp|cxx|h|hh|hpp|hxx|ipp|py|pyi|js|ts|go|rs|java|sh|md|txt|json|ya?ml|toml|cmake|proto|idl|sql|lua|cql';
+const PATH_PART = String.raw`(?:[\w.+-]+/)*[\w+-][\w.+-]*`;
+const LINE_NO = String.raw`([1-9]\d{0,8})`;  // the lines parseGoto takes: a link it drops would do nothing
+const PLACE_TEXT_RE = new RegExp(String.raw`(?<![\w/.-])(${PATH_PART}\.[A-Za-z]\w{0,9}):${LINE_NO}(?:-${LINE_NO})?(?![\w-])`, 'g');
+const PLACE_CODE_RE = new RegExp(String.raw`^(?:(${PATH_PART}\.[A-Za-z]\w{0,9}):${LINE_NO}(?:-${LINE_NO})?|(${PATH_PART}\.(?:${SRC_EXT})))$`);
+const SYM_RE = /^((?:[A-Za-z_]\w*(?:::|\.|->))*)([A-Za-z_]\w{0,199})(?:\(\))?$/;
+const SYM_SKIP = new Set(['true', 'false', 'nullptr', 'null', 'None', 'True', 'False', 'void', 'int', 'auto', 'const',
+  'return', 'std', 'self', 'this', 'char', 'bool', 'size_t', 'static', 'struct', 'class']);
+function gotoHref(path, line, end, view){
+  // '&', '#' and '%' would cut or change the path when read back; '+' too, for a reader that takes it as a space.
+  return `#goto=${path.replace(/[+%&#]/g, encodeURIComponent)}:${line}${end > line ? '-' + end : ''}${view ? '&view=' + encodeURIComponent(view) : ''}`;
+}
+function parseGoto(href){
+  // #goto=PATH[:LINE[-END]][&view=V]; anything else is no link. A '+' written in a link is a path's own,
+  // as in c++/x.h, not the space of a form.
+  if (typeof href !== 'string' || !href.startsWith('#goto=')) return null;
+  const q = new URLSearchParams(href.slice(1).replace(/\+/g, '%2B')), m = /^(.+?)(?::(\d+)(?:-(\d+))?)?$/.exec(q.get('goto') || '');
+  if (!m) return null;
+  const line = +(m[2] || 1), end = +(m[3] || line);
+  return line >= 1 && end >= line && end < 1e9 ? {path: m[1], line, end, view: q.get('view') || null} : null;
+}
+function linkMd(html){
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  const link = (path, line, end, kids) => {
+    const a = document.createElement('a');
+    a.setAttribute('href', gotoHref(path, line, end));
+    a.append(...kids);
+    return a;
+  };
+  for (const a of t.content.querySelectorAll('a[href^="#goto="]')) if (!parseGoto(a.getAttribute('href'))) a.removeAttribute('href');
+  for (const c of t.content.querySelectorAll('code')) {
+    if (c.closest('pre, a')) continue;
+    const s = c.textContent.trim(), m = PLACE_CODE_RE.exec(s);
+    if (m) c.replaceWith(link(m[1] || m[4], +(m[2] || 1), +(m[3] || m[2] || 1), [c.cloneNode(true)]));
+    else if (SYM_RE.test(s) && !SYM_SKIP.has(s.replace(/\(\)$/, ''))) c.setAttribute('data-sym', '');
+  }
+  const walk = document.createTreeWalker(t.content, NodeFilter.SHOW_TEXT), texts = [];
+  for (let n; (n = walk.nextNode());) if (!n.parentElement?.closest('a, code, pre')) texts.push(n);
+  for (const n of texts) {
+    const s = n.data, frag = document.createDocumentFragment();
+    let at = 0;
+    for (const m of s.matchAll(PLACE_TEXT_RE)) {
+      frag.append(s.slice(at, m.index), link(m[1], +m[2], +(m[3] || m[2]), [m[0]]));
+      at = m.index + m[0].length;
+    }
+    if (at) { frag.append(s.slice(at)); n.replaceWith(frag); }
+  }
+  return t.innerHTML;
+}
+let symCache = new Map(), symWant = null;  // view and name -> the view's definitions of name; the batch being gathered
+function symDefs(view, name){
+  // One request for the names of a whole render: each request may build the view's ctags index.
+  const key = view + '\n' + name;
+  if (!symCache.has(key)) symCache.set(key, new Promise(res => {
+    if (!symWant || symWant.view !== view || symWant.names.size >= 100) {
+      const w = symWant = {view, names: new Map()};
+      setTimeout(() => symFetch(w), 30);
+    }
+    symWant.names.set(name, res);
+  }));
+  return symCache.get(key);
+}
+async function symFetch(w){
+  if (symWant === w) symWant = null;
+  let defs = {};
+  try { defs = (await api('/api/defs?view=' + encodeURIComponent(w.view) + '&names=' + encodeURIComponent([...w.names.keys()].join(',')))).defs; }
+  catch(e){  // no ctags, or a view gone: no links now, and a later render asks again
+    for (const n of w.names.keys()) symCache.delete(w.view + '\n' + n);
+  }
+  for (const [n, res] of w.names) res(Object.hasOwn(defs, n) ? defs[n] : []);  // not defs.constructor of a failed batch's {}
+}
+async function linkSym(code){
+  // A link only when the view's files define the name: a link to "No definition" would be noise.
+  code.removeAttribute('data-sym');
+  const m = SYM_RE.exec(code.textContent.trim()), view = S.view;
+  if (!m || !view) return;
+  const all = await symDefs(view, m[2]), qual = m[1].replace(/(::|\.|->)$/, '');
+  if (S.view !== view || !code.isConnected || !all.length) return;
+  const scoped = qual ? all.filter(d => d.scope && (d.scope === qual || d.scope.endsWith('::' + qual) || d.scope.endsWith('.' + qual))) : [];
+  const a = document.createElement('a');
+  a.setAttribute('data-symlink', '');
+  a.title = 'Go to the definition';
+  a._defs = scoped.length ? scoped : all;
+  a._name = m[2];
+  code.replaceWith(a);
+  a.append(code);
+}
+new MutationObserver(recs => {
+  for (const r of recs) for (const n of r.addedNodes) {
+    if (n.nodeType !== 1) continue;
+    if (n.matches('code[data-sym]')) linkSym(n);
+    n.querySelectorAll('code[data-sym]').forEach(linkSym);
+  }
+}).observe(document.body, {childList: true, subtree: true});
+function backFrom(){
+  // Where Back returns to after a jump from a note: the first line in the window.
+  const p = S.diff && pageAnchor();
+  return p && p.line != null ? {seq: S.seq, path: filePath(S.diff.files[p.i]), side: p.side, line: p.line, top: p.top} : null;
+}
+async function placeJump(e, p, from){
+  if (!p) return;
+  const view = p.view || linkView(), seq = S.seq;
+  let r;
+  try { r = await api('/api/place?' + new URLSearchParams({path: p.path, line: p.line, end: p.end, view})); }
+  catch(err){ return S.seq === seq && navNote(`${navLabel(p)}: ${err.message}`); }
+  // The reviewer picked another view meanwhile; the place, in the old one, would switch back to it.
+  if (S.seq !== seq) return;
+  if (r.paths) {
+    if (!r.paths.length) return navNote(`No file ${p.path} in ${viewLabel(view)}`);
+    return defPop(e, r.paths.map(x => `<div><a href="${esc(gotoHref(x, p.line, p.end, p.view))}">${esc(x)}:${p.line}</a></div>`).join(''));
+  }
+  if (await goPlace({...r.place, link: true}) && from && S.seq === from.seq) pushBack(from);
+}
+async function symJump(e, defs, name, from){
+  const seq = S.seq;
+  if (defs.length === 1) {
+    if (await (from ? jumpFrom(from, defs[0]) : showLine(defs[0].path, defs[0].line))) return hideSrc();
+    // As in gotoDef: "Whole file" may have scrolled the page, and its scroll event would close the list.
+    if (S.seq !== seq) return;
+    await new Promise(requestAnimationFrame);
+    if (S.seq !== seq) return;
+  }
+  S.defs = defs; S.defFrom = from;
+  defPop(e, defListHtml(defs, name));
+}
+function linkView(){ return S.view.startsWith(SINCE) ? 'all' : S.view; }  // goto has no "Changes since" views
+document.addEventListener('mousedown', e => {
+  // A new tab knows only the href: give it the view the link is pressed in, before any click or menu uses it.
+  const a = e.target.closest('.md a[href^="#goto="], #defpop a[href^="#goto="]'), p = a && parseGoto(a.getAttribute('href'));
+  if (p && !p.view && S.view) a.setAttribute('href', gotoHref(p.path, p.line, p.end, linkView()));
+}, true);
+document.addEventListener('click', e => {
+  const a = e.target.closest('.md a[href^="#goto="], #defpop a[href^="#goto="], .md a[data-symlink]');
+  // A modified click keeps the browser's meaning, such as a new tab, which opens at the place.
+  if (!a || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  $('#defpop').hidden = true;
+  if (!S.diff) return;
+  const from = backFrom();
+  if (a._defs) symJump(e, a._defs, a._name, from);
+  else placeJump(e, parseGoto(a.getAttribute('href')), from);
+});
 function msgHtml(m, running){
   if (m.role === 'user') return `<div class="m user"><div class="who">You${m.edits ? ' · edits allowed' : ''}${m.queued ? ' · <span class="queued">queued for the batch</span>' : ''}</div>${esc(m.text)}</div>`;
   let h = '<div class="m asst">';
@@ -7811,16 +8015,17 @@ $('#defpop').addEventListener('click', e => {
   const a = e.target.closest('[data-def]'); if (!a) return;
   $('#defpop').hidden = true;
   const d = S.defs[+a.dataset.def];
-  if (S.defFrom) jumpFrom(S.defFrom, d);
-  else showLine(d.path, d.line).then(ok => { if (ok) hideSrc(); });  // from the source popup: no line to return to, and it would cover the line
+  // A source popup, earlier or the one clicked from, would cover the line; from the popup there is no line to return to.
+  (S.defFrom ? jumpFrom(S.defFrom, d) : showLine(d.path, d.line)).then(ok => { if (ok) hideSrc(); });
 });
+function pushBack(from){
+  S.back.push(from);
+  if (S.back.length > 50) S.back.shift();
+  $('#back').hidden = false;
+}
 async function jumpFrom(from, d){
   const ok = await showLine(d.path, d.line);
-  if (ok && S.seq === from.seq) {
-    S.back.push(from);
-    if (S.back.length > 50) S.back.shift();
-    $('#back').hidden = false;
-  }
+  if (ok && S.seq === from.seq) pushBack(from);
   return ok;
 }
 function goBack(){
@@ -8107,6 +8312,7 @@ async function navLoop(){
   }
 }
 function navLabel(p){ return `${p.path}:${p.line}${p.end > p.line ? '-' + p.end : ''}`; }
+function navAsk(p){ return p.link ? 'The link asks to show' : 'Claude asked to show'; }
 // With no commits in the range, HEAD is the base.
 function headSha(){ return S.meta.commits.at(-1)?.sha ?? S.meta.base; }
 let navQueue = Promise.resolve();
@@ -8114,25 +8320,26 @@ function goPlace(p, force){
   // One jump at a time: an older one whose "Whole file" fetch ends last would scroll and mark over the newer one.
   // A jump that a newer one replaced before it started is skipped.
   const n = S.navN = (S.navN || 0) + 1;
-  if (document.hidden) { S.navUnseen = true; setTitle(); }
+  if (document.hidden && !p.link) { S.navUnseen = true; setTitle(); }  // a link opened in a background tab was the reviewer's own
   if (p.draft) loadGitHub();  // the Review card shows the new pending comment
   navQueue = navQueue.then(() => S.navN === n && navJump(p, force, n))
-    .catch(e => navNote(`Claude asked to show ${navLabel(p)}: ${e.message}`));
-  return navQueue;
+    .catch(e => { navNote(`${navAsk(p)} ${navLabel(p)}: ${e.message}`); return false; });
+  return navQueue;  // true once the place shows in the diff
 }
 async function navJump(p, force, n){
   // The session numbers lines as its files are now: "Uncommitted changes" may have changed since the page
   // drew it, and "All changes" has when HEAD moved. Reload either, or the jump lands on old line numbers.
   // S.diffHead, not S.meta: loadMeta() runs without a reload too, here and when a batch or an edit ends.
-  const stale = S.diff && p.view === S.view && (p.view === 'wt' || p.view === 'all' && p.head !== S.diffHead);
+  // A clicked link names lines of the text on the page, as Ctrl-click does; a reload would also drop Back.
+  const stale = !p.link && S.diff && p.view === S.view && (p.view === 'wt' || p.view === 'all' && p.head !== S.diffHead);
   if (p.view !== S.view || !S.diff || stale) {  // no S.diff: the view is still loading, or its diff failed
     // The session may have committed or edited files since the page loaded.
     if (!viewOk(p.view) || stale) { await loadMeta().catch(() => {}); renderSide(); }
     if (S.navN !== n) return;
-    if (!viewOk(p.view)) return navNote(`Claude asked to show ${navLabel(p)} in a view this page does not have; refresh`);
+    if (!viewOk(p.view)) return navNote(`${navAsk(p)} ${navLabel(p)} in a view this page does not have; refresh`);
     // Switching views drops the composers; keep a text being written.
     if (!force && [...document.querySelectorAll('#main textarea')].some(t => t.value.trim()))
-      return navNote(`Claude asked to show ${navLabel(p)} in ${viewLabel(p.view)}`, p);
+      return navNote(`${navAsk(p)} ${navLabel(p)} in ${viewLabel(p.view)}`, p);
     await setView(p.view);
     if (S.navN !== n || S.view !== p.view || !S.diff) return;
   }
@@ -8140,12 +8347,19 @@ async function navJump(p, force, n){
   if (S.navN !== n || S.seq !== seq) return;  // another place, or the reviewer picked or refreshed a view
   const rev = isCommit(S.view) ? S.view : headSha();
   // A popup from an earlier place would cover this one; hideSrc() also drops a srcPop() still loading.
-  if (ok) { hideSrc(); navNote(`Claude: ${navLabel(p)}`, null, 4000); }
-  else if (p.side !== 'old' && rev) {
-    srcPop(rev, p.path, p.line);
-    navNote(`Claude: ${navLabel(p)}, which ${viewLabel(S.view)} does not change`, null, 4000);
+  const who = p.link ? '' : 'Claude: ';  // a clicked link needs no word on why the page moved
+  if (ok) {
+    hideSrc();
+    if (!p.link) navNote(`Claude: ${navLabel(p)}`, null, 4000);
+    else $('#navnote').hidden = true;  // an earlier note is about another place
+    return true;
   }
-  else navNote(`Claude asked to show ${navLabel(p)}, which ${viewLabel(S.view)} does not have`);
+  if (p.side !== 'old' && rev) {
+    srcPop(rev, p.path, p.line);
+    navNote(`${who}${navLabel(p)}, which ${viewLabel(S.view)} does not change`, null, 4000);
+  }
+  else navNote(`${navAsk(p)} ${navLabel(p)}, which ${viewLabel(S.view)} does not have`);
+  return false;
 }
 let navMarked = [];
 async function showPlace(p){
@@ -8193,7 +8407,9 @@ document.addEventListener('visibilitychange', () => {
   catch(e){ $('#main').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   loadBatch();
   const hv = new URLSearchParams(location.hash.slice(1)).get('view');
-  setView(hv && viewOk(hv) ? hv : (!S.meta.commits.length && S.meta.dirty ? 'wt' : 'all'));
+  const hg = parseGoto(location.hash);  // a place link opened in a new tab; setView() rewrites the hash
+  setView(hv && viewOk(hv) ? hv : (!S.meta.commits.length && S.meta.dirty ? 'wt' : 'all'))
+    .then(() => { if (hg && S.diff) placeJump({clientX: 80, clientY: 120}, hg, null); });
   navLoop();
 })();
 </script>

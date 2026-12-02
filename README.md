@@ -301,6 +301,12 @@ Nothing is posted until you post the review. The lines must be in one hunk of th
 in the head commit. A file with uncommitted changes is refused, since its line numbers may differ from
 the head's.
 
+Notes, answers and comments link the same way. A place such as `commitlog.cc:2083`, `src/foo.cc:12-20`
+or a link to `#goto=PATH:LINE[-END]` (with an optional `&view=<sha>`) opens like `prv goto`, in this tab only;
+a bare file name opens the one file of that name, or a list when several have it. Inline code naming
+something the view's files define, such as `segment::cycle` or `allocate()`, opens its definition, as
+Ctrl-click on code does. **Back** returns to the lines shown before the jump.
+
 Both find the prv serving the checkout through `<git-dir>/prv/server.json`, which holds its port and
 token and is readable only by you. To teach a session, add a line such as this to its `CLAUDE.md`:
 "To show me code, run `prv goto PATH:LINE`; to propose a review comment, run `prv draft PATH:LINE TEXT`."

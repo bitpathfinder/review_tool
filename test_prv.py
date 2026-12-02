@@ -2445,6 +2445,17 @@ class DefinitionsTest(unittest.TestCase):
         self.assertEqual(self.defs(self.c1, "bar"), [])  # a.cc is not in the first commit
         self.assertEqual(self.defs("all", "nothing"), [])
 
+    def test_many_names_from_one_index(self):
+        # Rendered markdown asks for all its code spans at once; the working tree's index is not cached.
+        built = []
+        tag_index = self.repo._tag_index
+        self.repo._tag_index = lambda *a: built.append(a) or tag_index(*a)
+        self.write("a.cc", '#include "a.hh"\nint ns::foo::bar(int x) {\n    return x + 2;\n}\nstatic int helper() { return 0; }\n')
+        got = self.repo.definitions_many("wt", ["bar", "helper", "util", "not a name", 5])
+        self.assertEqual({n: [(d["path"], d["line"]) for d in ds] for n, ds in got.items()},
+                         {"bar": [("a.cc", 2)], "helper": [("a.cc", 5)], "util": []})  # only a.cc has uncommitted changes
+        self.assertEqual(len(built), 1)
+
     def test_the_working_tree_view_reads_the_files_on_disk(self):
         self.write("my tool.py", "import os\n\n\ndef util():\n    return 2\n")
         self.assertEqual(self.defs("wt", "util"), [("my tool.py", 4, "function", "")])
@@ -3613,7 +3624,8 @@ const S = {view: 'all', seq: 1, diff: DIFF, diffHead: 'c'.repeat(40), meta: {com
 let composers = [];  // the textareas in #main
 const document = {hidden: false, querySelectorAll: () => composers, getElementById: () => ({classList: {remove(){}}})}, rows = {};
 const innerHeight = 900; function scrollBy(){}
-const $ = sel => { const m = /#f(\d+) td\.code\[data-k="(\d+)"\]/.exec(sel); if (!m) return null;
+const navnote = {hidden: false};
+const $ = sel => { if (sel === '#navnote') return navnote; const m = /#f(\d+) td\.code\[data-k="(\d+)"\]/.exec(sel); if (!m) return null;
   const tr = rows[m[1] + ':' + m[2]] ||= {cl: new Set(), classList: {add(c){ tr.cl.add(c); }, remove(c){ tr.cl.delete(c); }},
                                           getBoundingClientRect: () => ({top: 0})};
   return {closest: () => tr}; };
@@ -3631,7 +3643,7 @@ const place = (line, more) => ({path: 'a.txt', line, end: line, view: 'all', sid
 """
 
     def run_js(self, body):
-        names = ["filePath", "lineAt", "navLabel", "headSha", "goPlace", "navJump", "showPlace"]
+        names = ["filePath", "lineAt", "navLabel", "navAsk", "headSha", "goPlace", "navJump", "showPlace"]
         # One-line functions first: the multi-line pattern would run on to the next function's closing brace.
         fns = "".join(re.search(rf"^(?:async )?function {n}\([^\n]*}}\n|^(?:async )?function {n}\(.*?\n}}\n",
                                 prv.PAGE, re.S | re.M).group(0) for n in names)
@@ -3711,6 +3723,156 @@ const place = (line, more) => ({path: 'a.txt', line, end: line, view: 'all', sid
         r = self.run_js("DIFF.files.push({new_path: 'c.txt', status: 'M', flat: [{t: '+', n: 4}]});"
                         "await goPlace(place(4, {path: 'c.txt', side: 'old'}));")
         self.assertEqual(r, {"log": ["note:Claude asked to show c.txt:4, which all does not have"], "marked": []})
+
+    def test_a_clicked_link_says_nothing_of_claude_and_tells_if_it_showed(self):
+        # placeJump() pushes Back only when the place shows in the diff.
+        r = self.run_js("log.push('shown:' + !!await goPlace(place(2, {link: true})));"
+                        "log.push('shown:' + !!await goPlace(place(5, {path: 'b.txt', link: true})));"
+                        "composers = [{value: 'x'}]; log.push('shown:' + !!await goPlace(place(2, {view: 'c'.repeat(40), link: true})));")
+        self.assertEqual(r["log"], ["show:2", "shown:true", "src:c:b.txt:5", "note:b.txt:5, which all does not change",
+                                    "shown:false", "note:The link asks to show a.txt:2 in " + "c" * 40 + " [Go]", "shown:false"])
+
+    def test_a_link_in_the_view_shown_jumps_without_a_reload(self):
+        # Its lines are the page's text, as for Ctrl-click; a reload would also drop Back and a composer's text.
+        r = self.run_js("S.view = 'wt'; composers = [{value: 'x'}]; navnote.hidden = false;"
+                        "log.push('shown:' + !!await goPlace(place(2, {view: 'wt', link: true})), 'note hidden:' + navnote.hidden);"
+                        "S.view = 'all'; log.push('shown:' + !!await goPlace(place(3, {head: 'd'.repeat(40), link: true})));")
+        self.assertEqual(r["log"], ["show:2", "shown:true", "note hidden:true", "show:3", "shown:true"])
+
+    def test_only_a_session_place_marks_a_background_tab(self):
+        # The ● tells that `prv goto` moved a tab out of sight; a link the reviewer opened in a new tab did not.
+        r = self.run_js("document.hidden = true; await goPlace(place(2, {link: true})); log.push('link:' + !!S.navUnseen);"
+                        "await goPlace(place(3)); log.push('session:' + !!S.navUnseen);")
+        self.assertEqual([x for x in r["log"] if ":" in x and x.split(":")[0] in ("link", "session")], ["link:false", "session:true"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class LinkJumpTest(unittest.TestCase):
+    """The page's placeJump() and symJump() in node, with the requests and the popups stubbed."""
+    STUBS = r"""
+const log = [], tick = ms => new Promise(r => setTimeout(r, ms)), SINCE = 'since:', S = {view: 'all', seq: 1};
+let api = async () => ({place: {path: 'a.txt', line: 2, end: 2, view: 'all'}});
+async function goPlace(p){ log.push('go:' + p.path + ':' + p.link); return true; }
+function navNote(t){ log.push('note:' + t); } function navLabel(p){ return p.path + ':' + p.line; }
+function viewLabel(v){ return v; } function defPop(){ log.push('pop'); } function defListHtml(){ return ''; }
+function pushBack(){ log.push('back'); } function hideSrc(){ log.push('hide'); } function esc(s){ return s; }
+function gotoHref(){ return ''; } const requestAnimationFrame = f => { log.push('frame'); setTimeout(f, 0); };
+let jumpFrom = async () => { log.push('jump'); return false; };
+const from = {seq: 1}, p = {path: 'a.txt', line: 2, end: 2, view: null};
+"""
+
+    def run_js(self, body):
+        fns = re.search(r"^function linkView\(.*\n", prv.PAGE, re.M).group(0)  # one line: the pattern below would run on
+        fns += "".join(re.search(rf"^async function {n}\(.*?\n}}\n", prv.PAGE, re.S | re.M).group(0)
+                       for n in ("placeJump", "symJump"))
+        js = (self.STUBS + fns + "(async () => { try {" + body + "} catch(e){ log.push('error:' + e.message); }"
+              "await tick(20); process.stdout.write(JSON.stringify(log)); })();")
+        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+    def test_a_place_link_jumps_and_pushes_back(self):
+        self.assertEqual(self.run_js("await placeJump({}, p, from);"), ["go:a.txt:true", "back"])
+
+    def test_a_place_answered_after_a_view_switch_is_dropped(self):
+        # The place is in the old view: goPlace() would switch back to it.
+        self.assertEqual(self.run_js("api = async () => { S.seq++; return {place: {path: 'a.txt'}}; }; await placeJump({}, p, from);"), [])
+        self.assertEqual(self.run_js("api = async () => { S.seq++; throw new Error('gone'); }; await placeJump({}, p, from);"), [])
+
+    def test_a_definition_this_view_cannot_show_lists_after_the_next_frame(self):
+        # "Whole file" may scroll the page, and that scroll event would close a list shown at once.
+        self.assertEqual(self.run_js("await symJump({}, [{path: 'b.cc', line: 3}], 'f', from);"), ["jump", "frame", "pop"])
+        self.assertEqual(self.run_js("jumpFrom = async () => (S.seq++, false); await symJump({}, [{path: 'b.cc', line: 3}], 'f', from);"), [])
+        self.assertEqual(self.run_js("jumpFrom = async () => true; await symJump({}, [{path: 'b.cc', line: 3}], 'f', from);"), ["hide"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class SymLinkTest(unittest.TestCase):
+    """The page's linkSym() in node: which code spans become definition links, and the requests they cost."""
+    STUBS = r"""
+const log = [], tick = ms => new Promise(r => setTimeout(r, ms)), S = {view: 'all'};
+const DEFS = {cycle: [{path: 's.cc', scope: 'db::segment'}, {path: 't.cc', scope: 'other'}], alloc: [{path: 'a.cc', scope: ''}]};
+async function api(url){ log.push(decodeURIComponent(url)); return {defs: DEFS}; }
+const document = {createElement: () => ({setAttribute(){}, append(){}})};
+const code = text => ({textContent: text, isConnected: true, removeAttribute(){}, replaceWith(a){ this.link = a; }});
+const links = cs => cs.map(c => c.link ? c.link._defs.map(d => d.path).join(',') : '-');
+"""
+
+    def run_js(self, body):
+        src = re.search(r"^const SYM_RE = .*\n", prv.PAGE, re.M).group(0) + re.search(r"^let symCache = .*\n", prv.PAGE, re.M).group(0)
+        src += "".join(re.search(rf"^(?:async )?function {n}\(.*?\n}}\n", prv.PAGE, re.S | re.M).group(0)
+                       for n in ("symDefs", "symFetch", "linkSym"))
+        js = (self.STUBS + src + "(async () => { try {" + body + "} catch(e){ log.push('error:' + e.message); }"
+              "process.stdout.write(JSON.stringify(log)); })();")
+        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+    def test_one_request_per_render_and_the_qualifier_picks_the_scope(self):
+        r = self.run_js("const cs = ['db::segment::cycle()', 'segment::cycle', 'cycle', 'nothing', 'x::alloc'].map(code);"
+                        "await Promise.all(cs.map(linkSym)); log.push(...links(cs));")
+        # A qualifier no scope matches, such as a variable, keeps every definition.
+        self.assertEqual(r, ["/api/defs?view=all&names=cycle,nothing,alloc", "s.cc", "s.cc", "s.cc,t.cc", "-", "a.cc"])
+
+    def test_another_view_or_a_full_batch_asks_again(self):
+        r = self.run_js("await Promise.all([symDefs('all', 'cycle'), symDefs('wt', 'cycle'), symDefs('all', 'cycle')]);"
+                        "await Promise.all(Array.from({length: 150}, (_, i) => symDefs('all', 'n' + i)));")
+        asked = [re.fullmatch(r"/api/defs\?view=(\w+)&names=(.*)", u).groups() for u in r]
+        self.assertEqual([(v, len(n.split(",")), n.split(",")[0]) for v, n in asked],
+                         [("all", 1, "cycle"), ("wt", 1, "cycle"), ("all", 100, "n0"), ("all", 50, "n100")])
+
+    def test_a_failed_request_is_asked_again_later(self):
+        # No ctags yet, or the server restarting: the names must not stay "undefined" until the next view.
+        r = self.run_js("let fail = true; api = async url => { log.push('ask'); if (fail) throw new Error('down'); return {defs: DEFS}; };"
+                        "const a = code('cycle'); await linkSym(a); fail = false; const b = code('cycle'); await linkSym(b);"
+                        "log.push(...links([a, b]));")
+        self.assertEqual(r, ["ask", "ask", "-", "s.cc,t.cc"])
+
+    def test_a_failed_request_links_no_name_of_object_prototype(self):
+        # The failed batch's answer is {}: its inherited constructor or hasOwnProperty are no definitions.
+        r = self.run_js("api = async () => { throw new Error('down'); };"
+                        "const cs = ['constructor', 'hasOwnProperty()', 'toString'].map(code);"
+                        "await Promise.all(cs.map(linkSym)); log.push(...links(cs));")
+        self.assertEqual(r, ["-", "-", "-"])
+
+    def test_a_link_waits_for_its_view(self):
+        # The reviewer switched views, or the note was re-rendered, while the request ran.
+        r = self.run_js("const a = code('cycle'), b = code('alloc'), pa = linkSym(a), pb = linkSym(b);"
+                        "S.view = 'wt'; b.isConnected = false; await Promise.all([pa, pb]); log.push(...links([a, b]));")
+        self.assertEqual(r[1:], ["-", "-"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class MdLinkTest(unittest.TestCase):
+    """The page's parsing of place and symbol links in rendered markdown."""
+    CONSTS = ["SRC_EXT", "PATH_PART", "LINE_NO", "PLACE_TEXT_RE", "PLACE_CODE_RE", "SYM_RE"]
+
+    def js(self, expr, *names):
+        return node_eval(expr, (*self.CONSTS, *names))
+
+    def test_goto_hrefs_round_trip(self):
+        r = self.js("[gotoHref('a/b.cc', 12, 12), gotoHref('c++/x.h', 3, 9, 'abc'), parseGoto(gotoHref('c++/x.h', 3, 9, 'abc'))]",
+                    "gotoHref", "parseGoto")
+        self.assertEqual(r, ["#goto=a/b.cc:12", "#goto=c%2B%2B/x.h:3-9&view=abc",
+                             {"path": "c++/x.h", "line": 3, "end": 9, "view": "abc"}])
+
+    def test_parse_goto_takes_only_its_own_form(self):
+        cases = ["#goto=a.cc", "#goto=a.cc:7", "#goto=a.cc:7-9", "#goto=a.cc:9-7", "#goto=a.cc:0", "#goto=",
+                 "#view=all", "javascript:alert(1)", None, "#goto=a.cc:7&view=all", "#goto=c++/x.h:3"]
+        self.assertEqual(self.js(f"{json.dumps(cases)}.map(parseGoto)", "parseGoto"), [
+            {"path": "a.cc", "line": 1, "end": 1, "view": None}, {"path": "a.cc", "line": 7, "end": 7, "view": None},
+            {"path": "a.cc", "line": 7, "end": 9, "view": None}, None, None, None, None, None, None,
+            {"path": "a.cc", "line": 7, "end": 7, "view": "all"},
+            {"path": "c++/x.h", "line": 3, "end": 3, "view": None}])  # a link written by hand, '+' left as is
+
+    def test_places_in_text(self):
+        text = ("see commitlog.cc:2083 and db/commitlog/segment.hh:10-20, not http://host.com:8080 or 10:30, "
+                "x/y.cc:5, (a.py:3), b.cc:0, c.cc:1234567890.")
+        self.assertEqual(self.js(f"[...{json.dumps(text)}.matchAll(PLACE_TEXT_RE)].map(m => m.slice(1))"), [
+            ["commitlog.cc", "2083", None], ["db/commitlog/segment.hh", "10", "20"], ["x/y.cc", "5", None],
+            ["a.py", "3", None]])  # parseGoto drops line 0 and 10 digits: no link that does nothing
+
+    def test_inline_code_kinds(self):
+        codes = ["commitlog.cc:2083", "db/commitlog.cc", "commitlog.cc", "foo.bar", "segment::cycle",
+                 "allocate_when_possible()", "self.x->y", "a + b", "x()", "9lives", "a.cc:0"]
+        self.assertEqual(self.js(f"{json.dumps(codes)}.map(c => PLACE_CODE_RE.test(c) ? 'place' : SYM_RE.test(c) ? 'sym' : '')"),
+                         ["place", "place", "place", "sym", "sym", "sym", "sym", "", "sym", "", ""])
 
 
 class GotoTest(unittest.TestCase):
@@ -3835,6 +3997,51 @@ class GotoTest(unittest.TestCase):
         with mock.patch.object(urllib.request, "build_opener", return_value=Opener()):
             with self.assertRaisesRegex(ValueError, "cannot reach prv"):
                 prv.call_server("http://127.0.0.1:1", "t", "/api/goto", {})
+
+    def test_place_paths_finds_a_file_by_its_name(self):
+        self.serve()
+        paths = lambda p, v="all": prv.place_paths(self.repo, p, v)
+        self.assertEqual(paths("sub/b.txt"), ["sub/b.txt"])
+        self.assertEqual(paths("b.txt"), ["sub/b.txt"])  # notes name files by their base name
+        self.assertEqual(paths("./a.txt"), ["a.txt"])
+        self.assertEqual(paths("ub/b.txt"), [])  # whole path parts only
+        self.assertEqual(paths("b.txt", self.c1), [])  # c1's tree has no sub/b.txt
+        self.assertEqual(paths("b.txt", self.c2[:8]), ["sub/b.txt"])
+        os.makedirs(os.path.join(self.work, "other"))
+        self.write("other/b.txt", "x\n")  # untracked: the working tree has it, the head's tree does not
+        self.assertEqual(paths("b.txt", "wt"), ["other/b.txt", "sub/b.txt"])
+        self.assertEqual(paths("b.txt"), ["sub/b.txt"])
+        for bad in ["../a.txt", "/etc/passwd", "", None]:
+            with self.assertRaises(prv.ChangeError):
+                paths(bad)
+        with self.assertRaisesRegex(prv.ChangeError, "is not a commit"):
+            paths("a.txt", "f" * 40)
+        with self.assertRaisesRegex(prv.ChangeError, "goto takes"):  # a link may name any view
+            paths("a.txt", prv.SINCE + self.c1)
+
+    def test_place_route_checks_a_link_for_this_page_only(self):
+        self.serve()
+
+        def get(query):
+            r = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/place?{query}", headers={"X-Prv-Token": "tok"})
+            try:
+                with urllib.request.urlopen(r) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+        code, r = get("path=b.txt&line=2&end=3&view=all")
+        self.assertEqual((code, r["place"]["path"], r["place"]["line"], r["place"]["end"], r["place"]["view"]),
+                         (200, "sub/b.txt", 2, 3, "all"))
+        self.assertEqual(self.nav.seq, 0)  # other tabs do not move
+        self.assertEqual(get(f"path=a.txt&view={self.c1}")[1]["place"]["line"], 1)
+        self.assertEqual(get("path=nosuch.txt&line=1&view=all"), (200, {"paths": []}))
+        os.makedirs(os.path.join(self.work, "other"))
+        self.write("other/b.txt", "x\n")
+        self.assertEqual(get("path=b.txt&line=1&view=wt"), (200, {"paths": ["other/b.txt", "sub/b.txt"]}))
+        self.assertEqual(get("path=a.txt&line=x&view=all"), (400, {"error": "bad line"}))
+        self.assertEqual(get("path=a.txt&line=3&end=2&view=all"), (400, {"error": "bad line"}))
+        self.assertEqual(get("path=../a.txt&view=all"), (400, {"error": "bad path"}))
 
     def test_goto_warns_when_prv_shows_another_head(self):
         self.serve()
@@ -4076,6 +4283,14 @@ class ServerTest(unittest.TestCase):
             self.req("/api/defs?view=all&name=a%20b")
         with cm.exception as e:
             self.assertEqual((e.code, json.loads(e.read())), (400, {"error": "not a name"}))
+        # A rendered note's code spans in one request: names that are not names are left out, and at most 200 are looked up.
+        self.assertEqual(json.loads(self.req("/api/defs?view=all&names=one,two,a%20b")), {"defs": {"one": [], "two": []}})
+        many = json.loads(self.req("/api/defs?view=all&names=" + ",".join(f"n{i}" for i in range(250))))["defs"]
+        self.assertEqual((len(many), "n199" in many, "n200" in many), (200, True, False))
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.req("/api/defs?view=nosuch&names=one")
+        with cm.exception as e:
+            self.assertEqual(e.code, 400)
 
     def test_second_stop_kills_claude_that_ignores_sigterm(self):
         proc = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 30"], start_new_session=True)
