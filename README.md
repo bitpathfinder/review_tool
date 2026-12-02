@@ -310,7 +310,10 @@ Notes, answers and comments link the same way. A place such as `commitlog.cc:208
 or a link to `#goto=PATH:LINE[-END]` (with an optional `&view=<sha>`) opens like `prv goto`, in this tab only;
 a bare file name opens the one file of that name, or a list when several have it. Inline code naming
 something the view's files define, such as `segment::cycle` or `allocate()`, opens its definition, as
-Ctrl-click on code does. **Back** returns to the lines shown before the jump.
+Ctrl-click on code does. In a code block with no language, such as a call path, places link the
+same way, and so do qualified names (`segment::cycle`) and names called with `(`; a block marked with
+a language (` ```cpp `) is code to read as it is and gets no links. **Back** returns to the lines shown
+before the jump.
 
 Both find the prv serving the checkout through `<git-dir>/prv/server.json`, which holds its port and
 token and is readable only by you. To teach a session, add a line such as this to its `CLAUDE.md`:

@@ -6678,6 +6678,11 @@ function setMode(th, mode, remember){
   if (remember) ls.set('prv:linemode', mode);
 }
 
+// marked's class="language-x" on a fenced block's <code>, the only class markdown keeps: it tells linkMd real code
+// from a call path. A value of that one form names no class of the page's own.
+if (window.DOMPurify) DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+  if (node.nodeName === 'CODE' && data.attrName === 'class' && /^language-[\w+#-]{1,40}$/.test(data.attrValue)) data.forceKeepAttr = true;
+});
 function renderMd(text){
   if (window.marked && window.DOMPurify) {
     // Markdown comes from Claude or an imported file: data-*, id and class would reach the page's own click handlers and selectors,
@@ -6703,6 +6708,10 @@ const PLACE_CODE_RE = new RegExp(String.raw`^(?:(${PATH_PART}\.[A-Za-z]\w{0,9}):
 const SYM_RE = /^((?:[A-Za-z_]\w*(?:::|\.|->))*)([A-Za-z_]\w{0,199})(?:\(\))?$/;
 const SYM_SKIP = new Set(['true', 'false', 'nullptr', 'null', 'None', 'True', 'False', 'void', 'int', 'auto', 'const',
   'return', 'std', 'self', 'this', 'char', 'bool', 'size_t', 'static', 'struct', 'class']);
+// In a code block with no language, such as a call path: a place, a qualified name, or a name called with "(".
+const PRE_RE = new RegExp(String.raw`${PLACE_TEXT_RE.source}|(?<![\w:.>$-])((?:[A-Za-z_]\w*(?:::|\.|->))+[A-Za-z_]\w*|[A-Za-z_]\w*(?=\())`, 'g');
+const PRE_NAMES = 60;  // names looked up per plain code block
+const PRE_SKIP = new Set(['if', 'for', 'while', 'switch', 'sizeof', 'catch', 'assert', 'co_await', 'co_return']);
 function gotoHref(path, line, end, view){
   // '&', '#' and '%' would cut or change the path when read back; '+' too, for a reader that takes it as a space.
   return `#goto=${path.replace(/[+%&#]/g, encodeURIComponent)}:${line}${end > line ? '-' + end : ''}${view ? '&view=' + encodeURIComponent(view) : ''}`;
@@ -6742,6 +6751,32 @@ function linkMd(html){
       at = m.index + m[0].length;
     }
     if (at) { frag.append(s.slice(at)); n.replaceWith(frag); }
+  }
+  // A block with a language (```cpp) is code to read as it is; a plain one is a call path or a sketch.
+  const pres = [...t.content.querySelectorAll('pre')].filter(p => !p.closest('a') && !p.querySelector('code[class^="language-"]'));
+  for (const pre of pres) {
+    // A pasted log or trace holds hundreds of names: a call path needs far fewer, and each lookup costs.
+    const w = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT), ns = [], names = new Set();
+    for (let n; (n = w.nextNode());) if (!n.parentElement.closest('a')) ns.push(n);
+    for (const n of ns) {
+      const s = n.data, frag = document.createDocumentFragment();
+      let at = 0;
+      for (const m of s.matchAll(PRE_RE)) {
+        let el = null;
+        if (m[1]) el = link(m[1], +m[2], +(m[3] || m[2]), [m[0]]);
+        else if (SYM_RE.test(m[4]) && !SYM_SKIP.has(m[4]) && !PRE_SKIP.has(m[4])
+                 && (names.has(m[4]) || names.size < PRE_NAMES && names.add(m[4]))) {
+          // Same lookup as inline code: linkSym makes it a link only when a definition exists.
+          el = document.createElement('span');
+          el.setAttribute('data-sym', '');
+          el.textContent = m[4];
+        }
+        if (!el) continue;
+        frag.append(s.slice(at, m.index), el);
+        at = m.index + m[0].length;
+      }
+      if (at) { frag.append(s.slice(at)); n.replaceWith(frag); }
+    }
   }
   return t.innerHTML;
 }
@@ -6786,8 +6821,8 @@ async function linkSym(code){
 new MutationObserver(recs => {
   for (const r of recs) for (const n of r.addedNodes) {
     if (n.nodeType !== 1) continue;
-    if (n.matches('code[data-sym]')) linkSym(n);
-    n.querySelectorAll('code[data-sym]').forEach(linkSym);
+    if (n.matches('[data-sym]')) linkSym(n);
+    n.querySelectorAll('[data-sym]').forEach(linkSym);
   }
 }).observe(document.body, {childList: true, subtree: true});
 function backFrom(){

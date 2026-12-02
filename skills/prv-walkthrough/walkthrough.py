@@ -33,12 +33,16 @@ or path:line-end, bare or alone in inline code, counts lines like the steps do; 
 file of the repository it becomes a link the same way, with its numbers shifted past the marks
 in that file.
 &view=all keeps them on the walkthrough commit's lines in any view. Hand-written #goto= links are
-kept as written, so they need the walkthrough commit's numbers. Fenced code blocks and other inline
-code are left alone. A label used by two steps is not linked, nor is a file name matching several
+kept as written, so they need the walkthrough commit's numbers. A top-level fenced block with no
+language holding "[N]" (not an index such as buf[1]), "mark N" or such a place becomes an HTML
+<pre> block with those links and its other text unchanged; blocks with a language, blocks in
+lists or quotes, and other inline code are left alone.
+A label used by two steps is not linked, nor is a file name matching several
 files (write the full path); the script warns.
 """
 import argparse
 import fcntl
+import html
 import json
 import os
 import posixpath
@@ -166,6 +170,9 @@ class Linker:
         # Not across a line break: "mark\n1. item" is the end of a paragraph and a list.
         mark = rf"(?<![\w-])((?i:mark)[ \t]+({alt}))(?![\w-]|\.\w)" if alt else r"(?!)(.)(.)"
         self.text_re = re.compile(f"{mark}|{PLACE}")
+        # In a plain code block, such as a call path, also "[N]", but not an index such as buf[1]:
+        # groups 1, then mark 2-3 and place 4-6.
+        self.pre_re = re.compile(rf"(?<![\w)\]])\[({alt})\]|{mark}|{PLACE}" if alt else rf"(?!)(.)|{mark}|{PLACE}")
 
     def resolve(self, path):
         """The one repository file path names, as prv's place_paths finds it; None for none or several."""
@@ -210,8 +217,32 @@ class Linker:
         out.append(self.text(s[at:]))
         return "".join(out)
 
+    def pre(self, rows):
+        """A plain fenced block as an HTML <pre> whose mark references and places are links; as it was without any."""
+        # As marked shows a ``` block indented by N: a row indented by N or more loses N, others stay.
+        # marked first turns each leading tab into 4 spaces.
+        tabs = [re.sub(r"^( *)(\t+)", lambda t: t[1] + "    " * len(t[2]), r) for r in rows]
+        ind = len(tabs[0]) - len(tabs[0].lstrip()) if tabs[0].lstrip().startswith("`") else 0
+        body, out, at = "\n".join(r[ind:] if len(r) - len(r.lstrip()) >= ind else r for r in tabs[1:-1]), [], 0
+        for m in self.pre_re.finditer(body):
+            if m[1] or m[2]:
+                path, line = self.marks[m[1] or m[3]]
+                text, href = m[0], goto_href(path, line, line)
+            else:
+                p = self.place(m.group(4, 4, 5, 6))
+                if not p:
+                    continue
+                text, href = p
+            out.append(html.escape(body[at:m.start()], quote=False))
+            out.append(f'<a href="{html.escape(href)}">{html.escape(text, quote=False)}</a>')
+            at = m.end()
+        if not out:
+            return "\n".join(rows)
+        # Markdown passes a <pre> block through as it is, blank lines too, up to the row holding </pre>.
+        return "<pre><code>" + "".join(out) + html.escape(body[at:], quote=False) + "\n</code></pre>"
+
     def markdown(self, md):
-        out, para, fence, prev = [], [], None, ""
+        out, para, fence, prev, block = [], [], None, "", None  # block: the rows of a plain top-level fence
         # Open list items as (quote depth, column of their text); whether the last row was paragraph text.
         items, in_para, prev_depth = [], False, 0
 
@@ -228,10 +259,22 @@ class Linker:
             depth, body = row[:q.end()].count(">"), row[q.end():].expandtabs(4)
             if fence:
                 # A closer indented 4 more than its opener is the block's code, as in a fence about markdown.
+                # A converted block drops its closer row, so it closes only as marked closes a top-level
+                # block: at most 3 spaces in front, and no quote or list marker.
                 if (f and f[1][0] == fence[0][0] and len(f[1]) >= len(fence[0]) and col - fence[1] < 4
-                        and not row[f.end():].strip()):
+                        and not row[f.end():].strip()
+                        and (block is None or col <= 3 and not row[:f.start(1)].strip())):
                     fence = None
-                out.append(row)
+                if block is None:
+                    out.append(row)
+                else:
+                    block.append(row)
+                    if not fence:
+                        pre = self.pre(block)
+                        if pre.startswith("<pre>") and out and out[-1].strip():
+                            out.append("")  # marked takes a <pre> row right after a list item into the item
+                        out.append(pre)
+                        block = None
                 prev, prev_depth = row, depth
                 continue
             opener = f and (f[1][0] == "~" or "`" not in row[f.end():])  # ```x``` is inline code
@@ -257,7 +300,11 @@ class Linker:
             if opener:
                 flush()
                 fence = (f[1], col)
-                out.append(row)
+                # Only outside lists and quotes, and with no language: a block with one is code to read as it is.
+                if depth == 0 and not items and col <= 3 and not row[f.end():].strip():
+                    block = [row]
+                else:
+                    out.append(row)
             elif code or blank:
                 flush()
                 out.append(row)
@@ -269,6 +316,7 @@ class Linker:
                 para.append(row)
             prev = row
         flush()
+        out.extend(block or [])  # a fence never closed stays as it is
         return "\n".join(out)
 
 

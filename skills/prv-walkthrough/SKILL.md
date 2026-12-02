@@ -32,6 +32,7 @@ one write down the file, the line, a one-line mark and a note. Good notes:
 - name the next step ("hands the request to `dispatch()`, mark 4"); "mark N", `path:line` and
   `dispatch()` become links on the page (step 3);
 - put a small ASCII diagram in a code block when the point is a sequence or a memory layout;
+  for a call path, use a fence with no language and put `[N]` after a line to point at mark N;
 - separate what was tested from what was read in the code.
 
 A step on a line the reader should not miss, but that needs no comment, still gets a note:
@@ -71,14 +72,18 @@ Save it outside the repository (a scratch directory):
   `marker` or `label` gets an empty note, which prv drops.
 - Links, in the summary and the notes: write "mark N" with a step's label, and `path:line` or
   `path:line-end` (bare, or alone in inline code) with the same line numbers as `line`. The script
-  turns "mark N" into `[mark N](#goto=PATH:MARK_LINE&view=all)`, and a place naming one file of the
-  repository into a link the same way, its numbers shifted past the marks above it in that file, so
-  the page jumps to the code the note names in any commit's view. Fenced code blocks and other
-  inline code stay as they are, and so does a hand-written `[text](#goto=...)` link, which therefore
-  needs the walkthrough commit's line numbers. Inline code naming a function, such as
-  `dispatch()`, opens its definition on the page. A label used by two steps is not linked, and
-  neither is a file name that matches several files; the script warns when one of them has marks.
-  Write the full path then.
+  turns "mark N" into `[mark N](#goto=PATH:MARK_LINE&view=all)`, and a place naming one file of
+  the repository into a link the same way, its numbers shifted past the marks above it in that
+  file, so the page jumps to the code the note names in any commit's view. A fenced block with no
+  language (a call path, a sketch) holding `[N]` (not an index such as `buf[1]`), "mark N" or such
+  a place becomes an HTML `<pre>` block with the same links, its other text unchanged; there the
+  page also links the functions it names. A block with a language (` ```cpp `), any block inside a
+  list or a quote, other inline code and a hand-written `[text](#goto=...)` link stay as they are;
+  such a link therefore needs the walkthrough commit's line numbers. Inline code naming a
+  function, such as `dispatch()`, opens its definition on the page; a function links only when a
+  file with marks (or the PR's diff, with `show_from`) defines it. A label used by two steps is
+  not linked, and neither is a file name that matches several files; the script warns when one of
+  them has marks. Write the full path then.
 - `show_from` (optional): prv shows `show_from..HEAD` instead of `base..HEAD`. Set it to the
   PR's merge base to show the PR's own diff together with the marks.
 - `comment` (optional, per step): the comment prefix, when the file type is not one the

@@ -3962,6 +3962,16 @@ class MdLinkTest(unittest.TestCase):
         self.assertEqual(self.js(f"{json.dumps(codes)}.map(c => PLACE_CODE_RE.test(c) ? 'place' : SYM_RE.test(c) ? 'sym' : '')"),
                          ["place", "place", "place", "sym", "sym", "sym", "sym", "", "sym", "", ""])
 
+    def test_names_and_places_in_a_call_path(self):
+        text = ("storage_proxy::mutate_locally      (owner shard)\n"
+                "  database::apply -> _apply_stage -> database::do_apply\n"
+                "    commitlog::add_entry(cew)            [3]\n"
+                "      if (full) background_cycle()  see commitlog.cc:2083\n"
+                "    memtable.apply(.., rp_handle)  _file->flush()")
+        self.assertEqual(self.js(f"[...{json.dumps(text)}.matchAll(PRE_RE)].map(m => m[1] ? 'place ' + m.slice(1, 3).join(':') : m[4])", "PRE_RE"), [
+            "storage_proxy::mutate_locally", "database::apply", "database::do_apply", "commitlog::add_entry",
+            "background_cycle", "place commitlog.cc:2083", "memtable.apply", "_file->flush"])  # "if (" is no call
+
 
 class GotoTest(unittest.TestCase):
     """prv goto and prv draft against a live server, reusing ChangesTest's checkout and fake gh."""
@@ -6609,8 +6619,35 @@ class WalkthroughLinkTest(unittest.TestCase):
         self.assertEqual(out, "util.hh:2 and [x/util.hh:3](#goto=x/util.hh:3&view=all)")
         self.assertIn("util.hh names 2 files, one with marks; not linked: write its full path", err)
 
+    def test_a_plain_fence_becomes_a_pre_block_with_links(self):
+        md = ("Path:\n\n```\nsegment::cycle()   [1]\n  a -> b <x> & y   [2]  a.cc:7\n\n  later: [5] mark 1\n```\n\n"
+              "```cpp\nint f(); // [1]\n```\n\n- item\n  ```\n  [1]\n  ```\n\n```\nno links here\n```\n\n```\n[1] never closed")
+        out, _ = self.link(md)
+        self.assertEqual(out, "\n\n".join([
+            "Path:",
+            '<pre><code>segment::cycle()   <a href="#goto=src/a.cc:3&amp;view=all">[1]</a>\n'
+            '  a -&gt; b &lt;x&gt; &amp; y   <a href="#goto=src/a.cc:8&amp;view=all">[2]</a>  '
+            '<a href="#goto=src/a.cc:9&amp;view=all">a.cc:9</a>\n\n'
+            '  later: [5] <a href="#goto=src/a.cc:3&amp;view=all">mark 1</a>\n</code></pre>',
+            "```cpp\nint f(); // [1]\n```", "- item\n  ```\n  [1]\n  ```", "```\nno links here\n```", "```\n[1] never closed"]))
+
+    def test_a_converted_fence_reads_as_markdown_would_show_it(self):
+        # A ``` opener's indent leaves the rows indented as much (as marked shows them); a blank row keeps
+        # a list item from taking the <pre> in; an index such as buf[1] is no mark reference.
+        out, _ = self.link("- item\n```\nbuf[1] g()[2] x [2]\n```\n\n  ```\n  f()  [1]\n    x\n y\n  ```\n\n  ~~~\n  [1]\n  ~~~")
+        self.assertEqual(out, "- item\n\n" + '<pre><code>buf[1] g()[2] x <a href="#goto=src/a.cc:8&amp;view=all">[2]</a>\n'
+                         '</code></pre>\n\n<pre><code>f()  <a href="#goto=src/a.cc:3&amp;view=all">[1]</a>\n  x\n y\n</code></pre>\n\n'
+                         '<pre><code>  <a href="#goto=src/a.cc:3&amp;view=all">[1]</a>\n</code></pre>')
+        # marked reads a leading tab as 4 spaces, before it takes the opener's indent off.
+        out, _ = self.link("  ```\n\tf() [1]\n \t\tg()\n  ```")
+        self.assertEqual(out, '<pre><code>  f() <a href="#goto=src/a.cc:3&amp;view=all">[1]</a>\n       g()\n</code></pre>')
+        # Rows marked does not take for the closer of a top-level block are its text.
+        out, _ = self.link("  ```\n  f() [1]\n     ```\n> ```\n- ```\n  ```")
+        self.assertEqual(out, '<pre><code>f() <a href="#goto=src/a.cc:3&amp;view=all">[1]</a>\n   ```\n'
+                              '&gt; ```\n- ```\n</code></pre>')
+
     def test_code_and_links_are_left_alone(self):
-        md = ("```\nmark 1 a.cc:3\n~~~\n```\n~~~~text\nmark 1\n~~~~\n\n    mark 2 a.cc:3\n    mark 1\n"
+        md = ("```text\nmark 1 a.cc:3\n~~~\n```\n~~~~text\nmark 1\n~~~~\n\n    mark 2 a.cc:3\n    mark 1\n"
               "para\n    mark 1 continues the paragraph\n"
               "`mark 1`, [see mark 2](#goto=x.cc:1), <http://h/a.cc:3>, http://h/a.cc:3, ``a.cc:3``")
         out, _ = self.link(md)
@@ -6624,7 +6661,7 @@ class WalkthroughLinkTest(unittest.TestCase):
         # A link written inside a code block or link text would show as its markdown source.
         for md in ["- item:\n  - sub:\n    ```\n    a.cc:3 mark 1\n    ```", "> ```\n> a.cc:3 mark 1\n> ```",
                    "see `foo\nbar a.cc:3` here", "see [the\nmark 1](#goto=x.cc:1)",
-                   "```\n    ```\nmark 1 inside\n```"]:
+                   "```text\n    ```\nmark 1 inside\n```"]:
             out, _ = self.link(md + "\nthen mark 2")
             self.assertEqual(out, md + "\nthen [mark 2](#goto=src/a.cc:8&view=all)")
         out, _ = self.link("```foo``` is inline code, mark 1")  # a backtick fence's info has no backtick
