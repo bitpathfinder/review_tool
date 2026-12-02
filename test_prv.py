@@ -18,6 +18,7 @@ import threading
 import unittest
 import uuid
 from unittest import mock
+import http.client
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -3574,6 +3575,405 @@ class ChangesTest(unittest.TestCase):
         self.changes.allow_push = False
         self.assertEqual(req("/api/push")[0], 403)
         self.assertFalse(req("/api/meta")[1]["push"])
+
+
+class NavTest(unittest.TestCase):
+    def test_wait_returns_places_posted_after_the_page_saw_seq(self):
+        nav = prv.Nav()
+        self.assertEqual(nav.wait(0, 0.01), {"seq": 0, "place": None})  # nothing new: times out
+        self.assertEqual(nav.post({"path": "a"}), (1, True))  # the poll that just ended counts as listening
+        self.assertEqual(nav.wait(0, 0.01), {"seq": 1, "place": {"path": "a", "seq": 1}})
+        self.assertEqual(nav.wait(1, 0.01)["place"], None)
+
+    def test_post_wakes_a_waiting_page(self):
+        nav, got = prv.Nav(), []
+        t = threading.Thread(target=lambda: got.append(nav.wait(0, 10)))
+        t.start()
+        end = time.monotonic() + 5
+        while not nav.waiting and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(nav.post({"path": "a"}), (1, True))
+        t.join(5)
+        self.assertEqual(got, [{"seq": 1, "place": {"path": "a", "seq": 1}}])
+
+    def test_post_tells_when_no_page_listens(self):
+        nav = prv.Nav()
+        self.assertEqual(nav.post({}), (1, False))
+        nav.polled = time.monotonic() - 10  # a page that stopped polling: closed
+        self.assertEqual(nav.post({}), (2, False))
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class GoPlaceTest(unittest.TestCase):
+    """The page's goPlace() in node, with setView(), showLine() and the DOM stubbed."""
+    STUBS = r"""
+const log = [], tick = ms => new Promise(r => setTimeout(r, ms));
+const DIFF = {files: [{new_path: 'a.txt', status: 'M', flat: [1, 2, 3].map(n => ({t: ' ', o: n, n}))}]};
+const S = {view: 'all', seq: 1, diff: DIFF, diffHead: 'c'.repeat(40), meta: {commits: [{sha: 'c'.repeat(40)}], base: 'b'.repeat(40)}};
+let composers = [];  // the textareas in #main
+const document = {hidden: false, querySelectorAll: () => composers, getElementById: () => ({classList: {remove(){}}})}, rows = {};
+const innerHeight = 900; function scrollBy(){}
+const $ = sel => { const m = /#f(\d+) td\.code\[data-k="(\d+)"\]/.exec(sel); if (!m) return null;
+  const tr = rows[m[1] + ':' + m[2]] ||= {cl: new Set(), classList: {add(c){ tr.cl.add(c); }, remove(c){ tr.cl.delete(c); }},
+                                          getBoundingClientRect: () => ({top: 0})};
+  return {closest: () => tr}; };
+const marked = () => Object.keys(rows).filter(k => rows[k].cl.has('navhl'));
+function setTitle(){} function loadGitHub(){} async function loadMeta(){} function renderSide(){}
+function viewOk(){ return true; } function viewLabel(v){ return v; } function flashRow(){} function ensureTable(){}
+function isCommit(v){ return /^[0-9a-f]{7,40}$/.test(v); }
+function navNote(t, p){ log.push('note:' + t + (p ? ' [Go]' : '')); }
+let srcOpen = false;  // the source popup
+function srcPop(rev, path, line){ log.push(`src:${rev.slice(0, 1)}:${path}:${line}`); srcOpen = true; }
+function hideSrc(){ srcOpen = false; }
+async function setView(v){ log.push('view:' + v.slice(0, 1)); S.view = v; S.diff = null; S.diffHead = headSha(); const seq = ++S.seq; await tick(5); if (S.seq === seq) S.diff = DIFF; }
+let showLine = async (path, line) => { log.push(`show:${line}`); return true; };
+const place = (line, more) => ({path: 'a.txt', line, end: line, view: 'all', side: 'new', head: 'c'.repeat(40), ...more});
+"""
+
+    def run_js(self, body):
+        names = ["filePath", "lineAt", "navLabel", "headSha", "goPlace", "navJump", "showPlace"]
+        # One-line functions first: the multi-line pattern would run on to the next function's closing brace.
+        fns = "".join(re.search(rf"^(?:async )?function {n}\([^\n]*}}\n|^(?:async )?function {n}\(.*?\n}}\n",
+                                prv.PAGE, re.S | re.M).group(0) for n in names)
+        lets = "".join(re.findall(r"^let nav\w+ = .*\n", prv.PAGE, re.M))
+        js = (self.STUBS + lets + fns + "(async () => { try {" + body + "} catch(e){ log.push('error:' + e.message); }"
+              "await tick(100); process.stdout.write(JSON.stringify({log, marked: marked()})); })();")
+        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+    def test_a_place_in_the_view_being_loaded_waits_for_its_diff(self):
+        # At page start, or after Refresh: S.view is set, S.diff is still null.
+        r = self.run_js("S.diff = null; await goPlace(place(2));")
+        self.assertEqual(r, {"log": ["view:a", "show:2", "note:Claude: a.txt:2"], "marked": ["0:1"]})
+
+    def test_a_composer_with_text_keeps_the_view_until_go(self):
+        # Switching views drops the composers.
+        r = self.run_js("composers = [{value: ' draft '}]; const p = place(2, {view: 'c'.repeat(40)});"
+                        "await goPlace(p); log.push('--'); await goPlace(p, true);")
+        self.assertEqual(r["log"], [f"note:Claude asked to show a.txt:2 in {'c' * 40} [Go]", "--", "view:c", "show:2",
+                                    "note:Claude: a.txt:2"])
+        # An empty composer is no text to keep; the same view needs no switch.
+        r = self.run_js("composers = [{value: ' '}]; await goPlace(place(2, {view: 'c'.repeat(40)}));"
+                        "composers = [{value: 'x'}]; await goPlace(place(3, {view: 'c'.repeat(40)}));")
+        self.assertEqual(r["log"], ["view:c", "show:2", "note:Claude: a.txt:2", "show:3", "note:Claude: a.txt:3"])
+
+    def test_a_later_place_wins_over_a_slower_earlier_one(self):
+        # The first jump's "Whole file" fetch ends after the second jump.
+        r = self.run_js("showLine = async (path, line) => { await tick(line === 1 ? 30 : 1); log.push(`scroll:${line}`); return true; };"
+                        "goPlace(place(1)); goPlace(place(3));")
+        self.assertEqual(r["log"][-2:], ["scroll:3", "note:Claude: a.txt:3"])
+        self.assertEqual(r["marked"], ["0:2"])
+
+    def test_a_refresh_during_the_jump_opens_no_source_popup(self):
+        # showLine() says true when the view was replaced meanwhile, here by Refresh of the same view.
+        r = self.run_js("showLine = async () => { S.seq++; await tick(1); return true; }; await goPlace(place(2));")
+        self.assertEqual(r, {"log": [], "marked": []})
+
+    def test_a_view_the_session_changed_is_reloaded_first(self):
+        # A file edited after the page drew "Uncommitted changes", or a commit made after it drew "All changes":
+        # the page's line numbers are old. The same head in "All changes" needs no reload.
+        r = self.run_js("S.view = 'wt'; await goPlace(place(2, {view: 'wt'}));"
+                        "S.view = 'all'; log.push('--'); await goPlace(place(2));"
+                        "log.push('--'); await goPlace(place(3, {head: 'd'.repeat(40)}));")
+        self.assertEqual(r["log"], ["view:w", "show:2", "note:Claude: a.txt:2", "--", "show:2", "note:Claude: a.txt:2",
+                                    "--", "view:a", "show:3", "note:Claude: a.txt:3"])
+        # A composer with text: reloading would drop it, so the page asks.
+        r = self.run_js("S.view = 'wt'; composers = [{value: 'x'}]; await goPlace(place(2, {view: 'wt'}));")
+        self.assertEqual(r["log"], ["note:Claude asked to show a.txt:2 in wt [Go]"])
+        # The page's meta may take the new head while the old diff stays: the first try's loadMeta() before
+        # the Go notice, or a batch's end. Go, or the next place, still reloads.
+        r = self.run_js("composers = [{value: 'x'}]; loadMeta = async () => { S.meta.commits = [{sha: 'd'.repeat(40)}]; };"
+                        "const p = place(2, {head: 'd'.repeat(40)}); await goPlace(p); composers = []; log.push('--');"
+                        "await goPlace(p, true);")
+        self.assertEqual(r["log"], ["note:Claude asked to show a.txt:2 in all [Go]", "--", "view:a", "show:2",
+                                    "note:Claude: a.txt:2"])
+        r = self.run_js("S.meta.commits = [{sha: 'd'.repeat(40)}]; await goPlace(place(2, {head: 'd'.repeat(40)}));")
+        self.assertEqual(r["log"], ["view:a", "show:2", "note:Claude: a.txt:2"])
+        # With no commits in the range, the head is the base: "All changes" is current, so no reload asks.
+        r = self.run_js("S.meta.commits = []; await setView('all'); log.length = 0; composers = [{value: 'x'}];"
+                        "await goPlace(place(2, {head: 'b'.repeat(40)}));")
+        self.assertEqual(r["log"], ["show:2", "note:Claude: a.txt:2"])
+
+    def test_a_file_the_view_does_not_change_opens_at_the_head(self):
+        r = self.run_js("await goPlace(place(5, {path: 'b.txt'})); S.meta.commits = []; await goPlace(place(6, {path: 'b.txt'}));")
+        self.assertEqual([x for x in r["log"] if x.startswith("src:")], ["src:c:b.txt:5", "src:b:b.txt:6"])  # no commits: HEAD is the base
+
+    def test_a_place_in_the_diff_closes_the_source_popup(self):
+        # The popup of an earlier place would cover the new one; the view stays, so setView() does not close it.
+        r = self.run_js("await goPlace(place(5, {path: 'b.txt'})); log.push('open:' + srcOpen);"
+                        "await goPlace(place(2)); log.push('open:' + srcOpen);")
+        self.assertEqual([x for x in r["log"] if x.startswith("open:")], ["open:true", "open:false"])
+
+    def test_removed_lines_are_marked_in_the_hunks(self):
+        # `prv draft --old`: removed lines, numbered as in the base, never need "Whole file" or a source popup.
+        r = self.run_js("DIFF.files.push({new_path: 'c.txt', status: 'M', flat: [{t: '-', o: 4}, {t: '+', n: 4}, {t: '-', o: 5}]});"
+                        "await goPlace(place(4, {path: 'c.txt', side: 'old', end: 6}));")
+        self.assertEqual(r, {"log": ["note:Claude: c.txt:4-6"], "marked": ["1:0", "1:2"]})
+        r = self.run_js("DIFF.files.push({new_path: 'c.txt', status: 'M', flat: [{t: '+', n: 4}]});"
+                        "await goPlace(place(4, {path: 'c.txt', side: 'old'}));")
+        self.assertEqual(r, {"log": ["note:Claude asked to show c.txt:4, which all does not have"], "marked": []})
+
+
+class GotoTest(unittest.TestCase):
+    """prv goto and prv draft against a live server, reusing ChangesTest's checkout and fake gh."""
+    setUp = ChangesTest.setUp
+    run_git, sha, write, set_pr = ChangesTest.run_git, ChangesTest.sha, ChangesTest.write, ChangesTest.set_pr
+
+    def serve(self):
+        os.makedirs(os.path.join(self.work, "sub"))
+        self.write("sub/b.txt", "1\n2\n3\n")
+        self.run_git("add", ".")
+        self.run_git("commit", "-qm", "c2")
+        self.c2 = self.sha("HEAD")
+        self.nav = prv.Nav()
+        h = prv.make_handler(self.repo, self.runner.store, self.runner, prv.Explainer(self.repo, "/bin/false"),
+                             "tok", prv.PAGE, github=self.github, changes=self.changes, nav=self.nav)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), h)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.lock = prv.lock_instance(self.repo.git_dir)  # this process serves the checkout
+        self.addCleanup(self.lock.close)
+        self.port = httpd.server_address[1]
+        self.server_file = prv.write_server_file(self.repo.git_dir, "0.0.0.0", self.port, "tok")
+        cwd = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, cwd)
+
+    def cli(self, *argv, stdin=""):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch.object(sys, "stdin", io.StringIO(stdin)):
+            rc = prv.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def place(self):
+        return self.nav.wait(self.nav.seq - 1, 0)["place"]
+
+    def test_server_file_is_private_and_removed_only_by_its_owner(self):
+        self.serve()
+        self.assertEqual(os.stat(self.server_file).st_mode & 0o777, 0o600)
+        with open(self.server_file) as fh:
+            self.assertEqual(json.load(fh)["host"], "127.0.0.1")  # 0.0.0.0 is reached on the loopback
+        with open(self.server_file, "w") as fh:
+            json.dump({"pid": os.getpid() + 1}, fh)  # a `prv --replace` wrote its own meanwhile
+        prv.remove_server_file(self.server_file)
+        self.assertTrue(os.path.exists(self.server_file))
+        prv.write_server_file(self.repo.git_dir, "127.0.0.1", 1, "t")
+        prv.remove_server_file(self.server_file)
+        self.assertFalse(os.path.exists(self.server_file))
+
+    def test_goto_shows_a_place_in_the_page(self):
+        self.serve()
+        rc, out, err = self.cli("goto", "a.txt:1")
+        self.assertEqual((rc, out), (0, "prv goto: showing a.txt:1 in All changes\n"))
+        self.assertIn("no prv page is open", err)
+        self.assertEqual(self.place(), {"path": "a.txt", "line": 1, "end": 1, "view": "all", "side": "new",
+                                        "head": self.c2, "seq": 1})
+        # From a subfolder, with a range: the path is the repository's. A file with uncommitted
+        # changes opens in "Uncommitted changes", whose line numbers the session reads.
+        self.write("sub/b.txt", "0\n1\n2\n3\n")
+        os.chdir(os.path.join(self.work, "sub"))
+        self.assertEqual(self.cli("goto", "b.txt:2-3")[:2], (0, "prv goto: showing sub/b.txt:2-3 in Uncommitted changes\n"))
+        self.assertEqual(self.place(), {"path": "sub/b.txt", "line": 2, "end": 3, "view": "wt", "side": "new",
+                                        "head": self.c2, "seq": 2})
+        self.assertEqual(self.cli("goto", os.path.join(self.work, "a.txt"), "--view", self.c1[:8])[0], 0)
+        self.assertEqual((self.place()["view"], self.place()["line"]), (self.c1, 1))  # no line: the file's top
+
+    def test_goto_refuses_bad_places(self):
+        self.serve()
+        for argv, msg in [(["../x.txt:1"], "is not in"), (["sub"], "is a folder"), (["a.txt:3-2"], "bad lines"), (["a.txt:0"], "bad lines"),
+                          (["nosuch.txt:5"], "nosuch.txt does not exist"),
+                          (["a.txt", "--view", self.sha("master")], "not a commit of the reviewed range"),
+                          (["a.txt", "--view", "f" * 40], "is not a commit of this checkout"),
+                          (["a.txt", "--view", "since:" + self.c1], "is not a commit of this checkout"),
+                          (["a.txt", "--view", "nosuchref"], "nosuchref is not a commit of this checkout")]:
+            rc, out, err = self.cli("goto", *argv)
+            self.assertEqual((rc, out), (1, ""), argv)
+            self.assertIn(msg, err, argv)
+        self.assertEqual(self.nav.seq, 0)
+
+    def test_goto_without_a_serving_prv(self):
+        self.serve()
+        with open(self.server_file, "w") as fh:  # left by a prv killed with SIGKILL: another pid
+            json.dump({"pid": os.getpid() + 1, "host": "127.0.0.1", "port": 1, "token": "t"}, fh)
+        rc, _, err = self.cli("goto", "a.txt:1")
+        self.assertEqual((rc, err), (1, "prv goto: no prv is serving this checkout; start one with `prv` here\n"))
+        os.unlink(self.server_file)
+        self.assertEqual(self.cli("goto", "a.txt:1")[0], 1)
+        # A hand-edited file with no pid, and a lock nobody holds whose file names no pid either.
+        with open(self.server_file, "w") as fh:
+            json.dump({"pid": None, "host": "127.0.0.1", "port": 1, "token": "t"}, fh)
+        self.lock.close()
+        open(os.path.join(self.repo.git_dir, "prv", "lock"), "w").close()
+        self.assertEqual(self.cli("goto", "a.txt:1")[:2], (1, ""))
+
+    def test_goto_takes_a_ref_for_the_view(self):
+        self.serve()
+        self.assertEqual(self.cli("goto", "a.txt:1", "--view", "HEAD~1")[:2],
+                         (0, f"prv goto: showing a.txt:1 in commit {self.c1[:10]}\n"))
+        self.assertEqual(self.place()["view"], self.c1)
+        self.assertEqual(self.cli("draft", "a.txt:1", "x", "--view", "HEAD~1")[0], 0)
+        self.assertEqual(self.github.drafts()[0]["on"], self.c1)
+
+    def test_goto_warns_about_a_dirty_file_a_fixed_range_does_not_show(self):
+        self.serve()
+        self.repo.head = self.c2  # BASE..c2: the checkout's HEAD, but without "Uncommitted changes"
+        self.write("a.txt", "zero\ntwo\n")
+        rc, out, err = self.cli("goto", "a.txt:2")
+        self.assertEqual((rc, out), (0, "prv goto: showing a.txt:2 in All changes\n"))
+        self.assertIn("a.txt has uncommitted changes, which \"All changes\" does not show", err)
+        # prv serving HEAD, with "All changes" asked for: the same warning, without a fixed range to blame.
+        self.repo.head = "HEAD"
+        rc, out, err = self.cli("goto", "a.txt:2", "--view", "all")
+        self.assertEqual((rc, out), (0, "prv goto: showing a.txt:2 in All changes\n"))
+        self.assertIn("a.txt has uncommitted changes, which \"All changes\" does not show", err)
+        self.assertNotIn("fixed range", err)
+
+    def test_a_reply_cut_short_is_an_error_not_a_traceback(self):
+        class Opener:
+            def open(self, *a, **kw):
+                raise http.client.IncompleteRead(b"{")
+        with mock.patch.object(urllib.request, "build_opener", return_value=Opener()):
+            with self.assertRaisesRegex(ValueError, "cannot reach prv"):
+                prv.call_server("http://127.0.0.1:1", "t", "/api/goto", {})
+
+    def test_goto_warns_when_prv_shows_another_head(self):
+        self.serve()
+        self.assertNotIn("not this checkout's HEAD", self.cli("goto", "a.txt:1")[2])
+        self.repo.head = self.c1  # prv serves BASE..c1 while the checkout moved on to c2
+        rc, out, err = self.cli("goto", "a.txt:1")
+        self.assertEqual((rc, out), (0, "prv goto: showing a.txt:1 in All changes\n"))
+        self.assertIn(f"prv shows {self.c1[:10]}, not this checkout's HEAD", err)
+
+    def test_goto_after_a_prv_killed_with_sigkill(self):
+        # Its lock file and server.json both keep its pid, and no process holds the lock.
+        self.serve()
+        self.lock.close()
+        p = subprocess.Popen(["true"])
+        p.wait()
+        with open(os.path.join(self.repo.git_dir, "prv", "lock"), "w") as fh:
+            fh.write(f"{p.pid}\n")
+        with open(self.server_file, "w") as fh:
+            json.dump({"pid": p.pid, "host": "127.0.0.1", "port": 1, "token": "t"}, fh)
+        rc, _, err = self.cli("goto", "a.txt:1")
+        self.assertEqual((rc, err), (1, "prv goto: no prv is serving this checkout; start one with `prv` here\n"))
+
+    def test_goto_ignores_http_proxy(self):
+        # urllib would send the token to the proxy, which cannot reach a loopback prv anyway.
+        self.serve()
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ("no_proxy", "http_proxy")}
+        with mock.patch.dict(os.environ, {**env, "http_proxy": "http://127.0.0.1:1"}, clear=True), \
+                mock.patch.object(urllib.request, "_opener", None):
+            rc, out, err = self.cli("goto", "a.txt:1")
+        self.assertEqual((rc, out), (0, "prv goto: showing a.txt:1 in All changes\n"), err)
+
+    def test_goto_route_checks_its_input(self):
+        self.serve()
+        url = f"http://127.0.0.1:{self.port}"
+
+        def post(path, body, token="tok"):
+            r = urllib.request.Request(url + path, data=json.dumps(body).encode(), method="POST",
+                                       headers={"X-Prv-Token": token})
+            try:
+                with urllib.request.urlopen(r) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+        for body, msg in [({"path": 1}, "bad path"), ({"path": "../a.txt"}, "bad path"), ({"path": "/etc/passwd"}, "bad path"),
+                          ({"path": "a.txt", "line": True}, "bad line"), ({"path": "a.txt", "line": "1"}, "bad line"),
+                          ({"path": "a.txt", "line": 2, "end": 1}, "bad line"), ({"path": "a.txt", "view": ["x"]}, "is not a commit"),
+                          ({"path": "a.txt", "view": "wt"}, "no uncommitted changes")]:
+            code, r = post("/api/goto", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn(msg, r["error"], body)
+        self.assertEqual(post("/api/goto", {"path": "a.txt"}, token="bad")[0], 403)
+        r = urllib.request.Request(url + "/api/nav?after=0&wait=0", headers={"X-Prv-Token": "bad"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(r)
+        cm.exception.close()
+        self.assertEqual((cm.exception.code, self.nav.seq), (403, 0))
+        # A draft id other than the hex ids prv makes is dropped.
+        self.assertEqual(post("/api/goto", {"path": "a.txt", "draft": "x\"]"})[0], 200)
+        self.assertNotIn("draft", self.place())
+        self.write("a.txt", "three\n")
+        self.assertEqual(post("/api/goto", {"path": "a.txt", "view": "wt"})[0], 200)
+        self.repo.head = self.c2  # prv serves BASE..c2: no "Uncommitted changes" even on a dirty tree
+        self.assertEqual(post("/api/goto", {"path": "a.txt", "view": "wt"}), (400, {"error": "prv serves a fixed range, without \"Uncommitted changes\""}))
+
+    def test_draft_adds_a_pending_comment_and_shows_it(self):
+        self.serve()
+        rc, out, err = self.cli("draft", "a.txt:1", "-", stdin="Why *two*?\n")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("added a pending comment on a.txt:1", out)
+        [d] = self.github.drafts()
+        self.assertEqual((d["body"], d["path"], d["start"], d["head"]),
+                         ("Why *two*?", "a.txt", {"side": "new", "line": 1}, self.c2))
+        self.assertEqual(self.place(), {"path": "a.txt", "line": 1, "end": 1, "view": "all", "side": "new",
+                                        "head": self.c2, "draft": d["id"], "seq": 1})
+        # Removed lines, numbered as in the base.
+        self.assertEqual(self.cli("draft", "a.txt:1", "--old", "gone?")[0], 0)
+        self.assertEqual(self.github.drafts()[1]["start"], {"side": "old", "line": 1})
+        self.assertEqual(self.place()["side"], "old")
+
+    def test_draft_shown_nowhere_is_still_reported_as_added(self):
+        self.serve()
+        real = prv.call_server
+
+        def call(base, token, path, body):
+            if path == "/api/goto":
+                raise ValueError("cannot reach prv")
+            return real(base, token, path, body)
+        with mock.patch.object(prv, "call_server", call):
+            rc, out, err = self.cli("draft", "a.txt:1", "x")
+        self.assertEqual((rc, len(self.github.drafts())), (0, 1))  # exit 1 would make the session retry: two drafts
+        self.assertIn("added a pending comment", out)
+        self.assertIn("cannot show it in the page: cannot reach prv", err)
+
+    def test_draft_refuses_lines_it_cannot_place(self):
+        self.serve()
+        self.assertIn("a comment needs lines", self.cli("draft", "a.txt", "x")[2])
+        self.assertIn("one hunk of the PR's diff", self.cli("draft", "sub/b.txt:9", "x")[2])
+        self.write("a.txt", "zero\ntwo\n")  # the session's line 2 is the head's line 1
+        self.assertIn("a.txt has uncommitted changes", self.cli("draft", "a.txt:2", "x")[2])
+        self.run_git("checkout", "a.txt")
+        self.repo.head = self.c1  # prv serves BASE..c1 while the checkout moved on
+        self.assertIn("prv serves another head", self.cli("draft", "a.txt:1", "x")[2])
+        self.assertEqual((self.github.drafts(), self.nav.seq), ([], 0))
+
+    def test_nav_route_long_polls(self):
+        self.serve()
+        url = f"http://127.0.0.1:{self.port}"
+
+        def get(path):
+            r = urllib.request.Request(url + path, headers={"X-Prv-Token": "tok"})
+            with urllib.request.urlopen(r) as resp:
+                return json.loads(resp.read())
+        self.assertEqual(get("/api/nav"), {"seq": 0, "place": None})
+        got = []
+        t = threading.Thread(target=lambda: got.append(get("/api/nav?after=0&wait=10")))
+        t.start()
+        end = time.monotonic() + 5
+        while not self.nav.waiting and time.monotonic() < end:
+            time.sleep(0.01)
+        rc, _, err = self.cli("goto", "a.txt:1")
+        self.assertEqual((rc, err), (0, ""))  # a page is listening
+        t.join(5)
+        self.assertEqual(got[0]["place"]["path"], "a.txt")
+        self.assertEqual(get("/api/nav?after=1&wait=nan"), {"seq": 1, "place": None})
+
+    def test_a_tab_closed_during_a_poll_prints_nothing(self):
+        # Each close or reload of a tab leaves a poll that the server answers into a closed socket.
+        self.serve()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for _ in range(3):
+                with socket.create_connection(("127.0.0.1", self.port)) as s:
+                    s.sendall(b"GET /api/nav?after=0&wait=0.3 HTTP/1.1\r\nHost: x\r\nX-Prv-Token: tok\r\n\r\n")
+                    time.sleep(0.05)
+            end = time.monotonic() + 5
+            while self.nav.waiting and time.monotonic() < end:
+                time.sleep(0.05)
+            time.sleep(0.2)  # the replies are written after the waits end
+        self.assertEqual(err.getvalue(), "")
 
 
 class ListenTest(unittest.TestCase):

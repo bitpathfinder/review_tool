@@ -4,6 +4,8 @@
 Usage: prv [--fetch] [--host H] [--port N] [--open] [--claude PATH] [BASE | BASE..HEAD]
        prv explain [--fetch] [--model M] [--max-budget-usd X] [--import FILE] [BASE | BASE..HEAD]
        prv new_review PR [--no-explain] [--model M] [--host H] [--port N] [--open]
+       prv goto PATH[:LINE[-END]] [--view V]     (show a place in the open prv page)
+       prv draft PATH:LINE[-END] TEXT [--old] [--view V]   (add a pending GitHub comment)
 
 Run inside a git repository. BASE defaults to the closest fork point of HEAD
 on master, main or branch-* of any remote (fewest commits wins).
@@ -17,6 +19,7 @@ import errno
 import fcntl
 import functools
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -32,7 +35,9 @@ import tempfile
 import threading
 import time
 import uuid
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -3161,6 +3166,102 @@ def read_source(repo, rev, path, line, ctx=SOURCE_CONTEXT):
     return {"path": path, "rev": rev, "line": line, "start": start, "total": len(lines),
             "lines": lines[start - 1:line + ctx]}
 
+
+class Nav:
+    """Places a Claude session asks the page to show, with `prv goto`. Each page long-polls wait() and jumps
+    to the latest place posted after it loaded; places posted between two polls collapse into the last one."""
+    WAIT = 25.0
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.seq = 0
+        self.last = None
+        self.waiting = 0
+        self.polled = float("-inf")  # when a poll last ended: a page sends the next one right after
+
+    def post(self, place):
+        """Returns (seq, whether a page is listening)."""
+        with self.cond:
+            self.seq += 1
+            self.last = {**place, "seq": self.seq}
+            self.cond.notify_all()
+            return self.seq, bool(self.waiting) or time.monotonic() - self.polled < 5
+
+    def wait(self, after, timeout):
+        # !=, not >: an after above seq, which this server never gave, gets the current seq at once.
+        with self.cond:
+            self.waiting += 1
+            try:
+                self.cond.wait_for(lambda: self.seq != after, min(timeout, self.WAIT))
+            finally:
+                self.waiting -= 1
+                self.polled = time.monotonic()
+            return {"seq": self.seq, "place": self.last if self.seq != after else None}
+
+
+def goto_place(repo, body):
+    """A checked place for Nav.post() from a /api/goto body. Raises ChangeError or GitError."""
+    path = body.get("path")
+    if not (isinstance(path, str) and rel_path_ok(path)):
+        raise ChangeError("bad path")
+    line, end = body.get("line", 1), body.get("end", body.get("line", 1))
+    if not all(type(x) is int and 0 < x < 10 ** 9 for x in (line, end)) or end < line:
+        raise ChangeError("bad line")
+    view = body.get("view")
+    if not view:
+        # The session reads the working tree: a file with uncommitted changes has those line numbers.
+        dirty = repo.head_is_worktree() and git(repo.root, "--literal-pathspecs", "status", "--porcelain",
+                                                "--untracked-files=normal", "--", path).strip()
+        view = "wt" if dirty else "all"
+    elif view == "wt":
+        # The page has the view only then; the command would say "showing" while the page cannot.
+        if not repo.head_is_worktree():
+            raise ChangeError("prv serves a fixed range, without \"Uncommitted changes\"")
+        if not git(repo.root, "status", "--porcelain", "--untracked-files=normal").strip():
+            raise ChangeError("no uncommitted changes to show")
+    else:
+        try:
+            view = repo.check_view(view)
+        except GitError:
+            raise ChangeError(f"{str(view)[:40]} is not a commit of this checkout") from None
+        if view != "all":
+            if view.startswith(SINCE):
+                raise ChangeError("goto takes \"all\", \"wt\" or a commit of the range")
+            if not view or repo._is_ancestor(view, repo.base) or not repo._is_ancestor(view, repo.head_sha()):
+                raise ChangeError(f"{body['view'][:40]} is not a commit of the reviewed range")
+    draft = body.get("draft")
+    place = {"path": path, "line": line, "end": end, "view": view, "side": "old" if body.get("side") == "old" else "new",
+             "head": repo.head_sha()}  # the page reloads "All changes" drawn from another head
+    if isinstance(draft, str) and re.fullmatch(r"[0-9a-f]{1,32}", draft):
+        place["draft"] = draft  # the page reloads the Review card to show it
+    return place
+
+
+def write_server_file(git_dir, host, port, token):
+    """<git-dir>/prv/server.json: where `prv goto` finds this prv. Owner-only, as it holds the token."""
+    path = os.path.join(git_dir, "prv", "server.json")
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"pid": os.getpid(), "host": "127.0.0.1" if host in ("0.0.0.0", "") else host,
+                       "port": port, "token": token}, fh)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"prv: cannot write {path} ({e}); `prv goto` will not find this prv", file=sys.stderr)
+        return None
+    return path
+
+
+def remove_server_file(path):
+    # Only our own: a `prv --replace` started meanwhile may already have written its file.
+    try:
+        with open(path) as fh:
+            if json.load(fh).get("pid") == os.getpid():
+                os.unlink(path)
+    except (OSError, ValueError, AttributeError):
+        pass
+
 # ------------------------------------------------------------------- server
 
 # A tab left open from an earlier run reaches the new server on the same port, with the old token.
@@ -3168,7 +3269,7 @@ FORBIDDEN = "wrong token: prv was restarted or the URL is incomplete; open the U
 
 
 def make_handler(repo, store, runner, explainer, token, page, github=None, reviewers=None, changes=None,
-                 sessions=None, callpaths=None):
+                 sessions=None, callpaths=None, nav=None):
     def busy():
         """The running job a pull would move the tree under, or None."""
         with store.lock:
@@ -3272,6 +3373,19 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                     return self._json(runner.batch_state())
                 if u.path == "/api/sessions":
                     return self._json(sessions.snapshot() if sessions else {"disabled": True})
+                if u.path == "/api/nav":
+                    if nav is None:
+                        return self._json({"seq": 0, "place": None, "disabled": True})
+                    try:
+                        after, wait = int(q.get("after", [""])[0]), float(q.get("wait", ["0"])[0])
+                    except ValueError:  # no after: the page's first call, which only learns seq
+                        return self._json({"seq": nav.seq, "place": None})
+                    r = nav.wait(after, wait if wait >= 0 else 0)
+                    try:
+                        return self._json(r)
+                    except OSError:  # the tab closed or reloaded during the wait; not worth a traceback
+                        self.close_connection = True
+                        return
                 if u.path == "/api/explain":
                     return self._json(explainer.for_view(q.get("view", ["all"])[0]))
                 if u.path == "/api/callpaths":
@@ -3330,6 +3444,17 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 return self._ask(body)
             if u.path == "/api/stop":
                 return self._json({"stopped": runner.stop(str(body.get("id", "")))})
+            if u.path == "/api/goto":
+                if nav is None:
+                    return self._json({"error": "goto is off"}, 400)
+                try:
+                    place = goto_place(repo, body)
+                except ChangeError as e:
+                    return self._json({"error": str(e)}, e.status)
+                except GitError as e:
+                    return self._json({"error": str(e)}, 500)
+                seq, listening = nav.post(place)
+                return self._json({"seq": seq, "view": place["view"], "head": place["head"], "listening": listening})
             if u.path in ("/api/gh/draft", "/api/gh/submit"):
                 if github is None:
                     return self._json({"error": "GitHub is off: no gh, or --no-github"}, 400)
@@ -4915,6 +5040,193 @@ def callpaths_main(argv):
             signal.signal(sig, h)
 
 
+PLACE_RE = re.compile(r"(.+?)(?::(\d+)(?:-(\d+))?)?")
+
+
+def parse_place(arg, root, cwd):
+    """PATH[:LINE[-END]] -> (repo-relative path, line, end). PATH is relative to cwd, or absolute."""
+    m = PLACE_RE.fullmatch(arg)
+    if not m:
+        raise ValueError(f"bad place {arg!r}; use PATH[:LINE[-END]]")
+    path, line = m[1], int(m[2] or 1)
+    end = int(m[3] or line)
+    if not 0 < line <= end:
+        raise ValueError(f"bad lines in {arg!r}")
+    # The folder resolved, not the file: a symlink in the repository is a file of its own.
+    full = os.path.join(cwd, path)
+    full = os.path.join(os.path.realpath(os.path.dirname(full)), os.path.basename(full))
+    rel = os.path.relpath(full, os.path.realpath(root))
+    if not rel_path_ok(rel) or rel == ".":
+        raise ValueError(f"{path} is not in {root}")
+    if os.path.isdir(full):
+        raise ValueError(f"{path} is a folder; give a file")
+    return rel, line, end
+
+
+def find_server(git_dir):
+    """(base URL, token) of the prv serving this checkout, from its server.json. Raises ValueError."""
+    d = os.path.join(git_dir, "prv")
+    try:
+        with open(os.path.join(d, "server.json")) as fh:
+            info = json.load(fh)
+        pid, host, port, token = info["pid"], info["host"], int(info["port"]), info["token"]
+    except (OSError, ValueError, KeyError, TypeError):
+        info = None
+    # A prv killed with SIGKILL leaves its file behind; the lock tells whether that prv still serves.
+    # The pid must be alive too: with no flock held, lock_holder() returns the dead prv's pid from the lock file.
+    if not info or type(pid) is not int or lock_holder(os.path.join(d, "lock")) != pid or not _alive(pid):
+        raise ValueError("no prv is serving this checkout; start one with `prv` here")
+    return f"http://{host}:{port}", token
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # alive, but another user's
+        pass
+    return True
+
+
+def call_server(base, token, path, body):
+    """POSTs body to the prv at base. Returns the JSON reply; raises ValueError with the server's error."""
+    r = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
+                               headers={"X-Prv-Token": token, "Content-Type": "application/json"})
+    # No proxy: urlopen() follows http_proxy, which would get the token and cannot reach a loopback prv.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(r, timeout=60) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        with e:
+            try:
+                msg = json.loads(e.read()).get("error")
+            except (ValueError, AttributeError):
+                msg = None
+        raise ValueError(msg or f"prv answered HTTP {e.code}") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:  # HTTPException: a reply cut short
+        raise ValueError(f"cannot reach prv at {base}: {getattr(e, 'reason', e)}") from None
+
+
+GOTO_HELP = """\
+Shows a place in the prv page open for this checkout: the page switches to the view,
+scrolls to the line and marks the lines. Made for a Claude session working in the same
+checkout. Line numbers are the file's as the session reads it: a file with uncommitted
+changes opens in "Uncommitted changes", any other in "All changes". A file the view
+does not change opens in a source popup.
+"""
+
+DRAFT_HELP = """\
+Adds a pending GitHub comment in prv's Review card, as if written on the page. Nothing
+is posted: the reviewer edits, deletes or posts it with the review. The lines must be in
+one hunk of the PR's diff, numbered as in the head commit (or in --view's commit).
+"""
+
+
+def resolve_view(root, view):
+    """A --view as the server takes it: "all", "wt" or a full sha. A session would also write HEAD or HEAD~2."""
+    if view in ("all", "wt") or re.fullmatch(r"[0-9a-f]{40}", view or ""):
+        return view
+    sha = git(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{view}^{{commit}}", check=False).strip()
+    if not sha:
+        raise ValueError(f"{view} is not a commit of this checkout")
+    return sha
+
+
+def _serving():
+    """(root, git dir, base URL, token) for the checkout in the current directory. Raises ValueError, GitError."""
+    root = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
+    git_dir = os.path.abspath(os.path.join(root, git(root, "rev-parse", "--git-dir").strip()))
+    return (root, git_dir, *find_server(git_dir))
+
+
+def goto_main(argv):
+    ap = argparse.ArgumentParser(prog="prv goto", description=GOTO_HELP,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("place", help="PATH[:LINE[-END]], PATH relative to the current directory")
+    ap.add_argument("--view", help="\"all\", \"wt\" or a commit sha of the range (default: see above)")
+    args = ap.parse_args(argv)
+    try:
+        root, _, base, token = _serving()
+        path, line, end = parse_place(args.place, root, os.getcwd())
+        # The default view numbers lines as the working tree has them; a commit's view may have files it lacks.
+        if not args.view and not os.path.lexists(os.path.join(root, path)):
+            raise ValueError(f"{path} does not exist; for a file of a commit, give --view <sha>")
+        view = resolve_view(root, args.view) if args.view else None
+        r = call_server(base, token, "/api/goto", {"path": path, "line": line, "end": end,
+                                                   **({"view": view} if view else {})})
+    except (ValueError, GitError) as e:
+        print(f"prv goto: {e}", file=sys.stderr)
+        return 1
+    where = {"all": "All changes", "wt": "Uncommitted changes"}.get(r["view"], f"commit {r['view'][:10]}")
+    print(f"prv goto: showing {path}:{line}{f'-{end}' if end > line else ''} in {where}")
+    try:
+        here = git(root, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        dirty = git(root, "--literal-pathspecs", "status", "--porcelain", "--", path).strip()
+    except GitError:  # the place is shown; only the warnings below need these
+        here, dirty = r.get("head"), ""
+    # A prv serving BASE..<sha> numbers "All changes" at that sha, not at the checkout's HEAD.
+    if r["view"] == "all" and r.get("head") != here:
+        print(f"prv goto: prv shows {str(r.get('head'))[:10]}, not this checkout's HEAD; "
+              "the marked lines may be off", file=sys.stderr)
+    elif r["view"] == "all" and dirty:
+        # A fixed range, or "All changes" asked with --view: by default prv serving HEAD picks "Uncommitted changes".
+        print(f"prv goto: {path} has uncommitted changes, which \"All changes\" does not show; "
+              "the marked lines may be off", file=sys.stderr)
+    if not r.get("listening"):
+        print("prv goto: no prv page is open for this checkout; open the URL prv printed", file=sys.stderr)
+    return 0
+
+
+def draft_main(argv):
+    ap = argparse.ArgumentParser(prog="prv draft", description=DRAFT_HELP,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("place", help="PATH:LINE[-END], PATH relative to the current directory")
+    ap.add_argument("text", help="the comment, in markdown; '-' reads it from stdin. Put `--` before a text "
+                                 "that starts with '-'")
+    ap.add_argument("--old", action="store_true", help="the lines are removed lines, numbered as in the base")
+    ap.add_argument("--view", default="all", help="a commit sha of the range, to comment on that commit "
+                                                  "(default: all, the PR's head)")
+    args = ap.parse_args(argv)
+    try:
+        if not (PLACE_RE.fullmatch(args.place) or [None] * 3)[2]:
+            raise ValueError("a comment needs lines: PATH:LINE[-END]")
+        text = sys.stdin.read() if args.text == "-" else args.text
+        root, _, base, token = _serving()
+        path, line, end = parse_place(args.place, root, os.getcwd())
+        head = git(root, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        args.view = resolve_view(root, args.view)
+        if args.view == "all" and not args.old and git(
+                root, "--literal-pathspecs", "status", "--porcelain", "--", path).strip():
+            raise ValueError(f"{path} has uncommitted changes, so its line numbers may not be the head's; "
+                             "commit first, or give the head's line numbers with --view <head sha>")
+        side = "old" if args.old else "new"
+        anchor = {"view": args.view, "path": path, "start": {"side": side, "line": line},
+                  "end": {"side": side, "line": end}, "head": head}
+        try:
+            d = call_server(base, token, "/api/gh/draft", {"body": text, "anchor": anchor})["draft"]
+        except ValueError as e:
+            if str(e).startswith("HEAD moved"):
+                raise ValueError("prv serves another head than this checkout's HEAD; refresh or restart prv") from None
+            raise
+    except (ValueError, GitError, OSError) as e:
+        print(f"prv draft: {e}", file=sys.stderr)
+        return 1
+    print(f"prv draft: added a pending comment on {path}:{line}{f'-{end}' if end > line else ''}; "
+          "post it from the Review card in prv")
+    # The draft is saved: a failure from here on must not read as "not added", or a retry adds it twice.
+    try:
+        r = call_server(base, token, "/api/goto", {"path": path, "line": line, "end": end, "side": side,
+                                                   "view": args.view, "draft": d["id"]})
+    except ValueError as e:
+        print(f"prv draft: cannot show it in the page: {e}", file=sys.stderr)
+        return 0
+    if not r.get("listening"):
+        print("prv draft: no prv page is open for this checkout; open the URL prv printed", file=sys.stderr)
+    return 0
+
+
 def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
@@ -5247,8 +5559,13 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
         return callpaths_main(argv[1:])
     if argv[:1] == ["new_review"]:
         return new_review_main(argv[1:])
+    if argv[:1] == ["goto"]:
+        return goto_main(argv[1:])
+    if argv[:1] == ["draft"]:
+        return draft_main(argv[1:])
     ap = argparse.ArgumentParser(description="Local GitHub-like review UI with Claude. "
-                                 "`prv explain -h` for review notes, `prv callpaths -h` for call paths.")
+                                 "`prv explain -h` for review notes, `prv callpaths -h` for call paths, "
+                                 "`prv goto -h` and `prv draft -h` for a Claude session to drive the page.")
     ap.add_argument("range", nargs="?", help="BASE or BASE..HEAD (default: closest fork point on master, main or branch-* of any remote)")
     ap.add_argument("--host", default="0.0.0.0",
                     help="address to listen on (default: all interfaces; 127.0.0.1 = this machine only)")
@@ -5293,7 +5610,7 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
     changes = Changes(repo, runner, github, args.allow_push, reference)
     callpaths = Callpaths(repo, args.claude)
     handler = make_handler(repo, store, runner, explainer, token, page, github, reviewers, changes,
-                           Sessions(repo, store), callpaths)
+                           Sessions(repo, store), callpaths, Nav())
     try:
         httpd = listen(args.host, args.port, root, handler)
     except (OSError, OverflowError) as e:  # OverflowError: --port outside 0-65535
@@ -5303,6 +5620,7 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
     httpd.daemon_threads = True
     host = local_ip() if args.host in ("0.0.0.0", "") else args.host
     url = f"http://{host}:{httpd.server_address[1]}/?t={token}"
+    server_file = write_server_file(repo.git_dir, args.host, httpd.server_address[1], token)
     print(f"prv: {root}  {label} ({base[:10]})..{head}")
     print(f"prv: open {url}")
     # With no commits in the range, the "pr" and "commits" explain jobs would only fail
@@ -5341,6 +5659,8 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
         for x in (explainer, callpaths, *reviewers.values()):
             x.shutdown(timeout=max(0.0, end - time.monotonic()))
         httpd.server_close()
+        if server_file:
+            remove_server_file(server_file)
     return 0
 
 
@@ -5462,6 +5782,9 @@ tr.hh td{background:var(--hunk);color:var(--muted);padding:3px 8px}
 tr.hh .exp button{font-size:11px;padding:0 6px;margin-right:6px}
 td.sel{background:var(--sel)!important}
 tr.ln.flash>td{background:var(--sel)}
+tr.ln.navhl>td.no{box-shadow:inset 3px 0 0 var(--accent)}
+.navnote{position:fixed;bottom:16px;right:16px;z-index:6;max-width:min(560px,calc(100vw - 32px));background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:8px 12px;font-size:13px}
+.navnote a{cursor:pointer;margin-left:8px}
 .note{padding:10px;color:var(--muted);font-size:13px}
 tr.trow>td{padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-size:14px}
 .thread{margin:8px 10px 8px 108px;border:1px solid var(--border);border-radius:6px;background:var(--thread);max-width:980px}
@@ -5609,6 +5932,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <div class="pushcard" id="reviewcard" hidden></div>
 <div class="defpop" id="defpop" hidden></div>
 <div class="srcpop" id="srcpop" hidden></div>
+<div class="navnote" id="navnote" hidden></div>
 <div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main></div>
 <script>
 const TOKEN = __PRV_TOKEN__;
@@ -5647,7 +5971,8 @@ async function loadMeta(){
 }
 function setTitle(){
   const pr = S.gh?.pr;
-  document.title = pr ? `#${pr.number} ${pr.title} · prv` : `prv · ${S.meta?.repo || ''}`;
+  // ● until the tab is looked at: a jump asked by `prv goto` landed in a background tab.
+  document.title = (S.navUnseen ? '● ' : '') + (pr ? `#${pr.number} ${pr.title} · prv` : `prv · ${S.meta?.repo || ''}`);
 }
 async function loadThreads(){
   // Forget hidden ids of deleted threads. Read them before the fetch: another tab may make and hide a thread meanwhile.
@@ -5663,6 +5988,7 @@ async function setView(v, scrollTo){
   // S.diff stays null until this view's diff renders: rerenderDiff and "Ask about this view" need its tables.
   S.view = v; S.diff = null; S.sel = null; S.sel0 = null; S.range = null; S.rdopen = new Set();
   const seq = S.seq = (S.seq || 0) + 1;
+  S.diffHead = S.meta && headSha();  // read before the fetch: an older head only costs `prv goto` a reload
   S.back = []; $('#back').hidden = true; $('#defpop').hidden = true; $('#srcpop').hidden = true;  // their places are lines of the old view
   // The old view's notes column; loadExplain sets it again. A Notes click before then must not restore it.
   document.body.classList.remove('xon'); S.xplaced = false;
@@ -7763,12 +8089,112 @@ setInterval(async () => {
   if (changed) renderSide();
 }, 2000);
 
+// `prv goto` and `prv draft`: a Claude session in this checkout asks the page to show a place.
+// A long poll, so the jump lands right after the command.
+async function navLoop(){
+  let after = null;
+  for (;;) {
+    try {
+      // The timeout ends a poll stuck on a connection that died, as after a laptop's sleep.
+      const r = await api('/api/nav' + (after === null ? '' : `?after=${after}&wait=25`), {signal: AbortSignal.timeout(35000)});
+      if (r.disabled) return;
+      if (after !== null && r.place) goPlace(r.place);
+      after = r.seq;
+    } catch(e){
+      if (/^wrong token/.test(e.message)) return;  // another prv now: its places are not for this page
+      await new Promise(res => setTimeout(res, 5000));  // prv stopped or restarting
+    }
+  }
+}
+function navLabel(p){ return `${p.path}:${p.line}${p.end > p.line ? '-' + p.end : ''}`; }
+// With no commits in the range, HEAD is the base.
+function headSha(){ return S.meta.commits.at(-1)?.sha ?? S.meta.base; }
+let navQueue = Promise.resolve();
+function goPlace(p, force){
+  // One jump at a time: an older one whose "Whole file" fetch ends last would scroll and mark over the newer one.
+  // A jump that a newer one replaced before it started is skipped.
+  const n = S.navN = (S.navN || 0) + 1;
+  if (document.hidden) { S.navUnseen = true; setTitle(); }
+  if (p.draft) loadGitHub();  // the Review card shows the new pending comment
+  navQueue = navQueue.then(() => S.navN === n && navJump(p, force, n))
+    .catch(e => navNote(`Claude asked to show ${navLabel(p)}: ${e.message}`));
+  return navQueue;
+}
+async function navJump(p, force, n){
+  // The session numbers lines as its files are now: "Uncommitted changes" may have changed since the page
+  // drew it, and "All changes" has when HEAD moved. Reload either, or the jump lands on old line numbers.
+  // S.diffHead, not S.meta: loadMeta() runs without a reload too, here and when a batch or an edit ends.
+  const stale = S.diff && p.view === S.view && (p.view === 'wt' || p.view === 'all' && p.head !== S.diffHead);
+  if (p.view !== S.view || !S.diff || stale) {  // no S.diff: the view is still loading, or its diff failed
+    // The session may have committed or edited files since the page loaded.
+    if (!viewOk(p.view) || stale) { await loadMeta().catch(() => {}); renderSide(); }
+    if (S.navN !== n) return;
+    if (!viewOk(p.view)) return navNote(`Claude asked to show ${navLabel(p)} in a view this page does not have; refresh`);
+    // Switching views drops the composers; keep a text being written.
+    if (!force && [...document.querySelectorAll('#main textarea')].some(t => t.value.trim()))
+      return navNote(`Claude asked to show ${navLabel(p)} in ${viewLabel(p.view)}`, p);
+    await setView(p.view);
+    if (S.navN !== n || S.view !== p.view || !S.diff) return;
+  }
+  const seq = S.seq, ok = await showPlace(p);
+  if (S.navN !== n || S.seq !== seq) return;  // another place, or the reviewer picked or refreshed a view
+  const rev = isCommit(S.view) ? S.view : headSha();
+  // A popup from an earlier place would cover this one; hideSrc() also drops a srcPop() still loading.
+  if (ok) { hideSrc(); navNote(`Claude: ${navLabel(p)}`, null, 4000); }
+  else if (p.side !== 'old' && rev) {
+    srcPop(rev, p.path, p.line);
+    navNote(`Claude: ${navLabel(p)}, which ${viewLabel(S.view)} does not change`, null, 4000);
+  }
+  else navNote(`Claude asked to show ${navLabel(p)}, which ${viewLabel(S.view)} does not have`);
+}
+let navMarked = [];
+async function showPlace(p){
+  // Scrolls to the place and marks its lines. False when this view's diff cannot show it.
+  navMarked.forEach(tr => tr.classList.remove('navhl'));
+  navMarked = [];
+  const i = S.diff.files.findIndex(f => filePath(f) === p.path && (p.side === 'old' || f.status !== 'D'));
+  if (i < 0) return false;
+  const f = S.diff.files[i], seq = S.seq;
+  const row = ln => { const k = f.flat ? f.flat.findIndex(l => lineAt(l, p.side, ln)) : -1;
+                      return k >= 0 ? $(`#f${i} td.code[data-k="${k}"]`)?.closest('tr') : null; };
+  if (p.side === 'old') {  // removed lines are always in the hunks
+    document.getElementById('f' + i).classList.remove('collapsed');
+    ensureTable(i);
+    const tr = row(p.line);
+    if (!tr) return false;
+    scrollBy(0, tr.getBoundingClientRect().top - innerHeight / 3);
+    flashRow(tr);
+  } else if (!await showLine(p.path, p.line) || S.seq !== seq) return false;
+  for (let ln = p.line; ln <= Math.min(p.end, p.line + 500); ln++) {
+    const tr = row(ln);
+    if (tr) { tr.classList.add('navhl'); navMarked.push(tr); }
+  }
+  return true;
+}
+function navNote(text, p, ms){
+  const c = $('#navnote');
+  c.innerHTML = esc(text) + (p ? '<a data-navgo>Go</a>' : '') + '<a data-navclose title="Close">close</a>';
+  c._place = p;
+  c.hidden = false;
+  clearTimeout(c._timer);
+  if (ms) c._timer = setTimeout(() => { c.hidden = true; }, ms);
+}
+$('#navnote').addEventListener('click', e => {
+  const c = $('#navnote');
+  if (e.target.closest('[data-navclose]')) c.hidden = true;
+  else if (e.target.closest('[data-navgo]')) { c.hidden = true; goPlace(c._place, true); }
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && S.navUnseen) { S.navUnseen = false; setTitle(); }
+});
+
 (async () => {
   try { await loadMeta(); await loadThreads(); }
   catch(e){ $('#main').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   loadBatch();
   const hv = new URLSearchParams(location.hash.slice(1)).get('view');
   setView(hv && viewOk(hv) ? hv : (!S.meta.commits.length && S.meta.dirty ? 'wt' : 'all'));
+  navLoop();
 })();
 </script>
 </body>

@@ -277,6 +277,34 @@ Click a session for its `cd <folder> && claude --resume <id>` command, which als
 runs with your usual Claude Code settings and permissions, not with the read-only tools prv gives its
 runs.
 
+### Drive the page from a session
+
+A Claude session working in the same checkout can point the open prv page at code:
+
+```
+prv goto src/foo.cc:120          # scroll to line 120 and mark it
+prv goto src/foo.cc:120-135      # mark a range
+prv goto src/foo.cc:40 --view <sha>   # in that commit's view
+prv draft src/foo.cc:120 "Why is this not under the lock?"   # pending GitHub comment
+prv draft src/foo.cc:88 --old - < comment.md                 # on removed lines, text from stdin
+```
+
+`prv goto` switches the view, scrolls to the line and marks the lines with a bar beside the line
+numbers. Lines outside the diff open with **Whole file**. A file the view does not change opens in the
+source popup. Without `--view`, a file with uncommitted changes opens in "Uncommitted changes", since
+the session reads those line numbers, and any other file in "All changes". When a composer on the page
+holds unsent text, the page does not leave or reload the view; it shows a notice with a **Go** link
+instead. A tab in the background gets a ● in its title.
+
+`prv draft` adds a pending comment to the Review card, as if written on the page, and shows its lines.
+Nothing is posted until you post the review. The lines must be in one hunk of the PR's diff, numbered as
+in the head commit. A file with uncommitted changes is refused, since its line numbers may differ from
+the head's.
+
+Both find the prv serving the checkout through `<git-dir>/prv/server.json`, which holds its port and
+token and is readable only by you. To teach a session, add a line such as this to its `CLAUDE.md`:
+"To show me code, run `prv goto PATH:LINE`; to propose a review comment, run `prv draft PATH:LINE TEXT`."
+
 ## Commit and push
 
 In "Uncommitted changes", **Commit all changes** runs `git add -A` and `git commit`. **Amend the last
@@ -315,7 +343,8 @@ to set one. `prv new_review` applies it to the explanations. `prv callpaths --co
 
 Everything prv writes for a checkout lives in `<git-dir>/prv/`: threads, explanations, review
 findings, call paths, the ids of its Claude sessions, the cached GitHub data and your pending GitHub
-comments. `lock` holds the pid of the prv serving the checkout.
+comments. `lock` holds the pid of the prv serving the checkout, and `server.json` its port and token
+for `prv goto` and `prv draft`.
 
 ## Tests
 
