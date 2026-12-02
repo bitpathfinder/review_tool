@@ -148,7 +148,9 @@ git pull
 ```
 
 `./install.sh` copies prv, so a pull alone does not change the installed one; with `--dev`, the pull
-is enough. The saved `--reference` and `--repo` stay. A running prv keeps the old code: run
+is enough, except once: a `--dev` install made before the walkthrough skill existed needs
+`./install.sh --dev --no-deps` again to link the skill.
+The saved `--reference` and `--repo` stay. A running prv keeps the old code: run
 `prv new_review <N>` (or `prv`) again where it runs, answer `y` to stop the old one, and open the new
 URL. Threads, explanations, reviews and pending GitHub comments carry over.
 
@@ -161,16 +163,19 @@ The history was rewritten on 2026-11-23. In a clone made before that, `git pull`
 package manager (apt-get, dnf, zypper, pacman or brew, with sudo when not root), and Claude Code with its
 installer (`curl -fsSL https://claude.ai/install.sh | bash`, into your home folder). It installs what it
 can and warns about the rest; only a missing git or python3 3.9 or newer stops it. The qodo CLI needs a
-Qodo account and is left to you. Then it copies prv to `~/.local/share/prv` and links `~/.local/bin/prv` to it.
-Options:
+Qodo account and is left to you. Then it copies prv to `~/.local/share/prv` and links `~/.local/bin/prv` to it,
+and installs the [walkthrough skill](#walkthroughs) into `~/.claude/skills/prv-walkthrough`
+(`$CLAUDE_CONFIG_DIR/skills/` when set). It replaces only a copy it installed there or a link to a
+prv checkout's skill (also a dangling one); anything else of that name stays, with a warning. Options:
 
 - `--no-deps`: install nothing but prv; only check the tools and warn about missing ones.
-- `--dev`: link to the checkout instead of copying, so a `git pull` updates prv.
+- `--dev`: link to the checkout instead of copying, so a `git pull` updates prv and the skill.
+- `--no-skill`: do not install or update the walkthrough skill. One installed earlier stays.
 - `--reference PATH`: optional, a local clone of the repository you review. `prv new_review` clones
   from it with hardlinks, which takes seconds instead of a full GitHub clone. Without one,
   `prv new_review` clones from GitHub.
 - `--repo OWNER/NAME`: the GitHub repository for `prv new_review` (default `scylladb/scylladb`).
-- `--uninstall`: remove prv. The config file stays.
+- `--uninstall`: remove prv and the skill it installed. The config file stays.
 
 `--reference` and `--repo` are saved in `~/.config/prv/config.json`:
 
@@ -344,6 +349,26 @@ with no tracked changes, reads the checkout itself and so sees its submodules.
 
 There is no cost cap by default. Pass `--max-budget-usd` to `prv explain`, `prv callpaths` or `prv new_review`
 to set one. `prv new_review` applies it to the explanations. `prv callpaths --commits` applies it to each commit's run.
+
+## Walkthroughs
+
+A walkthrough explains a code path, a review question or a PR to someone else: numbered marks on the
+lines that matter, each with a note, served as a prv page the reader steps through. prv shows notes only
+on diff lines, so `skills/prv-walkthrough/walkthrough.py` makes a scratch worktree with one commit that
+adds a `WALKTHROUGH N: ...` comment above each line, imports the notes with `prv explain --import` and
+serves the worktree. The reader's checkout is not touched.
+
+In Claude Code, ask for it ("walk me through how X reaches Y in prv") or run `/prv-walkthrough`.
+Without Claude, write the spec and run the script yourself:
+
+```sh
+python3 ~/.claude/skills/prv-walkthrough/walkthrough.py create SPEC.json --serve
+python3 ~/.claude/skills/prv-walkthrough/walkthrough.py clean NAME
+```
+
+`walkthrough.py -h` prints the spec format; [`SKILL.md`](skills/prv-walkthrough/SKILL.md) has the
+details. [`PROMPT.md`](skills/prv-walkthrough/PROMPT.md) is a prompt that builds the same walkthrough
+in a Claude session without the skill.
 
 ## Files
 

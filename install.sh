@@ -10,7 +10,7 @@ CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/prv/config.json"
 
 usage() {
     cat <<EOF
-Usage: ./install.sh [--no-deps] [--dev] [--reference PATH] [--repo OWNER/NAME]
+Usage: ./install.sh [--no-deps] [--dev] [--no-skill] [--reference PATH] [--repo OWNER/NAME]
        ./install.sh --uninstall
 
   By default install.sh first installs the missing tools prv uses: git, python3, Universal Ctags and gh
@@ -19,12 +19,14 @@ Usage: ./install.sh [--no-deps] [--dev] [--reference PATH] [--repo OWNER/NAME]
   except git and python3.
   --no-deps           install nothing but prv; only check the tools and warn about missing ones
   --dev               link \`prv\` to this checkout instead of copying it: edits take effect at once
+  --no-skill          do not install the prv-walkthrough Claude Code skill
   --reference PATH    a local clone of the reviewed repository; \`prv new_review\` clones from it
                       with hardlinks, so a new checkout takes seconds instead of a full GitHub clone
   --repo OWNER/NAME   the GitHub repository \`prv new_review\` checks PRs out from (default scylladb/scylladb)
-  --uninstall         remove the installed copy and the \`prv\` link; the config file stays
+  --uninstall         remove the installed copy, the \`prv\` link and the skill; the config file stays
 
-Environment: PRV_HOME (default ~/.local/share/prv), PRV_BIN (default ~/.local/bin).
+Environment: PRV_HOME (default ~/.local/share/prv), PRV_BIN (default ~/.local/bin),
+CLAUDE_CONFIG_DIR (default ~/.claude; the skill goes to its skills/ folder).
 --reference and --repo are saved in $CONFIG.
 EOF
 }
@@ -32,12 +34,13 @@ EOF
 say() { printf 'install.sh: %s\n' "$*"; }
 die() { say "$*" >&2; exit 1; }
 
-deps=1 dev=0 uninstall=0 reference='' repo=''
+deps=1 dev=0 uninstall=0 skill=1 reference='' repo=''
 while [ $# -gt 0 ]; do
     case $1 in
         --deps) deps=1 ;;  # the default; kept so older instructions still work
         --no-deps) deps=0 ;;
         --dev) dev=1 ;;
+        --no-skill) skill=0 ;;
         --uninstall) uninstall=1 ;;
         --reference) [ $# -ge 2 ] || die "--reference needs a path"; reference=$2; shift ;;
         --repo) [ $# -ge 2 ] || die "--repo needs OWNER/NAME"; repo=$2; shift ;;
@@ -51,6 +54,21 @@ done
 case $PRV_HOME in /*) ;; *) PRV_HOME=$PWD/$PRV_HOME ;; esac
 case $PRV_BIN in /*) ;; *) PRV_BIN=$PWD/$PRV_BIN ;; esac
 link="$PRV_BIN/prv"
+CLAUDE_DIR=${CLAUDE_CONFIG_DIR:-"$HOME/.claude"}
+case $CLAUDE_DIR in /*) ;; *) CLAUDE_DIR=$PWD/$CLAUDE_DIR ;; esac
+skill_src="$SRC/skills/prv-walkthrough"
+skill_dst="$CLAUDE_DIR/skills/prv-walkthrough"
+skill_mark=.installed-by-prv
+# prv's own skill: a copy holding the marker file, or a link to a prv checkout's skill (dangling once
+# the checkout is gone). Anything else at that path is the user's; install.sh never replaces or removes it.
+skill_ours() {
+    if [ -L "$skill_dst" ]; then
+        [[ $(readlink -- "$skill_dst") == */skills/prv-walkthrough ]] &&
+            { [ ! -e "$skill_dst" ] || [ -f "$skill_dst/../../prv.py" ]; }
+    else
+        [ -f "$skill_dst/$skill_mark" ]
+    fi
+}
 # Install and uninstall replace or remove PRV_HOME/prv.py and PRV_HOME/vendor, which may be this checkout's own.
 if home_real=$(cd "$PRV_HOME" 2>/dev/null && pwd -P); then
     case $SRC/ in "${home_real%/}"/*) die "PRV_HOME $PRV_HOME holds this checkout; pick another one" ;; esac
@@ -71,6 +89,10 @@ if [ "$uninstall" = 1 ]; then
         rm -rf -- "$PRV_HOME/prv.py" "$PRV_HOME/vendor"
         say "removed prv from $PRV_HOME"
         rmdir -- "$PRV_HOME" 2>/dev/null || say "kept $PRV_HOME: it holds other files"
+    fi
+    if skill_ours; then
+        rm -rf -- "$skill_dst"
+        say "removed the skill $skill_dst"
     fi
     exit 0
 fi
@@ -219,6 +241,28 @@ fi
 chmod +x "$target"
 ln -sfn "$target" "$link"
 say "installed $link -> $target"
+
+# Optional, so a failure is a warning. Called in a condition, where set -e is off: hence the && chains.
+install_skill() {
+    mkdir -p -- "$(dirname -- "$skill_dst")" && rm -rf -- "$skill_dst" || return  # prv's own, by skill_ours
+    if [ "$dev" = 1 ]; then
+        ln -s -- "$skill_src" "$skill_dst"
+    else
+        # The marker first, so a copy that fails halfway is still prv's to replace.
+        mkdir -- "$skill_dst" && : >"$skill_dst/$skill_mark" && cp -R -- "$skill_src/." "$skill_dst"
+    fi
+}
+if [ "$skill" = 1 ]; then
+    if [ ! -d "$skill_src" ]; then
+        say "warning: $skill_src is missing; the prv-walkthrough skill is not installed"
+    elif { [ -e "$skill_dst" ] || [ -L "$skill_dst" ]; } && ! skill_ours; then
+        say "warning: $skill_dst exists and was not installed by prv; left as it is (move it away and run install.sh again to get prv's)"
+    elif install_skill; then
+        say "installed the Claude Code skill $skill_dst"
+    else
+        say "warning: could not install the Claude Code skill $skill_dst"
+    fi
+fi
 
 if [ -n "$reference$repo" ]; then
     mkdir -p "$(dirname "$CONFIG")"

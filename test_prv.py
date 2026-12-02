@@ -2599,15 +2599,17 @@ class InstallTest(unittest.TestCase):
         os.makedirs(self.src)
         for f in ("install.sh", "prv.py"):
             subprocess.run(["cp", "-p", os.path.join(here, f), self.src], check=True)
-        subprocess.run(["cp", "-R", os.path.join(here, "vendor"), self.src], check=True)
+        for d in ("vendor", "skills"):
+            subprocess.run(["cp", "-R", os.path.join(here, d), self.src], check=True)
         self.home = os.path.join(t, "home")
         os.makedirs(self.home)
         self.bin = os.path.join(self.home, ".local", "bin")
         self.link = os.path.join(self.bin, "prv")
         self.config = os.path.join(self.home, ".config", "prv", "config.json")
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("PRV_HOME", "PRV_BIN", "XDG_CONFIG_HOME")}
+                    if k not in ("PRV_HOME", "PRV_BIN", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")}
         self.env["HOME"] = self.home
+        self.skill = os.path.join(self.home, ".claude", "skills", "prv-walkthrough")
 
     def install(self, *args, cwd=None, env=None, tools=False):
         """tools: install.sh installs missing tools, its default. Off, it gets a leading --no-deps, so a test
@@ -2637,6 +2639,91 @@ class InstallTest(unittest.TestCase):
         self.assertFalse(os.path.exists(share))
         self.assertTrue(os.path.exists(self.config))
         self.assertTrue(os.path.isdir(os.path.join(self.src, "vendor")))
+
+    def test_skill_install_and_uninstall(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.islink(self.skill))
+        for f in ("SKILL.md", "walkthrough.py", ".installed-by-prv"):
+            self.assertTrue(os.path.isfile(os.path.join(self.skill, f)), f)
+        stale = os.path.join(self.skill, "old.py")  # a file an older prv installed and this one has not
+        open(stale, "w").close()
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(stale))
+        r = self.install("--dev")  # replaces our own copy with a link
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.readlink(self.skill), os.path.join(self.src, "skills", "prv-walkthrough"))
+        r = self.install()  # and back
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.skill, ".installed-by-prv")))
+        r = self.install("--uninstall")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.lexists(self.skill))
+        self.assertTrue(os.path.isdir(os.path.join(self.src, "skills", "prv-walkthrough")))
+
+    def test_skill_uninstall_after_dev_keeps_the_source(self):
+        r = self.install("--dev")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.install("--uninstall")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.lexists(self.skill))
+        self.assertTrue(os.path.isfile(os.path.join(self.src, "skills", "prv-walkthrough", "SKILL.md")))
+
+    def test_skill_leaves_a_foreign_one_alone(self):
+        # The user's own skill of that name, with no install marker: neither install nor uninstall touches it.
+        os.makedirs(self.skill)
+        mine = os.path.join(self.skill, "SKILL.md")
+        with open(mine, "w") as fh:
+            fh.write("mine\n")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("not installed by prv", r.stdout + r.stderr)
+        r = self.install("--uninstall")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(mine) as fh:
+            self.assertEqual(fh.read(), "mine\n")
+        self.assertFalse(os.path.exists(os.path.join(self.skill, ".installed-by-prv")))
+
+    def test_skill_leaves_a_link_to_the_users_own_folder(self):
+        # The same name, but the link leads to the user's folder, not to a prv checkout.
+        own = os.path.join(self.root, "dotfiles", "skills", "prv-walkthrough")
+        os.makedirs(own)
+        os.makedirs(os.path.dirname(self.skill))
+        os.symlink(own, self.skill)
+        for args in ((), ("--dev",), ("--uninstall",)):
+            r = self.install(*args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(os.readlink(self.skill), own, args)
+        self.assertEqual(os.listdir(own), [])
+
+    def test_skill_replaces_a_link_to_a_removed_checkout(self):
+        # --dev linked a checkout that is gone since; a new install replaces the dangling link.
+        os.makedirs(os.path.dirname(self.skill))
+        os.symlink(os.path.join(self.root, "gone", "skills", "prv-walkthrough"), self.skill)
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(self.skill, "SKILL.md")))
+
+    def test_a_skill_that_cannot_be_installed_is_a_warning(self):
+        # The skill is optional: the rest of the install, the config included, still completes.
+        os.makedirs(os.path.join(self.home, ".claude"))
+        open(os.path.join(self.home, ".claude", "skills"), "w").close()  # a file where the folder goes
+        r = self.install("--repo", "o/r")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not install the Claude Code skill", r.stdout)
+        with open(self.config) as fh:
+            self.assertEqual(json.load(fh), {"repo": "o/r"})
+
+    def test_no_skill_and_claude_config_dir(self):
+        r = self.install("--no-skill")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.lexists(self.skill))
+        conf = os.path.join(self.root, "claude-conf")
+        r = self.install(env={"CLAUDE_CONFIG_DIR": conf})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.isfile(os.path.join(conf, "skills", "prv-walkthrough", "SKILL.md")))
+        self.assertFalse(os.path.lexists(self.skill))
 
     def basic_path(self):
         """A PATH folder with what install.sh needs and none of the optional tools."""
@@ -2869,7 +2956,7 @@ class InstallTest(unittest.TestCase):
             r = self.install(*args, env={"PRV_HOME": other})
             self.assertNotEqual(r.returncode, 0, args)
             self.assertIn("is a checkout", r.stderr)
-        self.assertEqual(sorted(os.listdir(other)), ["install.sh", "prv.py", "vendor"])
+        self.assertEqual(sorted(os.listdir(other)), ["install.sh", "prv.py", "skills", "vendor"])
         with open(os.path.join(other, "prv.py")) as fh:
             self.assertTrue(fh.read().endswith("# local edit\n"))
 
@@ -6239,6 +6326,178 @@ class ServerTest(unittest.TestCase):
         self.assertIn("exited with code 1", lines[-1]["error"])
         t = json.loads(self.req("/api/threads"))[0]
         self.assertFalse(t["running"])
+
+
+class WalkthroughTest(unittest.TestCase):
+    """skills/prv-walkthrough/walkthrough.py create and clean, on a temp repository."""
+
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    SCRIPT = os.path.join(HERE, "skills", "prv-walkthrough", "walkthrough.py")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = os.path.realpath(self.tmp.name)
+        self.repo = os.path.join(self.root, "repo")
+        os.makedirs(os.path.join(self.repo, "src"))
+        with open(os.path.join(self.repo, "src", "a.cc"), "w") as fh:
+            fh.write("".join(f"int f{i}();\n" for i in range(1, 11)))
+        with open(os.path.join(self.repo, "b.py"), "w") as fh:
+            fh.write("x = 1\n    y = 2\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+        self.base = self.git("rev-parse", "HEAD")
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.repo, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def run_script(self, *args):
+        return subprocess.run([sys.executable, self.SCRIPT, *args], cwd=self.repo, capture_output=True, text=True)
+
+    def write_spec(self, steps, name="wt-test"):
+        path = os.path.join(self.root, "spec.json")
+        with open(path, "w") as fh:
+            json.dump({"name": name, "base": "HEAD", "summary": "why", "steps": steps}, fh)
+        return path
+
+    def test_create_marks_notes_and_clean(self):
+        steps = [{"path": "src/a.cc", "line": 3, "label": "1", "marker": "first", "note": "one"},
+                 {"path": "src/a.cc", "line": 7, "label": "2", "marker": "second", "note": "two"},
+                 {"path": "b.py", "line": 2, "label": "3", "marker": "py", "note": "three"}]
+        r = self.run_script("create", self.write_spec(steps), "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        wt = os.path.join(self.root, "wt-test")
+        with open(os.path.join(wt, "src", "a.cc")) as fh:
+            a = fh.read().splitlines()
+        # Each mark sits above its target; the second shifts by the one mark above it.
+        self.assertEqual(a[2:4], ["// WALKTHROUGH 1: first", "int f3();"])
+        self.assertEqual(a[7:9], ["// WALKTHROUGH 2: second", "int f7();"])
+        with open(os.path.join(wt, "b.py")) as fh:  # the file's comment syntax and the target's indent
+            self.assertEqual(fh.read().splitlines()[1:3], ["    # WALKTHROUGH 3: py", "    y = 2"])
+        self.assertIn("src/a.cc:3", r.stdout)
+        self.assertIn("src/a.cc:8", r.stdout)
+        self.assertIn("b.py:2", r.stdout)
+        self.assertTrue(self.git("log", "-1", "--format=%s", "wt-test").startswith("WALKTHROUGH: wt-test "))
+        self.assertRegex(r.stdout, r"\b3 notes\b")  # prv explain --import anchored every note
+        self.assertNotRegex(r.stdout, r"[1-9]\d* dropped")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)  # the user's checkout is untouched
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        r = self.run_script("clean", "wt-test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(wt))
+        self.assertEqual(self.git("branch", "--list", "wt-test"), "")
+
+    def test_a_bad_line_rolls_back(self):
+        r = self.run_script("create", self.write_spec([{"path": "src/a.cc", "line": 99, "marker": "m"}]),
+                            "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "wt-test")))
+        self.assertEqual(self.git("branch", "--list", "wt-test"), "")
+
+    def test_a_step_through_a_symlink_is_refused(self):
+        # The mark would land in the link's target while the note names the link.
+        os.symlink("src/a.cc", os.path.join(self.repo, "link.cc"))
+        self.git("add", "link.cc")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "link")
+        r = self.run_script("create", self.write_spec([{"path": "link.cc", "line": 2, "marker": "m"}]),
+                            "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symlink", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "wt-test")))
+        self.assertEqual(self.git("branch", "--list", "wt-test"), "")
+
+    def test_a_failed_worktree_add_rolls_back(self):
+        # git creates the branch, then fails the checkout: a smudge filter that fails, as git-lfs can.
+        with open(os.path.join(self.repo, ".gitattributes"), "w") as fh:
+            fh.write("src/a.cc filter=bad\n")
+        self.git("add", ".gitattributes")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "filter")
+        self.git("config", "filter.bad.smudge", "false")
+        self.git("config", "filter.bad.required", "true")
+        r = self.run_script("create", self.write_spec([{"path": "src/a.cc", "line": 2, "marker": "m"}]),
+                            "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "wt-test")))
+        self.assertEqual(self.git("branch", "--list", "wt-test"), "")
+
+    def test_create_leaves_an_existing_branch_alone(self):
+        self.git("branch", "wt-test")
+        r = self.run_script("create", self.write_spec([{"path": "src/a.cc", "line": 2, "marker": "m"}]),
+                            "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("branch wt-test exists", r.stderr)
+        self.assertEqual(self.git("rev-parse", "wt-test"), self.base)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "wt-test")))
+
+    def test_create_ignores_commit_signing(self):
+        # A user's commit.gpgsign would sign as walkthrough@localhost, which has no key.
+        self.git("config", "commit.gpgsign", "true")
+        self.git("config", "gpg.program", "false")
+        r = self.run_script("create", self.write_spec([{"path": "src/a.cc", "line": 2, "marker": "m"}]),
+                            "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(self.git("log", "-1", "--format=%s", "wt-test").startswith("WALKTHROUGH: wt-test "))
+
+    def serve_and_clean(self, clean_cmd):
+        spec = self.write_spec([{"path": "src/a.cc", "line": 2, "marker": "m", "note": "n"}])
+        r = self.run_script("create", spec, "--serve", "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git_dir = self.git("rev-parse", "--absolute-git-dir", cwd=os.path.join(self.root, "wt-test"))
+        with open(os.path.join(git_dir, "prv", "server.json")) as fh:
+            pid = json.load(fh)["pid"]
+        self.addCleanup(lambda: subprocess.run(["kill", str(pid)], capture_output=True))
+        r = subprocess.run(clean_cmd, cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with self.assertRaises(ProcessLookupError):  # clean waits until prv exits
+            os.kill(pid, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "wt-test")))
+        self.assertEqual(self.git("branch", "--list", "wt-test"), "")
+
+    def test_clean_stops_the_walkthrough_prv(self):
+        self.serve_and_clean([sys.executable, self.SCRIPT, "clean", "wt-test"])
+
+    def clean_with_proc_locks(self, fake):
+        """clean, with fake (Python source) standing in for open("/proc/locks")."""
+        wrapper = ("import builtins, io, runpy, sys\n"
+                   "real = builtins.open\n"
+                   "def fake(f, *a, **k):\n"
+                   "    if f == '/proc/locks':\n"
+                   f"        {fake}\n"
+                   "    return real(f, *a, **k)\n"
+                   "builtins.open = fake\n"
+                   "sys.argv = sys.argv[1:]\n"
+                   "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        return [sys.executable, "-c", wrapper, self.SCRIPT, "clean", "wt-test"]
+
+    def test_clean_stops_prv_without_proc_locks(self):
+        # As on macOS: the lock holder comes from the lock file, once a flock shows the lock is held.
+        self.serve_and_clean(self.clean_with_proc_locks("raise FileNotFoundError(f)"))
+
+    def test_clean_stops_prv_missing_from_proc_locks(self):
+        # As on btrfs, where /proc/locks names another device than stat() does.
+        self.serve_and_clean(self.clean_with_proc_locks("return io.StringIO('')"))
+
+    def test_clean_removes_prvs_thread_worktrees(self):
+        # A question asked on the page leaves the commit checked out under the walkthrough's git dir.
+        r = self.run_script("create", self.write_spec([{"path": "src/a.cc", "line": 2, "marker": "m"}]),
+                            "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        wt = os.path.join(self.root, "wt-test")
+        git_dir, head = self.git("rev-parse", "--absolute-git-dir", "HEAD", cwd=wt).splitlines()
+        self.git("worktree", "add", "-q", "--detach", os.path.join(prv.snapshot_dir(git_dir), head[:12]), head)
+        r = self.run_script("clean", "wt-test")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        trees = [l for l in self.git("worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+        self.assertEqual(trees, [f"worktree {self.repo}"])
+
+    def test_clean_refuses_a_branch_it_did_not_make(self):
+        self.git("branch", "work")
+        r = self.run_script("clean", "work")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a walkthrough branch", r.stderr)
+        self.assertEqual(self.git("rev-parse", "work"), self.base)
 
 
 if __name__ == "__main__":
