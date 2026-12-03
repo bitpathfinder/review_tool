@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """prv: review a branch locally in a GitHub-like web UI and ask Claude about lines.
 
-Usage: prv [--fetch] [--host H] [--port N] [--open] [--claude PATH] [BASE | BASE..HEAD]
+Usage: prv [--fetch] [--host H] [--port N] [--open] [--claude PATH] [--with-ai-console] [BASE | BASE..HEAD]
        prv explain [--fetch] [--model M] [--max-budget-usd X] [--import FILE] [BASE | BASE..HEAD]
-       prv new_review PR [--no-explain] [--model M] [--host H] [--port N] [--open]
+       prv new_review PR [--no-explain] [--model M] [--host H] [--port N] [--open] [--with-ai-console]
        prv goto PATH[:LINE[-END]] [--view V]     (show a place in the open prv page)
        prv draft PATH:LINE[-END] TEXT [--old] [--view V]   (add a pending GitHub comment)
 
@@ -13,6 +13,7 @@ Stdlib only; JS/CSS libraries are served from vendor/.
 `prv explain` writes review notes that the UI shows next to each hunk.
 """
 import argparse
+import base64
 import concurrent.futures
 import contextlib
 import errno
@@ -20,18 +21,24 @@ import fcntl
 import functools
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import select
 import shlex
 import signal
 import shutil
 import socket
+import ssl
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import uuid
@@ -73,6 +80,8 @@ VENDOR_FILES = {
     "highlight.min.js": "text/javascript", "marked.min.js": "text/javascript",
     "purify.min.js": "text/javascript", "hl-light.css": "text/css", "hl-dark.css": "text/css",
     "mermaid.min.js": "text/javascript",  # loaded by the page only when it draws a diagram
+    # @xterm/xterm 5.5.0 and @xterm/addon-fit 0.10.0, for the AI console; loaded when the panel opens
+    "xterm.min.js": "text/javascript", "xterm.css": "text/css", "addon-fit.min.js": "text/javascript",
 }
 
 
@@ -3271,15 +3280,16 @@ def place_paths(repo, path, view):
     return [path] if path in files else sorted(f for f in files if f.endswith("/" + path))
 
 
-def write_server_file(git_dir, host, port, token):
-    """<git-dir>/prv/server.json: where `prv goto` finds this prv. Owner-only, as it holds the token."""
+def write_server_file(git_dir, host, port, token, cert=None):
+    """<git-dir>/prv/server.json: where `prv goto` finds this prv. Owner-only, as it holds the token.
+    cert: the PEM certificate of a prv serving https, which `prv goto` then trusts, and only it."""
     path = os.path.join(git_dir, "prv", "server.json")
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump({"pid": os.getpid(), "host": "127.0.0.1" if host in ("0.0.0.0", "") else host,
-                       "port": port, "token": token}, fh)
+                       "port": port, "token": token, **({"scheme": "https", "cert": cert} if cert else {})}, fh)
         os.replace(tmp, path)
     except OSError as e:
         print(f"prv: cannot write {path} ({e}); `prv goto` will not find this prv", file=sys.stderr)
@@ -3296,6 +3306,470 @@ def remove_server_file(path):
     except (OSError, ValueError, AttributeError):
         pass
 
+# --------------------------------------------------------------- AI console
+# --with-ai-console: a side panel attaches to the tmux pane of the Claude Code session that works on the
+# checkout. prv then serves https, as the panel is a shell and the URL travels over the network.
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_WS_MESSAGE = 1 << 20
+WS_IDLE = 90  # seconds; the page sends a keepalive every 30 s, so a silent socket is a lost one
+TLS_HANDSHAKE_TIMEOUT = 10
+MAX_WS_BACKLOG = 1 << 20  # unsent output past which the panel stops reading the pane until the page catches up
+PANE_RE = re.compile(r"%[0-9]{1,9}\Z")
+MAX_PASTE = 64 << 10
+CONSOLE_PREFIX = "prv-console-"
+# Runs in the child: the tmux client needs the PTY as its controlling terminal to get SIGWINCH on a resize.
+# A fresh interpreter (-I: no checkout modules) instead of preexec_fn, which is unsafe in a threaded server.
+CTTY_EXEC = ("import fcntl, os, sys, termios; os.setsid(); fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+             "os.execvp(sys.argv[1], sys.argv[1:])")
+
+
+def ws_accept(key):
+    """The Sec-WebSocket-Accept value for a client's Sec-WebSocket-Key (RFC 6455 4.2.2)."""
+    return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+def ws_frame(opcode, payload=b""):
+    """A final, unmasked server frame."""
+    n = len(payload)
+    if n < 126:
+        head = bytes([0x80 | opcode, n])
+    elif n < 1 << 16:
+        head = bytes([0x80 | opcode, 126]) + n.to_bytes(2, "big")
+    else:
+        head = bytes([0x80 | opcode, 127]) + n.to_bytes(8, "big")
+    return head + payload
+
+
+class WSReader:
+    """Parses client messages out of the bytes fed to it, joining fragments. A control frame comes back as it
+    arrives, also between the fragments of a message, which a later pop() then completes."""
+
+    def __init__(self, cap=MAX_WS_MESSAGE):
+        self.cap = cap
+        self.buf = bytearray()
+        self.parts, self.first, self.size = [], None, 0
+
+    def feed(self, data):
+        self.buf += data
+
+    def pop(self):
+        """(opcode, payload) of the next whole message, or None until more bytes come. Raises ValueError on a bad
+        frame, checked from its header, before its payload is buffered."""
+        while True:
+            b = self.buf
+            if len(b) < 2:
+                return None
+            fin, op, n = b[0] & 0x80, b[0] & 0x0F, b[1] & 0x7F
+            if b[0] & 0x70 or not b[1] & 0x80:
+                raise ValueError("reserved bits set, or an unmasked client frame")
+            at = {126: 4, 127: 10}.get(n, 2)
+            if len(b) < at:
+                return None
+            if at > 2:
+                n = int.from_bytes(b[2:at], "big")
+            if op >= 8 and (n > 125 or not fin):
+                raise ValueError("bad control frame")
+            if op not in (0, 1, 2, 8, 9, 10):
+                raise ValueError(f"unknown opcode {op}")
+            if n > self.cap - (0 if op >= 8 else self.size):
+                raise ValueError("message too large")
+            if len(b) < at + 4 + n:
+                return None
+            mask, raw = bytes(b[at:at + 4]), bytes(b[at + 4:at + 4 + n])
+            del b[:at + 4 + n]
+            data = (int.from_bytes(raw, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")).to_bytes(n, "big")
+            if op >= 8:
+                return op, data
+            if (op == 0) != (self.first is not None):
+                raise ValueError("a continuation frame without a start, or a new message inside one")
+            self.first = self.first or op
+            self.parts.append(data)
+            self.size += n
+            if fin:
+                msg = self.first, b"".join(self.parts)
+                self.parts, self.first, self.size = [], None, 0
+                return msg
+
+
+def set_winsize(fd, cols, rows):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def tls_dir():
+    return os.path.join(os.path.dirname(config_path()), "tls")
+
+
+def cert_names(*hosts):
+    """subjectAltName entries for the names a browser may reach this prv by: the loopback (`prv goto`) and hosts."""
+    names = {"IP:127.0.0.1", "DNS:localhost"}
+    for h in hosts:
+        try:
+            names.add(f"IP:{ipaddress.ip_address(h)}")
+        except ValueError:
+            if h and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", h):
+                names.add(f"DNS:{h}")
+    return names
+
+
+def cert_fingerprint(pem):
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    return ":".join(f"{b:02X}" for b in hashlib.sha256(der).digest())
+
+
+def ensure_cert(names, d=None, context=None):
+    """(cert path, key path, cert PEM) of prv's self-signed certificate, made with openssl when missing, expiring
+    within 30 days or lacking one of names. Kept across runs, so the browser's exception for it stays.
+    context: an SSLContext to load the pair into under the lock; another prv may remake the files later, so
+    the PEM returned is the one served. Raises ValueError."""
+    d = d or tls_dir()
+    cert, key, meta = (os.path.join(d, n) for n in ("cert.pem", "key.pem", "names.json"))
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        with open(os.path.join(d, "lock"), "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)  # two prvs starting at once would pair one's cert with the other's key
+            try:
+                with open(meta) as fh:
+                    have = json.load(fh)
+                fresh = os.path.exists(key) and subprocess.run(
+                    ["openssl", "x509", "-checkend", str(30 * 86400), "-noout", "-in", cert],
+                    capture_output=True).returncode == 0
+            except (OSError, ValueError):
+                have, fresh = [], False
+            have = set(have) if fresh and isinstance(have, list) and all(isinstance(x, str) for x in have) else set()
+            if not names <= have:
+                # Names seen before stay: a laptop moving between two networks keeps one certificate.
+                want = sorted(names | have if len(have) < 32 else names)
+                for tmp in (key + ".tmp", cert + ".tmp"):
+                    os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))  # openssl keeps the mode
+                r = subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                                    "ec_paramgen_curve:prime256v1", "-nodes", "-days", "825", "-subj", "/CN=prv",
+                                    "-addext", "subjectAltName=" + ",".join(want),
+                                    # Apple's rules for TLS server certificates ask for this usage (Safari).
+                                    "-addext", "extendedKeyUsage=serverAuth", "-keyout", key + ".tmp",
+                                    "-out", cert + ".tmp"],
+                                   capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+                if r.returncode:
+                    raise ValueError(f"openssl failed: {(r.stderr.strip().splitlines() or ['?'])[-1]}")
+                # Gone first: a crash between the two renames then leaves no names.json claiming a matching pair.
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(meta)
+                os.replace(key + ".tmp", key)
+                os.replace(cert + ".tmp", cert)
+                with open(meta + ".tmp", "w") as fh:
+                    json.dump(want, fh)
+                os.replace(meta + ".tmp", meta)
+            if context:
+                context.load_cert_chain(cert, key)
+            with open(cert) as fh:
+                return cert, key, fh.read()
+    except FileNotFoundError as e:
+        if e.filename == "openssl":
+            raise ValueError("--with-ai-console needs openssl to make its certificate") from None
+        raise ValueError(f"cannot make the certificate in {d}: {e}") from None
+    except OSError as e:
+        raise ValueError(f"cannot make the certificate in {d}: {e}") from None
+
+
+# What an http:// request to the https port gets, e.g. a tab of a run without --with-ai-console.
+_PLAIN_BODY = json.dumps({"error": "prv serves https now; open the https URL prv printed"}).encode()
+PLAIN_HTTP_REPLY = (b"HTTP/1.0 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    b"Content-Length: %d\r\n\r\n" % len(_PLAIN_BODY) + _PLAIN_BODY)
+
+
+class TLSServer(ThreadingHTTPServer):
+    """HTTPS, with the handshake in the request's own thread: in accept() a client that sends nothing would stall
+    the whole server."""
+    context = None
+
+    def finish_request(self, request, client_address):
+        try:
+            request.settimeout(TLS_HANDSHAKE_TIMEOUT)
+            first = request.recv(1, socket.MSG_PEEK)
+            if first and first != b"\x16":  # not a TLS handshake record
+                request.recv(65536)  # closing with unread data would reset the connection before the reply
+                request.sendall(PLAIN_HTTP_REPLY)
+                return
+            if not first:
+                return
+            tls = self.context.wrap_socket(request, server_side=True)
+        except OSError:  # ssl.SSLError too: a browser refusing the certificate, a port scan
+            return
+        try:
+            tls.settimeout(None)
+            super().finish_request(tls, client_address)
+        finally:
+            self.shutdown_request(tls)
+
+
+class Console:
+    """Attaches page panels to tmux panes through a PTY. Each panel gets a grouped session, which shares the
+    pane's windows but has its own current window, so the panel never moves the user's own tmux client."""
+
+    def __init__(self, root, claude, tmux="tmux"):
+        self.root, self.claude, self.tmux = root, claude, tmux
+        self.lock = threading.Lock()
+        self.last = None  # (socket, pane, time.time()) of the latest `prv goto` run inside tmux
+        self.procs = {}  # grouped session name -> Popen of its tmux client
+        self.n = 0
+        # prv started inside tmux talks to that server; else tmux's default one.
+        self.own = os.environ.get("TMUX", "").split(",")[0] or ""
+
+    @staticmethod
+    def socket_ok(sock):
+        if not isinstance(sock, str) or not os.path.isabs(sock):  # an int would stat a file descriptor
+            return False
+        try:
+            st = os.stat(sock)
+        except (OSError, ValueError):
+            return False
+        return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+    def note(self, sock, pane):
+        """Remembers the pane a `prv goto` came from: $TMUX's socket and $TMUX_PANE."""
+        if isinstance(pane, str) and PANE_RE.match(pane) and self.socket_ok(sock):
+            # prv's own server under prv's name for it ("" for tmux's default), or its panes would show twice.
+            own = self.own or os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", "default")
+            if os.path.realpath(sock) == os.path.realpath(own):
+                sock = self.own
+            with self.lock:
+                self.last = (sock, pane, time.time())
+
+    def sockets(self):
+        """The tmux servers to list panes of; "" is tmux's default socket."""
+        with self.lock:
+            last = self.last
+        return [self.own, *([last[0]] if last and last[0] != self.own else [])]
+
+    def _known(self, sock):
+        if not isinstance(sock, str) or sock not in self.sockets():
+            raise ValueError("unknown tmux server")
+        return sock
+
+    def _cmd(self, sock, *args):
+        return [self.tmux, *(("-S", sock) if sock else ()), *args]
+
+    @staticmethod
+    def _env():
+        # tmux refuses to nest a client under $TMUX; the PTY is xterm.js.
+        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        env["TERM"] = "xterm-256color"
+        return env
+
+    def _run(self, sock, *args, input=""):
+        try:
+            r = subprocess.run(self._cmd(sock, *args), capture_output=True, text=True, errors="replace",
+                               env=self._env(), input=input, timeout=10)
+        except FileNotFoundError:
+            raise ValueError("tmux is not installed") from None
+        except subprocess.TimeoutExpired:
+            raise ValueError("tmux did not answer in 10 s") from None
+        if r.returncode:
+            raise ValueError(r.stderr.strip() or f"tmux exited with {r.returncode}")
+        return r.stdout
+
+    def panes(self):
+        with self.lock:
+            last = self.last
+        out, errors, seen = [], [], set()
+        fmt = "\t".join(("#{pane_id}", "#{session_name}", "#{window_index}", "#{pane_current_command}",
+                         "#{window_name}"))
+        for sock in self.sockets():
+            try:
+                text = self._run(sock, "list-panes", "-a", "-F", fmt)
+            except ValueError as e:
+                errors.append(str(e))
+                continue
+            for line in text.splitlines():
+                f = line.split("\t", 4)
+                # A grouped session lists the group's panes again: the user's own session names them.
+                if len(f) != 5 or not PANE_RE.match(f[0]) or f[1].startswith(CONSOLE_PREFIX) or (sock, f[0]) in seen:
+                    continue
+                seen.add((sock, f[0]))
+                out.append({"socket": sock, "pane": f[0], "session": f[1], "window": f[2], "command": f[3],
+                            "name": f[4], "last": bool(last) and (sock, f[0]) == last[:2]})
+        # last_at: a page opens on the last goto's pane only if that goto came after the pane picked there.
+        return {"panes": out, "error": None if out else "; ".join(errors) or "tmux has no panes",
+                "last_at": last[2] if last else 0}
+
+    def _home(self, sock, pane):
+        """(session id, window id) of pane, in a session of the user's rather than a panel's. tmux names the session
+        used last, often a panel's; that one ends with its panel, and new-session -t naming a gone session makes a
+        new group with a new shell, not the pane."""
+        rows = [r.split("\t", 3) for r in self._run(
+            sock, "list-panes", "-a", "-F", "#{pane_id}\t#{session_id}\t#{window_id}\t#{session_name}").splitlines()]
+        rows = [r for r in rows if len(r) == 4 and r[0] == pane]
+        if not rows:
+            raise ValueError(f"can't find pane: {pane}")
+        r = next((r for r in rows if not r[3].startswith(CONSOLE_PREFIX)), rows[0])
+        return r[1], r[2]
+
+    def new_window(self, sock):
+        """Starts claude in a new tmux window in the checkout, beside the latest `prv goto` pane's session."""
+        sock = self._known(sock)
+        with self.lock:
+            last = self.last
+        target = []
+        if last and last[0] == sock:
+            try:
+                target = ["-t", self._home(sock, last[1])[0] + ":"]
+            except ValueError:
+                pass  # that pane is gone: tmux picks the most recently used session
+        pane = self._run(sock, "new-window", "-d", "-P", "-F", "#{pane_id}", *target, "-c", self.root,
+                         "-n", "claude " + os.path.basename(self.root), shlex.quote(self.claude)).strip()
+        if not PANE_RE.match(pane):
+            raise ValueError(f"tmux printed {pane[:40]!r}, not a pane id")
+        return {"socket": sock, "pane": pane}
+
+    def paste(self, sock, pane, text):
+        """Pastes text into pane itself, as a bracketed paste when its program asked for those. Typing in a panel
+        goes to the window's active pane, which the user may have switched to another one."""
+        sock = self._known(sock)
+        if not isinstance(pane, str) or not PANE_RE.match(pane):
+            raise ValueError("bad pane")
+        if not isinstance(text, str) or not text or len(text) > MAX_PASTE:
+            raise ValueError(f"the text must have 1 to {MAX_PASTE} characters")
+        with self.lock:
+            self.n += 1
+            buf = f"{CONSOLE_PREFIX}{os.getpid()}-{self.n}"
+        self._run(sock, "load-buffer", "-b", buf, "-", input=text)
+        try:
+            self._run(sock, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane)
+        except ValueError:
+            with contextlib.suppress(ValueError):
+                self._run(sock, "delete-buffer", "-b", buf)
+            raise
+
+    def attach(self, sock, pane, cols, rows):
+        """(name, Popen, PTY master fd) of a new tmux client in a grouped session showing pane. Raises ValueError."""
+        sock = self._known(sock)
+        if not isinstance(pane, str) or not PANE_RE.match(pane):
+            raise ValueError("bad pane")
+        info = self._home(sock, pane)
+        with self.lock:
+            self.n += 1
+            name = f"{CONSOLE_PREFIX}{os.getpid()}-{self.n}"
+        # destroy-unattached: the session goes with its client, also when prv dies by SIGKILL.
+        cmd = self._cmd(sock, "new-session", "-t", info[0], "-s", name,
+                        ";", "set-option", "-t", name, "destroy-unattached", "on",
+                        ";", "set-option", "-t", name, "status", "off",
+                        ";", "select-window", "-t", f"{name}:{info[1]}", ";", "select-pane", "-t", pane)
+        master, slave = os.openpty()
+        try:
+            set_winsize(master, cols, rows)
+            proc = subprocess.Popen([sys.executable, "-I", "-c", CTTY_EXEC, *cmd], stdin=slave, stdout=slave,
+                                    stderr=slave, env=self._env(), cwd=self.root)
+        except OSError as e:
+            os.close(master)
+            raise ValueError(f"cannot start tmux: {e}") from None
+        finally:
+            os.close(slave)
+        with self.lock:
+            self.procs[name] = proc
+        return name, proc, master
+
+    def detach(self, name):
+        with self.lock:
+            proc = self.procs.pop(name, None)
+        if proc is None:
+            return
+        proc.terminate()  # the client detaches; the session then goes by destroy-unattached
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def close_all(self):
+        with self.lock:
+            names = list(self.procs)
+        for name in names:
+            self.detach(name)
+
+    def bridge(self, sock, pane, cols, rows, conn):
+        """Runs one panel on the websocket's connection conn: pane output to the page, input and resizes back.
+        One thread does both directions, with conn non-blocking: OpenSSL does not allow one TLS connection to be
+        read and written from two threads at once. Returns when either side ends, or the page went silent or
+        stopped reading for WS_IDLE s."""
+        out = bytearray()  # frames not sent yet
+
+        def queue(op, data=b""):
+            out.extend(ws_frame(op, data))
+
+        try:
+            name, proc, master = self.attach(sock, pane, cols, rows)
+        except ValueError as e:
+            queue(1, json.dumps({"error": str(e)}).encode())
+            queue(8, (1011).to_bytes(2, "big"))
+            with contextlib.suppress(OSError):
+                conn.sendall(out)
+            return
+        reader, pty_open, closing = WSReader(), True, False
+        seen = moved = time.monotonic()  # the last frame from the page; the last bytes it took
+        try:
+            conn.setblocking(False)
+            while not (closing and not out):
+                now = time.monotonic()
+                if now - seen > WS_IDLE or (out and now - moved > WS_IDLE):
+                    break
+                # Bytes TLS already decrypted are no longer on the socket, so select() would not report them.
+                if conn.pending():
+                    r, w = [conn], []
+                else:
+                    # Once closing, no more pane output: no data frame may follow a Close (RFC 6455 5.5.1).
+                    want = [conn, *([master] if pty_open and not closing and len(out) < MAX_WS_BACKLOG else [])]
+                    r, w, _ = select.select(want, [conn] if out else [], [], 1.0)
+                if master in r:
+                    try:
+                        data = os.read(master, 65536)
+                    except OSError:  # EIO: the tmux client exited
+                        data = b""
+                    if data:
+                        queue(2, data)
+                    else:
+                        pty_open, closing = False, True
+                        queue(8, (1000).to_bytes(2, "big"))
+                if conn in r:
+                    try:
+                        data = conn.recv(65536)
+                    except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                        data = None
+                    if data == b"":
+                        break  # the page's connection closed
+                    if data:
+                        seen = now
+                        reader.feed(data)
+                        while not closing and (m := reader.pop()):
+                            op, payload = m
+                            if op == 8:
+                                closing = True
+                                queue(8, payload[:2])
+                            elif op == 9:
+                                queue(10, payload)
+                            elif op == 2:
+                                while payload:
+                                    payload = payload[os.write(master, payload):]
+                            elif op == 1:
+                                try:
+                                    c, r_ = json.loads(payload)["resize"]
+                                except (ValueError, KeyError, TypeError, RecursionError):  # RecursionError: nested JSON
+                                    continue  # a keepalive
+                                if type(c) is int and type(r_) is int and 0 < c < 1000 and 0 < r_ < 1000:
+                                    set_winsize(master, c, r_)
+                if out:
+                    try:
+                        # The same first bytes again after a WantWrite, as OpenSSL wants for a retried write.
+                        del out[:conn.send(out[:65536])]
+                        moved = now
+                    except (ssl.SSLWantWriteError, ssl.SSLWantReadError, BlockingIOError):
+                        pass
+        except (ValueError, OSError):
+            pass  # a bad frame, the connection failed, or the client exited while input was written
+        finally:
+            self.detach(name)
+            os.close(master)
+
+
 # ------------------------------------------------------------------- server
 
 # A tab left open from an earlier run reaches the new server on the same port, with the old token.
@@ -3303,7 +3777,7 @@ FORBIDDEN = "wrong token: prv was restarted or the URL is incomplete; open the U
 
 
 def make_handler(repo, store, runner, explainer, token, page, github=None, reviewers=None, changes=None,
-                 sessions=None, callpaths=None, nav=None):
+                 sessions=None, callpaths=None, nav=None, console=None):
     def busy():
         """The running job a pull would move the tree under, or None."""
         with store.lock:
@@ -3377,12 +3851,18 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 return
             if u.path.startswith("/vendor/"):
                 return self._vendor(u.path[len("/vendor/"):])
+            if u.path == "/api/console":
+                return self._console(q)
             if not self._authorized():
                 return self._json({"error": FORBIDDEN}, 403)
             try:
                 if u.path == "/api/meta":
                     return self._json({**repo.meta(), "push": bool(changes and changes.allow_push),
-                                       "pull": bool(changes and changes.pull_target())})
+                                       "pull": bool(changes and changes.pull_target()), "console": console is not None})
+                if u.path == "/api/console/panes":
+                    if console is None:
+                        return self._json({"error": "the AI console is off; start prv with --with-ai-console"}, 404)
+                    return self._json(console.panes())
                 if u.path == "/api/diff":
                     paths = q.get("path")  # "Whole file": a file's old and new path
                     if paths is not None and len(paths) > 2:
@@ -3468,6 +3948,30 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 return self._json({"error": str(e)}, 400)
             self._json({"error": "not found"}, 404)
 
+        def _console(self, q):
+            """The AI console's websocket. The token comes in the query: a browser cannot set headers on one."""
+            if console is None:
+                return self._json({"error": "the AI console is off; start prv with --with-ai-console"}, 404)
+            if not _token_ok(q.get("t", [""])[0]):
+                return self._json({"error": FORBIDDEN}, 403)
+            # Another site's page can open a websocket to prv too; with the token it would get a shell.
+            if self.headers.get("Origin") != f"https://{self.headers.get('Host')}":
+                return self._json({"error": "wrong Origin"}, 403)
+            key = self.headers.get("Sec-WebSocket-Key", "")
+            if self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+                return self._json({"error": "a websocket only"}, 400)
+            try:
+                cols, rows = int(q.get("cols", ["80"])[0]), int(q.get("rows", ["24"])[0])
+            except ValueError:
+                cols, rows = 80, 24
+            # Written by hand: send_response() says HTTP/1.0, and a 101 belongs to HTTP/1.1.
+            self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                              f"Sec-WebSocket-Accept: {ws_accept(key)}\r\n\r\n").encode())
+            self.close_connection = True
+            # The page sends nothing before the 101, so rfile holds no buffered websocket bytes.
+            console.bridge(q.get("socket", [""])[0], q.get("pane", [""])[0], min(max(cols, 2), 999),
+                           min(max(rows, 2), 999), self.connection)
+
         def _vendor(self, name):
             # Public third-party libraries; served without the token.
             if name not in VENDOR_FILES:
@@ -3506,7 +4010,19 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 except GitError as e:
                     return self._json({"error": str(e)}, 500)
                 seq, listening = nav.post(place)
+                if console:
+                    console.note(body.get("tmux"), body.get("pane"))
                 return self._json({"seq": seq, "view": place["view"], "head": place["head"], "listening": listening})
+            if u.path in ("/api/console/new", "/api/console/paste"):
+                if console is None:
+                    return self._json({"error": "the AI console is off; start prv with --with-ai-console"}, 404)
+                try:
+                    if u.path == "/api/console/paste":
+                        console.paste(body.get("socket"), body.get("pane"), body.get("text"))
+                        return self._json({"ok": True})
+                    return self._json(console.new_window(body.get("socket")))
+                except ValueError as e:
+                    return self._json({"error": str(e)}, 400)
             if u.path in ("/api/gh/draft", "/api/gh/submit"):
                 if github is None:
                     return self._json({"error": "GitHub is off: no gh, or --no-github"}, 400)
@@ -4783,17 +5299,17 @@ def repo_port(root):
     return 20000 + int(hashlib.sha1(root.encode()).hexdigest(), 16) % 10000
 
 
-def listen(host, port, root, handler):
+def listen(host, port, root, handler, server=ThreadingHTTPServer):
     """port None: the repository's stable port, or a random one when that is taken."""
     if port is not None:
-        return ThreadingHTTPServer((host, port), handler)
+        return server((host, port), handler)
     stable = repo_port(root)
     try:
-        return ThreadingHTTPServer((host, stable), handler)
+        return server((host, stable), handler)
     except OSError as e:
         if e.errno not in (errno.EADDRINUSE, errno.EACCES):
             raise
-        httpd = ThreadingHTTPServer((host, 0), handler)
+        httpd = server((host, 0), handler)
         print(f"prv: port {stable}: {e.strerror}; using a random port, where the saved theme, "
               "layout and Viewed marks do not apply", file=sys.stderr)
         return httpd
@@ -5116,19 +5632,23 @@ def parse_place(arg, root, cwd):
 
 
 def find_server(git_dir):
-    """(base URL, token) of the prv serving this checkout, from its server.json. Raises ValueError."""
+    """(base URL, token, PEM certificate or None) of the prv serving this checkout, from its server.json.
+    Raises ValueError."""
     d = os.path.join(git_dir, "prv")
     try:
         with open(os.path.join(d, "server.json")) as fh:
             info = json.load(fh)
         pid, host, port, token = info["pid"], info["host"], int(info["port"]), info["token"]
-    except (OSError, ValueError, KeyError, TypeError):
+        scheme, cert = info.get("scheme", "http"), info.get("cert")
+        if scheme not in ("http", "https") or (scheme == "https") != bool(isinstance(cert, str) and cert):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         info = None
     # A prv killed with SIGKILL leaves its file behind; the lock tells whether that prv still serves.
     # The pid must be alive too: with no flock held, lock_holder() returns the dead prv's pid from the lock file.
     if not info or type(pid) is not int or lock_holder(os.path.join(d, "lock")) != pid or not _alive(pid):
         raise ValueError("no prv is serving this checkout; start one with `prv` here")
-    return f"http://{host}:{port}", token
+    return f"{scheme}://{host}:{port}", token, cert
 
 
 def _alive(pid):
@@ -5141,12 +5661,19 @@ def _alive(pid):
     return True
 
 
-def call_server(base, token, path, body):
-    """POSTs body to the prv at base. Returns the JSON reply; raises ValueError with the server's error."""
+def call_server(base, token, path, body, cert=None):
+    """POSTs body to the prv at base. Returns the JSON reply; raises ValueError with the server's error.
+    cert: an https prv's self-signed certificate (PEM text), the only one trusted."""
     r = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
                                headers={"X-Prv-Token": token, "Content-Type": "application/json"})
     # No proxy: urlopen() follows http_proxy, which would get the token and cannot reach a loopback prv.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers = [urllib.request.ProxyHandler({})]
+    try:
+        if cert:
+            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cadata=cert)))
+    except (ValueError, ssl.SSLError) as e:
+        raise ValueError(f"cannot read prv's certificate from its server.json: {e}") from None
+    opener = urllib.request.build_opener(*handlers)
     try:
         with opener.open(r, timeout=60) as resp:
             return json.loads(resp.read())
@@ -5186,8 +5713,15 @@ def resolve_view(root, view):
     return sha
 
 
+def tmux_origin():
+    """The tmux pane this command runs in, for the AI console to show; {} outside tmux."""
+    pane, sock = os.environ.get("TMUX_PANE", ""), os.environ.get("TMUX", "").split(",")[0]
+    return {"pane": pane, "tmux": sock} if pane and sock else {}
+
+
 def _serving():
-    """(root, git dir, base URL, token) for the checkout in the current directory. Raises ValueError, GitError."""
+    """(root, git dir, base URL, token, certificate) for the checkout in the current directory.
+    Raises ValueError, GitError."""
     root = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
     git_dir = os.path.abspath(os.path.join(root, git(root, "rev-parse", "--git-dir").strip()))
     return (root, git_dir, *find_server(git_dir))
@@ -5200,14 +5734,14 @@ def goto_main(argv):
     ap.add_argument("--view", help="\"all\", \"wt\" or a commit sha of the range (default: see above)")
     args = ap.parse_args(argv)
     try:
-        root, _, base, token = _serving()
+        root, _, base, token, cert = _serving()
         path, line, end = parse_place(args.place, root, os.getcwd())
         # The default view numbers lines as the working tree has them; a commit's view may have files it lacks.
         if not args.view and not os.path.lexists(os.path.join(root, path)):
             raise ValueError(f"{path} does not exist; for a file of a commit, give --view <sha>")
         view = resolve_view(root, args.view) if args.view else None
-        r = call_server(base, token, "/api/goto", {"path": path, "line": line, "end": end,
-                                                   **({"view": view} if view else {})})
+        r = call_server(base, token, "/api/goto", {"path": path, "line": line, "end": end, **tmux_origin(),
+                                                   **({"view": view} if view else {})}, cert)
     except (ValueError, GitError) as e:
         print(f"prv goto: {e}", file=sys.stderr)
         return 1
@@ -5245,7 +5779,7 @@ def draft_main(argv):
         if not (PLACE_RE.fullmatch(args.place) or [None] * 3)[2]:
             raise ValueError("a comment needs lines: PATH:LINE[-END]")
         text = sys.stdin.read() if args.text == "-" else args.text
-        root, _, base, token = _serving()
+        root, _, base, token, cert = _serving()
         path, line, end = parse_place(args.place, root, os.getcwd())
         head = git(root, "rev-parse", "--verify", "HEAD^{commit}").strip()
         args.view = resolve_view(root, args.view)
@@ -5257,7 +5791,7 @@ def draft_main(argv):
         anchor = {"view": args.view, "path": path, "start": {"side": side, "line": line},
                   "end": {"side": side, "line": end}, "head": head}
         try:
-            d = call_server(base, token, "/api/gh/draft", {"body": text, "anchor": anchor})["draft"]
+            d = call_server(base, token, "/api/gh/draft", {"body": text, "anchor": anchor}, cert)["draft"]
         except ValueError as e:
             if str(e).startswith("HEAD moved"):
                 raise ValueError("prv serves another head than this checkout's HEAD; refresh or restart prv") from None
@@ -5270,7 +5804,7 @@ def draft_main(argv):
     # The draft is saved: a failure from here on must not read as "not added", or a retry adds it twice.
     try:
         r = call_server(base, token, "/api/goto", {"path": path, "line": line, "end": end, "side": side,
-                                                   "view": args.view, "draft": d["id"]})
+                                                   "view": args.view, "draft": d["id"], **tmux_origin()}, cert)
     except ValueError as e:
         print(f"prv draft: cannot show it in the page: {e}", file=sys.stderr)
         return 0
@@ -5530,6 +6064,7 @@ def new_review_main(argv):
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int)
     ap.add_argument("--open", action="store_true")
+    ap.add_argument("--with-ai-console", action="store_true", help="see `prv -h`")
     ap.add_argument("--claude", default=shutil.which("claude") or "claude", help="claude CLI path")
     ap.add_argument("--replace", action="store_true", help=REPLACE_HELP)
     args = ap.parse_args(argv)
@@ -5593,6 +6128,7 @@ def new_review_main(argv):
     serve = [*([base] if base else []), "--pr", str(args.pr), "--host", args.host, "--claude", args.claude]
     serve += ["--port", str(args.port)] if args.port is not None else []
     serve += ["--open"] if args.open else []
+    serve += ["--with-ai-console"] if args.with_ai_console else []
     serve += ["--replace"] if args.replace else []  # a fresh clone: main() takes the lock
     auto = None if args.no_explain else (args.model, args.max_budget_usd)
     return main(serve, auto_explain=auto, reference=args.reference, instance_lock=lock)
@@ -5632,7 +6168,13 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
                     help="show Push for your own open PR: anyone with the URL can then push to its branch")
     ap.add_argument("--jira-url", default=JIRA_URL, help="prefix for Jira links (default: %(default)s)")
     ap.add_argument("--replace", action="store_true", help=REPLACE_HELP)
+    ap.add_argument("--with-ai-console", action="store_true",
+                    help="a side panel with the Claude Code session of this checkout, attached through tmux; prv then "
+                         "serves https with a self-signed certificate. Anyone with the URL gets a shell")
     args = ap.parse_args(argv)
+    if args.with_ai_console and not shutil.which("tmux"):
+        print("prv: --with-ai-console needs tmux", file=sys.stderr)
+        return 2
 
     try:
         if args.fetch:
@@ -5661,20 +6203,36 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
         reviewers["qodo"] = Reviewer(repo, args.claude, "qodo", qodo=qodo)
     changes = Changes(repo, runner, github, args.allow_push, reference)
     callpaths = Callpaths(repo, args.claude)
+    host = local_ip() if args.host in ("0.0.0.0", "") else args.host
+    console = cert = None
+    server = ThreadingHTTPServer
+    if args.with_ai_console:
+        try:
+            server = type("Server", (TLSServer,), {"context": ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)})
+            # server.json gets the PEM served, not the path: another prv may remake the shared files.
+            cert = ensure_cert(cert_names(host, socket.gethostname()), context=server.context)[2]
+        except (ValueError, OSError, ssl.SSLError) as e:
+            print(f"prv: {e}", file=sys.stderr)
+            return 2
+        console = Console(root, args.claude)
     handler = make_handler(repo, store, runner, explainer, token, page, github, reviewers, changes,
-                           Sessions(repo, store), callpaths, Nav())
+                           Sessions(repo, store), callpaths, Nav(), console)
     try:
-        httpd = listen(args.host, args.port, root, handler)
+        httpd = listen(args.host, args.port, root, handler, server)
     except (OSError, OverflowError) as e:  # OverflowError: --port outside 0-65535
         port = repo_port(root) if args.port is None else args.port
         print(f"prv: cannot listen on {args.host}:{port}: {e}", file=sys.stderr)
         return 2
     httpd.daemon_threads = True
-    host = local_ip() if args.host in ("0.0.0.0", "") else args.host
-    url = f"http://{host}:{httpd.server_address[1]}/?t={token}"
-    server_file = write_server_file(repo.git_dir, args.host, httpd.server_address[1], token)
+    url = f"{'https' if console else 'http'}://{host}:{httpd.server_address[1]}/?t={token}"
+    server_file = write_server_file(repo.git_dir, args.host, httpd.server_address[1], token, cert)
     print(f"prv: {root}  {label} ({base[:10]})..{head}")
     print(f"prv: open {url}")
+    if console:
+        print("prv: the AI console is on: anyone with this URL gets a shell in your tmux sessions")
+        print("prv: the browser warns that the certificate is self-signed; proceed if its SHA-256 fingerprint is")
+        print(f"prv:   {cert_fingerprint(cert)}")
+        print("prv: the https page keeps its own theme, layout and Viewed marks, apart from the http one")
     # With no commits in the range, the "pr" and "commits" explain jobs would only fail
     # with "no changes" and "no commits" banners.
     explain = auto_explain and git(root, "rev-list", "--max-count=1", f"{base}..{head}", check=False).strip()
@@ -5710,6 +6268,8 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
         runner.shutdown(timeout=5.0)
         for x in (explainer, callpaths, *reviewers.values()):
             x.shutdown(timeout=max(0.0, end - time.monotonic()))
+        if console:
+            console.close_all()
         httpd.server_close()
         if server_file:
             remove_server_file(server_file)
@@ -5741,7 +6301,7 @@ let savedTheme = null;
 try { savedTheme = localStorage.getItem('prv:theme'); } catch(e){}
 applyTheme(savedTheme);
 // Panel widths dragged earlier; set before first paint, as the theme is.
-const PANELS = {'--side-w': 'prv:sidew', '--notes-w': 'prv:notesw'};
+const PANELS = {'--side-w': 'prv:sidew', '--notes-w': 'prv:notesw', '--con-w': 'prv:conw'};
 for (const [v, k] of Object.entries(PANELS)) {
   let w = null;
   try { w = localStorage.getItem(k); } catch(e){}
@@ -5802,6 +6362,12 @@ button:disabled{opacity:.5;cursor:default}
 select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--border);border-radius:6px}
 .layout{display:grid;grid-template-columns:min(var(--side-w,320px),60vw) 5px minmax(0,1fr);min-height:calc(100vh - 45px)}
 .vgrip{position:sticky;top:45px;height:calc(100vh - 45px);cursor:col-resize;touch-action:none}
+.layout.con{grid-template-columns:min(var(--side-w,320px),60vw) 5px minmax(0,1fr) 5px min(var(--con-w,560px),60vw)}
+#con{position:sticky;top:45px;height:calc(100vh - 45px);display:flex;flex-direction:column;min-width:0;border-left:1px solid var(--border)}
+#con .cbar{display:flex;gap:6px;align-items:center;padding:4px 6px;font-size:12px;border-bottom:1px solid var(--border)}
+#con .cbar select{min-width:0;flex:0 1 auto;max-width:55%}
+#con .cstat{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+#con .cterm{flex:1;min-height:0;background:#000;padding:2px 0 0 4px}
 .vgrip:hover,.vgrip.drag{background:var(--accent);opacity:.35}
 body.resizing,body.resizing *{cursor:col-resize!important;user-select:none}
 aside{border-right:1px solid var(--border);padding:8px;overflow:auto;position:sticky;top:45px;height:calc(100vh - 45px);font-size:13px}
@@ -5959,7 +6525,7 @@ td.xhl{background:var(--sel)!important}
 .xsum .xmeta .sp{flex:1}
 .xsum .warn{color:var(--warn);font-size:13px;margin:4px 0}
 .xsum .err{color:var(--err);white-space:pre-wrap;font-size:12px;margin:4px 0}
-@media (max-width:800px){.layout{grid-template-columns:1fr}.vgrip{display:none}aside{position:static;height:auto;border-right:0}.thread{margin-left:10px}
+@media (max-width:800px){.layout,.layout.con{grid-template-columns:1fr}#con{position:static;height:70vh}.vgrip{display:none}aside{position:static;height:auto;border-right:0}.thread{margin-left:10px}
 body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-top:1px solid var(--border)}.xstack{position:static}}
 </style>
 </head>
@@ -5974,6 +6540,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <button id="split" title="Switch between unified and side-by-side diff">Split</button>
 <select id="theme" title="Color theme"></select>
 <button id="askview" title="Start a thread about the whole view">Ask about this view</button>
+<button id="console" hidden title="Show or hide the AI console: the Claude Code session of this checkout, attached through tmux">Console</button>
 <button id="batch" hidden title="Ask Claude the questions added with 'Add to batch', one at a time"></button>
 <button id="push" hidden title="Push HEAD to the pull request's branch on GitHub">Push</button>
 <button id="pull" hidden title="Bring this checkout to the PR's latest head on GitHub, as prv new_review does">Pull</button>
@@ -5985,7 +6552,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <div class="defpop" id="defpop" hidden></div>
 <div class="srcpop" id="srcpop" hidden></div>
 <div class="navnote" id="navnote" hidden></div>
-<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main></div>
+<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the console; double-click for its default width"></div><section id="con" hidden><div class="cbar"><select id="conpane" title="The tmux pane to show"></select><button id="conreload" title="List the tmux panes again" aria-label="List the panes again">↻</button><button id="conconnect" title="Attach to the chosen pane">Connect</button><button id="connew" title="Start claude in a new tmux window in this checkout">New claude</button><span class="cstat" id="constat"></span></div><div class="cterm"></div></section></div>
 <script>
 const TOKEN = __PRV_TOKEN__;
 const S = {meta:null, view:null, diff:null, threads:{}, sel:null, live:{}, x:null, back:[], fold:null};
@@ -6018,6 +6585,8 @@ async function loadMeta(){
   $('#title').textContent = `${S.meta.repo} · ${S.meta.branch}`;
   $('#range').textContent = `${S.meta.base_label} (${S.meta.base_short})..${S.meta.head}`;
   $('#pull').hidden = !S.meta.pull;
+  $('#console').hidden = !S.meta.console;
+  if (S.meta.console && !CON.started) { CON.started = true; if (ls.get('prv:con')) toggleConsole(true); }
   loadFold();
   setTitle();
 }
@@ -6653,7 +7222,7 @@ function composerHtml(running, gh, queued, scope){
   const modes = gh ? `<div class="modes"><button class="mode" data-mode="claude">Ask Claude</button><button class="mode" data-mode="gh"${off}>GitHub comment</button></div>` : '';
   return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea>
     <div class="row">${modelSelect()}<label title="Let Claude edit files in the working tree (no commits)"><input type="checkbox" class="edits"> Allow edits</label>${scope ? scopeBox() : ''}
-    <span class="sp"></span><button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
+    <span class="sp"></span><button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.console ? '<button class="tocon" title="Paste the place of these lines and the text into the AI console, without Enter">To console</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
 }
 
 function scopeBox(){
@@ -6993,6 +7562,7 @@ $('#main').addEventListener('click', e => {
   if (e.target.closest('.ask')) return submit(th);
   if (e.target.closest('.queue')) return queueQuestion(th);
   if (e.target.closest('.ghadd')) return addGhDraft(th);
+  if (e.target.closest('.tocon')) return toConsole(th);
   const md = e.target.closest('.mode');
   if (md) { setMode(th, md.dataset.mode, true); return $('textarea', th).focus(); }
 });
@@ -8129,6 +8699,8 @@ function resetPanel(v){ document.documentElement.style.removeProperty(v); ls.del
 const onNotesEdge = e => window.innerWidth > 800 && e.target.classList.contains('xcell') && e.clientX - e.target.getBoundingClientRect().left < 4;
 $('#sidegrip').addEventListener('pointerdown', e => dragPanel(e, '--side-w', $('#side').getBoundingClientRect().width, 1, 160, window.innerWidth * 0.6));
 $('#sidegrip').addEventListener('dblclick', () => resetPanel('--side-w'));
+$('#congrip').addEventListener('pointerdown', e => dragPanel(e, '--con-w', $('#con').getBoundingClientRect().width, -1, 240, window.innerWidth * 0.6));
+$('#congrip').addEventListener('dblclick', () => resetPanel('--con-w'));
 $('#main').addEventListener('pointerdown', e => {
   if (!onNotesEdge(e)) return;
   // The CSS caps the column at 70% of its .hunk; a larger max would leave a dead zone at the end of the drag.
@@ -8144,6 +8716,145 @@ $('#theme').innerHTML = Object.entries(THEMES).map(([k, v]) => `<option value="$
 $('#theme').value = document.documentElement.dataset.theme;
 $('#theme').addEventListener('change', e => { ls.set('prv:theme', applyTheme(e.target.value)); renderCallpaths(); });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => renderCallpaths());
+
+// AI console (--with-ai-console): the tmux pane of the Claude Code session on this checkout, in xterm.js.
+// Closing the panel or the tab only detaches; claude keeps running in tmux.
+const CON = {started: false, term: null, fit: null, ws: null, pane: null, panes: [], lastAt: 0, err: null, keep: null};
+let xtermReady = null;
+function loadXterm(){
+  const script = src => new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = ok;
+    s.onerror = () => fail(new Error('cannot load ' + src));
+    document.head.append(s);
+  });
+  if (!xtermReady) {
+    const l = document.createElement('link');
+    l.rel = 'stylesheet';
+    l.href = '/vendor/xterm.css';
+    document.head.append(l);
+    xtermReady = script('/vendor/xterm.min.js').then(() => script('/vendor/addon-fit.min.js')).catch(e => { xtermReady = null; throw e; });
+  }
+  return xtermReady;
+}
+function conStatus(text){ $('#constat').textContent = text; $('#constat').title = text; }
+async function toggleConsole(open){
+  open = open ?? $('#con').hidden;
+  $('#con').hidden = $('#congrip').hidden = !open;
+  $('.layout').classList.toggle('con', open);
+  ls.set('prv:con', open ? '1' : '');
+  if (!open) return conDisconnect();
+  try { await loadXterm(); } catch(e){ return conStatus(e.message); }
+  if ($('#con').hidden) return;  // closed again while xterm.js loaded
+  if (!CON.term) {
+    CON.term = new Terminal({fontSize: 13, cursorBlink: true, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'});
+    CON.fit = new FitAddon.FitAddon();
+    CON.term.loadAddon(CON.fit);
+    CON.term.open($('#con .cterm'));
+    const enc = new TextEncoder();
+    CON.term.onData(d => conSend(enc.encode(d)));
+    CON.term.onBinary(d => conSend(Uint8Array.from(d, c => c.charCodeAt(0))));
+    new ResizeObserver(() => conFit()).observe($('#con .cterm'));
+  }
+  conFit();
+  await conPanes(!CON.ws);
+}
+function conSend(bytes){ if (CON.ws?.readyState === 1) CON.ws.send(bytes); }
+function conFit(force){
+  if (!CON.term || $('#con').hidden) return;
+  const c0 = CON.term.cols, r0 = CON.term.rows;
+  try { CON.fit.fit(); } catch(e){ return; }
+  if ((force || CON.term.cols !== c0 || CON.term.rows !== r0) && CON.ws?.readyState === 1)
+    CON.ws.send(JSON.stringify({resize: [CON.term.cols, CON.term.rows]}));
+}
+const paneKey = p => p.socket + ' ' + p.pane;
+async function conPanes(connect, want){
+  let r;
+  try { r = await api('/api/console/panes'); } catch(e){ return conStatus(e.message); }
+  const sel = $('#conpane'), cur = sel.value === '' ? null : CON.panes[+sel.value];
+  CON.panes = r.panes;
+  CON.lastAt = r.last_at;
+  sel.innerHTML = r.panes.map((p, i) => `<option value="${i}">${esc(`${p.session}:${p.window} ${p.name} · ${p.command} · ${p.pane}${p.last ? ' · last prv goto' : ''}`)}</option>`).join('');
+  if (!r.panes.length) return conStatus(r.error || 'tmux has no panes');
+  // The pane asked for; on a reload of the list the one shown; the pane of a `prv goto` newer than the pick
+  // made here; the pane picked here; the goto's pane. With none, nothing attaches: other sessions run in tmux too.
+  const find = k => k ? r.panes.findIndex(p => paneKey(p) === k) : -1, goto = r.panes.findIndex(p => p.last);
+  const saved = find(ls.get('prv:conpane'));
+  let i = find(want);
+  if (i < 0 && !connect && cur) i = find(paneKey(cur));
+  if (i < 0 && r.last_at > (+ls.get('prv:conpaneat') || 0)) i = goto;
+  if (i < 0) i = saved >= 0 ? saved : goto;
+  sel.value = String(Math.max(i, 0));
+  if (connect && i >= 0 && !$('#con').hidden && (want || !CON.ws)) conConnect();
+  else if (!CON.ws) conStatus(i < 0 ? 'pick the pane of this checkout\'s Claude session, then Connect' : 'disconnected');
+}
+function conConnect(){
+  const p = CON.panes[+$('#conpane').value];
+  if (!p || !CON.term) return;
+  conDisconnect();
+  ls.set('prv:conpane', paneKey(p));
+  CON.pane = p;
+  ls.set('prv:conpaneat', String(CON.lastAt || 0));  // server time: a later goto has a larger one
+  conFit();
+  const q = new URLSearchParams({t: TOKEN, socket: p.socket, pane: p.pane, cols: CON.term.cols, rows: CON.term.rows});
+  const ws = new WebSocket(`wss://${location.host}/api/console?${q}`);
+  ws.binaryType = 'arraybuffer';
+  CON.ws = ws;
+  CON.err = null;
+  conStatus('connecting…');
+  ws.onopen = () => {
+    if (CON.ws !== ws) return;
+    CON.term.reset();
+    conStatus(`${p.session}:${p.window} ${p.name}`);
+    conFit(true);
+    CON.term.focus();
+  };
+  ws.onmessage = e => {
+    if (CON.ws !== ws) return;
+    if (typeof e.data !== 'string') return CON.term.write(new Uint8Array(e.data));
+    try { CON.err = JSON.parse(e.data).error || null; } catch(_){}
+    if (CON.err) conStatus(CON.err);
+  };
+  ws.onclose = () => {
+    if (CON.ws !== ws) return;
+    CON.ws = null;
+    clearInterval(CON.keep);
+    conStatus(CON.err || 'disconnected');
+  };
+  // The server drops a websocket silent for 90 s, and a browser has no API for pings.
+  clearInterval(CON.keep);
+  CON.keep = setInterval(() => ws.readyState === 1 && ws.send('{}'), 30000);
+}
+function conDisconnect(){
+  clearInterval(CON.keep);
+  const ws = CON.ws;
+  CON.ws = null;
+  if (ws) ws.close();
+}
+async function conNew(){
+  const p = CON.panes[+$('#conpane').value];
+  let r;
+  try { r = await api('/api/console/new', {method:'POST', body:JSON.stringify({socket: p ? p.socket : ''})}); }
+  catch(e){ return conStatus(e.message); }
+  await conPanes(true, paneKey(r));
+}
+async function toConsole(th){
+  const p = CON.ws && CON.pane;
+  if (!p) { toggleConsole(true); return alert('The console is not connected to a pane yet.'); }
+  const a = th._anchor || {}, text = $('textarea', th).value.trim();
+  let where = a.path ? `${a.path}:${a.start.line === a.end.line ? a.end.line : a.start.line + '-' + a.end.line}` : viewLabel(a.view);
+  if (a.path && a.end.side === 'old') where += ' (old side)';
+  if (a.path && isCommit(a.view)) where += ` in commit ${a.view.slice(0, 10)}`;
+  // Pasted by tmux into the chosen pane itself, as a bracketed paste, so claude takes it as typed text, without Enter.
+  try { await api('/api/console/paste', {method:'POST', body:JSON.stringify({socket: p.socket, pane: p.pane, text: where + (text ? ' ' + text : '')})}); }
+  catch(e){ return alert(e.message); }
+  CON.term.focus();
+}
+$('#console').addEventListener('click', () => toggleConsole());
+$('#conconnect').addEventListener('click', conConnect);
+$('#conreload').addEventListener('click', () => conPanes(false));
+$('#connew').addEventListener('click', conNew);
 
 async function deleteThread(id){
   if (!confirm('Delete this thread?')) return;

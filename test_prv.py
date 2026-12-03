@@ -7,12 +7,14 @@ import io
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
 import time
 import signal
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -4224,10 +4226,10 @@ class GotoTest(unittest.TestCase):
         self.serve()
         real = prv.call_server
 
-        def call(base, token, path, body):
+        def call(base, token, path, body, cert=None):
             if path == "/api/goto":
                 raise ValueError("cannot reach prv")
-            return real(base, token, path, body)
+            return real(base, token, path, body, cert)
         with mock.patch.object(prv, "call_server", call):
             rc, out, err = self.cli("draft", "a.txt:1", "x")
         self.assertEqual((rc, len(self.github.drafts())), (0, 1))  # exit 1 would make the session retry: two drafts
@@ -4279,6 +4281,552 @@ class GotoTest(unittest.TestCase):
                 time.sleep(0.05)
             time.sleep(0.2)  # the replies are written after the waits end
         self.assertEqual(err.getvalue(), "")
+
+
+FAKE_TMUX = r"""#!/usr/bin/env python3
+import fcntl, json, os, signal, struct, sys, termios, tty
+args = sys.argv[1:]
+with open(os.environ["FAKE_TMUX_LOG"], "a") as fh:
+    fh.write(json.dumps({"argv": args, "TMUX": os.environ.get("TMUX"), "TERM": os.environ.get("TERM")}) + "\n")
+if args[:1] == ["-S"]:
+    args = args[2:]
+cmd = args[0]
+if cmd == "list-panes" and "#{window_id}" in args[-1]:  # Console._home()
+    print("%1\t$1\t@1\tprv-console-1-1")  # a panel's grouped session, which ends with its panel
+    print("%1\t$0\t@1\t0")
+    print("%3\t$2\t@2\twork")
+elif cmd == "list-panes":
+    print("%1\t0\t1\tclaude\tthe PR")
+    print("%1\tprv-console-1-1\t1\tclaude\tthe PR")  # a panel's grouped session lists the pane again
+    print("%3\twork\t2\tbash\tother\twith a tab")
+elif cmd == "new-window":
+    print("%7")
+elif cmd == "load-buffer":
+    with open(os.environ["FAKE_TMUX_LOG"], "a") as fh:
+        fh.write(json.dumps({"argv": ["stdin"], "text": sys.stdin.read()}) + "\n")
+elif cmd == "paste-buffer":
+    if args[args.index("-t") + 1] == "%9":
+        sys.exit("can't find pane: %9")
+elif cmd == "new-session":
+    def size(*_):
+        rows, cols = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))[:2]
+        os.write(1, f"size {cols}x{rows}\r\n".encode())
+    tty.setraw(0)
+    signal.signal(signal.SIGWINCH, size)
+    size()
+    if os.environ.get("FAKE_TMUX_FLOOD"):  # output without pause, as claude's TUI; counts the input up to "!"
+        import threading
+        def flood():
+            while True:
+                os.write(1, b"o" * 4000)
+        threading.Thread(target=flood, daemon=True).start()
+        n = 0
+        while (data := os.read(0, 65536)) and b"!" not in data:
+            n += len(data)
+        with open(os.environ["FAKE_TMUX_FLOOD"], "w") as fh:
+            fh.write(str(n + data.index(b"!")) if data else "eof")
+        os._exit(0)
+    while data := os.read(0, 1024):
+        if data == b"quit":
+            break
+        os.write(1, b"got:" + data)
+"""
+
+
+def ws_client_frame(opcode, payload, fin=True, mask=b"\x01\x02\x03\x04"):
+    n = len(payload)
+    head = bytes([(0x80 if fin else 0) | opcode])
+    if n < 126:
+        head += bytes([0x80 | n])
+    elif n < 1 << 16:
+        head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+class WebSocketFrameTest(unittest.TestCase):
+    def test_accept_key_is_the_rfc_example(self):
+        self.assertEqual(prv.ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    def test_messages_of_every_length_form_round_trip(self):
+        for n in (0, 125, 126, 65535, 65536):
+            data = bytes(i % 251 for i in range(n))
+            r = prv.WSReader()
+            r.feed(ws_client_frame(2, data))
+            self.assertEqual((r.pop(), r.pop()), ((2, data), None), n)
+            f = prv.ws_frame(2, data)
+            self.assertEqual(f[0], 0x82)
+            self.assertEqual(len(f) - n, 2 if n < 126 else 4 if n < 65536 else 10)
+
+    def test_fragments_join_and_a_ping_between_them_comes_first(self):
+        r, got = prv.WSReader(), []
+        raw = (ws_client_frame(1, b"ab", fin=False) + ws_client_frame(9, b"p") + ws_client_frame(0, b"cd")
+               + ws_client_frame(2, b"e" * 300))
+        for i in range(len(raw)):  # a byte at a time, as TLS records may split them
+            r.feed(raw[i:i + 1])
+            while m := r.pop():
+                got.append(m)
+        self.assertEqual(got, [(9, b"p"), (1, b"abcd"), (2, b"e" * 300)])
+
+    def test_bad_frames_are_refused(self):
+        unmasked = bytes([0x82, 1]) + b"x"
+        for raw in (unmasked, ws_client_frame(0, b"x"), ws_client_frame(1, b"a", fin=False) + ws_client_frame(1, b"b"),
+                    ws_client_frame(9, b"x", fin=False), ws_client_frame(3, b"")):
+            r = prv.WSReader()
+            r.feed(raw)
+            with self.assertRaises(ValueError, msg=raw):
+                r.pop() or r.pop()
+        r = prv.WSReader(cap=10)
+        r.feed(ws_client_frame(1, b"x" * 6, fin=False) + ws_client_frame(0, b"x" * 5)[:6])
+        with self.assertRaises(ValueError):  # over the cap in two fragments, known from the second's header
+            r.pop()
+        r = prv.WSReader()
+        r.feed(ws_client_frame(2, b"xyz")[:-1])
+        self.assertIsNone(r.pop())
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class CertTest(unittest.TestCase):
+    def test_cert_is_kept_and_remade_only_for_a_new_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.join(d, "tls")
+            cert, key, pem = prv.ensure_cert(prv.cert_names("10.1.2.3", "box"), d)
+            self.assertEqual(os.stat(key).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
+            fp = prv.cert_fingerprint(pem)
+            self.assertRegex(fp, r"\A[0-9A-F]{2}(:[0-9A-F]{2}){31}\Z")
+            self.assertEqual(prv.ensure_cert(prv.cert_names("10.1.2.3"), d), (cert, key, pem))  # a subset of the names
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            pem2 = prv.ensure_cert(prv.cert_names("10.9.9.9"), d, ctx)[2]
+            self.assertNotEqual(prv.cert_fingerprint(pem2), fp)
+            with open(cert) as fh:
+                self.assertEqual(fh.read(), pem2)
+            san = subprocess.run(["openssl", "x509", "-noout", "-ext", "subjectAltName", "-in", cert],
+                                 capture_output=True, text=True).stdout
+            for name in ("127.0.0.1", "localhost", "10.1.2.3", "10.9.9.9", "box"):
+                self.assertIn(name, san)  # the earlier network's address stays
+
+    def test_cert_names_skip_what_is_no_host_name(self):
+        self.assertEqual(prv.cert_names("::1", "bad name", "", "a.b"),
+                         {"IP:127.0.0.1", "DNS:localhost", "IP:::1", "DNS:a.b"})
+
+    def test_missing_openssl_is_named(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PATH": d}):
+            with self.assertRaisesRegex(ValueError, "needs openssl"):
+                prv.ensure_cert({"DNS:localhost"}, os.path.join(d, "tls"))
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class ConsoleTest(unittest.TestCase):
+    """The AI console over https, with a fake tmux: never the user's tmux server, never claude."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tls = tempfile.TemporaryDirectory()
+        cls.cert, cls.key, cls.pem = prv.ensure_cert(prv.cert_names(), os.path.join(cls.tls.name, "tls"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tls.cleanup()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        t = self.tmp = os.path.realpath(tmp.name)
+        self.work = os.path.join(t, "work")
+        git = lambda *a: subprocess.run(["git", "-C", self.work, *a], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "master", self.work], check=True)
+        git("config", "user.email", "t@t")
+        git("config", "user.name", "t")
+        with open(os.path.join(self.work, "a.txt"), "w") as fh:
+            fh.write("one\n")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD").stdout.decode().strip()
+        with open(os.path.join(self.work, "a.txt"), "w") as fh:
+            fh.write("two\n")
+        git("commit", "-qam", "c1")
+        self.repo = prv.Repo(self.work, base, "HEAD", "master")
+        self.tmux = os.path.join(t, "tmux")
+        with open(self.tmux, "w") as fh:
+            fh.write(FAKE_TMUX)
+        os.chmod(self.tmux, 0o755)
+        self.log = os.path.join(t, "tmux.log")
+        patch = mock.patch.dict(os.environ, {"FAKE_TMUX_LOG": self.log, "TMUX": "/tmp/prv-test-own,1,0"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.console = prv.Console(self.work, "/opt/my claude", tmux=self.tmux)
+        self.addCleanup(self.console.close_all)
+
+    def serve(self, console=True, context=None):
+        runner = prv.Runner(self.repo, prv.Store(self.repo.git_dir), "/bin/false")
+        self.nav = prv.Nav()
+        h = prv.make_handler(self.repo, runner.store, runner, prv.Explainer(self.repo, "/bin/false"), "tok",
+                             prv.PAGE, nav=self.nav, console=self.console if console else None)
+        if context is None:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(self.cert, self.key)
+        server = type("S", (prv.TLSServer,), {"context": context})
+        httpd = server(("127.0.0.1", 0), h)
+        httpd.daemon_threads = True
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.port = httpd.server_address[1]
+        self.base = f"https://127.0.0.1:{self.port}"
+
+    def calls(self, cmd):
+        with open(self.log) as fh:
+            rows = [json.loads(line) for line in fh]
+        return [r for r in rows if cmd in r["argv"]]
+
+    def get(self, path, headers=None):
+        ctx = ssl.create_default_context(cafile=self.cert)
+        c = http.client.HTTPSConnection("127.0.0.1", self.port, context=ctx, timeout=10)
+        self.addCleanup(c.close)
+        c.request("GET", path, headers={"X-Prv-Token": "tok", **(headers or {})})
+        r = c.getresponse()
+        return r.status, r.read()
+
+    def ws(self, query="socket=/tmp/prv-test-own&pane=%251&cols=100&rows=30", origin=None, token="tok"):
+        """(status line, socket) of a websocket handshake to /api/console."""
+        ctx = ssl.create_default_context(cafile=self.cert)
+        s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", self.port), timeout=10), server_hostname="127.0.0.1")
+        self.addCleanup(s.close)
+        origin = origin or f"https://127.0.0.1:{self.port}"
+        s.sendall((f"GET /api/console?t={token}&{query} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                   f"Origin: {origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        f = s.makefile("rb")
+        self.addCleanup(f.close)
+        status = f.readline().decode().strip()
+        headers = []
+        while (line := f.readline()) not in (b"\r\n", b""):
+            headers.append(line.decode().strip())
+        self.ws_headers = headers
+        return status, s, f
+
+    @staticmethod
+    def frame(f):
+        b0, b1 = f.read(2)
+        n = b1 & 0x7F
+        if n == 126:
+            n = int.from_bytes(f.read(2), "big")
+        elif n == 127:
+            n = int.from_bytes(f.read(8), "big")
+        return b0 & 0x0F, f.read(n)
+
+    def until(self, f, text):
+        got = b""
+        while text.encode() not in got:
+            op, data = self.frame(f)
+            if op == 8:
+                self.fail(f"closed before {text!r}; got {got!r}")
+            got += data
+        return got
+
+    def test_panel_shows_the_pane_and_carries_input_and_resizes(self):
+        self.serve()
+        status, s, f = self.ws()
+        self.assertEqual(status, "HTTP/1.1 101 Switching Protocols")
+        self.assertIn("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", self.ws_headers)
+        self.until(f, "size 100x30")  # the size from the query, set before tmux starts
+        s.sendall(ws_client_frame(2, b"hi\r"))
+        self.until(f, "got:hi\r")
+        s.sendall(ws_client_frame(1, json.dumps({"resize": [120, 40]}).encode()))
+        self.until(f, "size 120x40")  # SIGWINCH reached the client: the PTY is its controlling terminal
+        s.sendall(ws_client_frame(9, b"png"))
+        self.assertEqual(self.frame(f), (10, b"png"))
+        call = self.calls("new-session")[0]
+        name = call["argv"][call["argv"].index("-s") + 1]
+        self.assertRegex(name, rf"\Aprv-console-{os.getpid()}-\d+\Z")
+        # "$0", the user's session: the panel's session $1, listed first, ends with its panel.
+        self.assertEqual(call["argv"], ["-S", "/tmp/prv-test-own", "new-session", "-t", "$0", "-s", name,
+                                        ";", "set-option", "-t", name, "destroy-unattached", "on",
+                                        ";", "set-option", "-t", name, "status", "off",
+                                        ";", "select-window", "-t", f"{name}:@1", ";", "select-pane", "-t", "%1"])
+        self.assertEqual((call["TMUX"], call["TERM"]), (None, "xterm-256color"))  # tmux refuses to nest under $TMUX
+        proc = self.console.procs[name]
+        s.sendall(ws_client_frame(8, (1000).to_bytes(2, "big")))
+        self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)  # closing the panel detaches the client
+        deadline = time.monotonic() + 5
+        while self.console.procs and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.console.procs, {})
+
+    def test_a_pane_that_ends_closes_the_panel(self):
+        self.serve()
+        status, s, f = self.ws()
+        self.until(f, "size")
+        s.sendall(ws_client_frame(2, b"quit"))
+        while (op := self.frame(f)[0]) != 8:
+            pass
+        self.assertEqual(op, 8)
+
+    def test_websocket_refusals(self):
+        self.serve()
+        self.assertTrue(self.ws(token="bad")[0].startswith("HTTP/1.0 403"))
+        self.assertTrue(self.ws(origin="https://evil.example")[0].startswith("HTTP/1.0 403"))
+        self.assertEqual(self.get("/api/console?t=tok", {"Origin": f"https://127.0.0.1:{self.port}"})[0], 400)
+        for query, error in (("socket=/tmp/other&pane=%251", "unknown tmux server"), ("socket=/tmp/prv-test-own&pane=%259", "can't find pane"),
+                             ("socket=/tmp/prv-test-own&pane=x", "bad pane")):
+            status, s, f = self.ws(query)
+            self.assertTrue(status.startswith("HTTP/1.1 101"))
+            op, data = self.frame(f)
+            self.assertEqual(op, 1)
+            self.assertIn(error, json.loads(data)["error"])
+            self.assertEqual(self.frame(f)[0], 8)
+        self.assertEqual(self.calls("new-session"), [])
+
+    def test_console_off_answers_404_and_meta_says_so(self):
+        self.serve(console=False)
+        self.assertTrue(self.ws()[0].startswith("HTTP/1.0 404"))
+        self.assertEqual(self.get("/api/console/panes")[0], 404)
+        self.assertFalse(json.loads(self.get("/api/meta")[1])["console"])
+
+    def test_panes_lists_each_pane_once_and_marks_the_last_goto(self):
+        self.serve()
+        sock_path = os.path.join(self.tmp, "tmux-sock")
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(sock_path)
+        self.addCleanup(srv.close)
+        self.console.note(os.path.join(self.tmp, "a.txt"), "%3")  # not a socket: ignored
+        self.console.note(sock_path, "%3; rm")  # not a pane id: ignored
+        self.assertIsNone(self.console.last)
+        self.console.note("/tmp/prv-test-own", "%3")  # missing: ignored
+        self.assertIsNone(self.console.last)
+        self.assertEqual(json.loads(self.get("/api/console/panes")[1])["last_at"], 0)
+        before = time.time()
+        self.console.note(sock_path, "%3")
+        r = json.loads(self.get("/api/console/panes")[1])
+        self.assertGreaterEqual(r["last_at"], before)
+        own = [p for p in r["panes"] if p["socket"] == "/tmp/prv-test-own"]
+        self.assertEqual([(p["pane"], p["session"], p["name"], p["last"]) for p in own],
+                         [("%1", "0", "the PR", False), ("%3", "work", "other\twith a tab", False)])
+        self.assertIn({"socket": sock_path, "pane": "%3", "session": "work", "window": "2", "command": "bash",
+                       "name": "other\twith a tab", "last": True}, r["panes"])
+        self.assertTrue(json.loads(self.get("/api/meta")[1])["console"])
+
+    def test_new_claude_window_starts_in_the_checkout(self):
+        self.serve()
+        r = prv.call_server(self.base, "tok", "/api/console/new", {"socket": "/tmp/prv-test-own"}, self.pem)
+        self.assertEqual(r, {"socket": "/tmp/prv-test-own", "pane": "%7"})
+        argv = self.calls("new-window")[0]["argv"]
+        self.assertEqual(argv[argv.index("-c") + 1:], [self.work, "-n", "claude work", "'/opt/my claude'"])
+        self.assertNotIn("-t", argv)  # no goto yet: tmux picks the session
+        self.console.last = ("/tmp/prv-test-own", "%1", time.time())
+        prv.call_server(self.base, "tok", "/api/console/new", {"socket": "/tmp/prv-test-own"}, self.pem)
+        argv = self.calls("new-window")[1]["argv"]
+        self.assertEqual(argv[argv.index("-t") + 1], "$0:")  # the goto pane's session, not a panel's
+        with self.assertRaisesRegex(ValueError, "unknown tmux server"):
+            prv.call_server(self.base, "tok", "/api/console/new", {"socket": "/elsewhere"}, self.pem)
+
+    def test_to_console_pastes_into_the_chosen_pane_itself(self):
+        self.serve()
+        own = "/tmp/prv-test-own"
+        r = prv.call_server(self.base, "tok", "/api/console/paste", {"socket": own, "pane": "%1", "text": "a.txt:1 why?"},
+                            self.pem)
+        self.assertEqual(r, {"ok": True})
+        buf = self.calls("load-buffer")[0]["argv"]
+        self.assertEqual(buf[:5], ["-S", own, "load-buffer", "-b", buf[4]])
+        self.assertEqual(self.calls("stdin")[0]["text"], "a.txt:1 why?")
+        self.assertEqual(self.calls("paste-buffer")[0]["argv"], ["-S", own, "paste-buffer", "-p", "-d", "-b", buf[4], "-t", "%1"])
+        with self.assertRaisesRegex(ValueError, "can't find pane"):
+            prv.call_server(self.base, "tok", "/api/console/paste", {"socket": own, "pane": "%9", "text": "x"}, self.pem)
+        self.assertEqual(len(self.calls("delete-buffer")), 1)  # a failed paste leaves no buffer behind
+        for body, error in (({"socket": "/x", "pane": "%1", "text": "x"}, "unknown tmux server"),
+                            ({"socket": own, "pane": "%1; kill", "text": "x"}, "bad pane"),
+                            ({"socket": own, "pane": "%1", "text": ""}, "1 to"),
+                            ({"socket": own, "pane": "%1", "text": "x" * (prv.MAX_PASTE + 1)}, "1 to")):
+            with self.assertRaisesRegex(ValueError, error):
+                prv.call_server(self.base, "tok", "/api/console/paste", body, self.pem)
+
+    def test_goto_over_https_trusts_only_prvs_certificate_and_names_its_pane(self):
+        self.serve()
+        lock = prv.lock_instance(self.repo.git_dir)
+        self.addCleanup(lock.close)
+        sock_path = os.path.join(self.tmp, "tmux-sock")
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(sock_path)
+        self.addCleanup(srv.close)
+        prv.write_server_file(self.repo.git_dir, "0.0.0.0", self.port, "tok", self.pem)
+        cwd = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, cwd)
+        with mock.patch.dict(os.environ, {"TMUX": f"{sock_path},1,0", "TMUX_PANE": "%5"}), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(prv.main(["goto", "a.txt:1"]), 0)
+        self.assertIn("showing a.txt:1", out.getvalue())
+        self.assertEqual(self.console.last[:2], (sock_path, "%5"))
+        other = os.path.join(self.tmp, "other")
+        other_pem = prv.ensure_cert({"IP:127.0.0.1"}, other)[2]
+        with self.assertRaisesRegex(ValueError, "cannot reach prv"):
+            prv.call_server(self.base, "tok", "/api/goto", {"path": "a.txt"}, other_pem)
+        with open(os.path.join(self.repo.git_dir, "prv", "server.json")) as fh:
+            info = json.load(fh)
+        self.assertEqual((info["scheme"], info["cert"]), ("https", self.pem))
+        for cert in (None, ""):  # https without a certificate to trust: not a server prv wrote
+            info["cert"] = cert
+            with open(os.path.join(self.repo.git_dir, "prv", "server.json"), "w") as fh:
+                json.dump(info, fh)
+            with self.assertRaisesRegex(ValueError, "no prv is serving"):
+                prv.find_server(self.repo.git_dir)
+
+    def test_goto_trusts_the_served_certificate_after_another_prv_remade_the_shared_one(self):
+        d = os.path.join(self.tmp, "tls")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        pem = prv.ensure_cert(prv.cert_names("127.0.0.1"), d, ctx)[2]
+        self.serve(context=ctx)
+        lock = prv.lock_instance(self.repo.git_dir)
+        self.addCleanup(lock.close)
+        prv.write_server_file(self.repo.git_dir, "0.0.0.0", self.port, "tok", pem)
+        prv.ensure_cert(prv.cert_names("10.9.9.9"), d)  # a second prv, started on another address
+        cwd = os.getcwd()
+        os.chdir(self.work)
+        self.addCleanup(os.chdir, cwd)
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(prv.main(["goto", "a.txt:1"]), 0, err.getvalue())
+        self.assertIn("showing a.txt:1", out.getvalue())
+
+    def test_plain_http_gets_a_hint_and_a_silent_client_stalls_nothing(self):
+        self.serve()
+        silent = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        self.addCleanup(silent.close)
+        self.assertEqual(self.get("/api/meta")[0], 200)  # served while the silent one waits in its own thread
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        c.request("GET", "/api/meta")
+        r = c.getresponse()
+        self.assertEqual(r.status, 400)
+        self.assertIn("prv serves https now", json.loads(r.read())["error"])
+
+    def test_shutdown_detaches_every_panel(self):
+        self.serve()
+        status, s, f = self.ws()
+        self.until(f, "size")
+        procs = list(self.console.procs.values())
+        self.console.close_all()
+        self.assertEqual([p.returncode for p in procs], [-signal.SIGTERM])
+
+    def test_deeply_nested_json_is_ignored_like_a_keepalive(self):
+        self.serve()
+        status, s, f = self.ws()
+        self.until(f, "size")
+        s.sendall(ws_client_frame(1, b"[" * 100000))  # json.loads raises RecursionError
+        s.sendall(ws_client_frame(2, b"hi\r"))
+        self.until(f, "got:hi\r")
+
+    def test_typing_while_the_pane_prints_keeps_the_tls_stream_whole(self):
+        # Output and input cross on one TLS connection; with two threads on it, and a socket timeout, it broke.
+        counted = os.path.join(self.tmp, "counted")
+        with mock.patch.dict(os.environ, {"FAKE_TMUX_FLOOD": counted}):
+            self.serve()
+            status, s, f = self.ws()
+            buf = f.read(len(f.peek()))  # what the header reads buffered; raw reads from here on
+            s.setblocking(False)  # one thread, as a browser: input goes out whenever the socket takes it
+            frame, sent, ops, end = ws_client_frame(2, b"y" * 50), 0, set(), time.monotonic() + 2
+            while 8 not in ops:
+                typing = time.monotonic() < end
+                r, w, _ = select.select([s], [s] if typing else [], [], 10)
+                if not (r or w or s.pending()):
+                    self.fail("the connection stalled")
+                with contextlib.suppress(ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    if w and typing:
+                        self.assertEqual(s.send(frame), len(frame))
+                        sent += 50
+                    if r or s.pending():
+                        data = s.recv(65536)
+                        self.assertTrue(data, "the server hung up")
+                        buf += data
+                if not typing and end:
+                    end = 0
+                    s.settimeout(10)
+                    s.sendall(ws_client_frame(2, b"!"))
+                    s.setblocking(False)
+                while len(buf) >= 2:  # the server's frames: unmasked, 2, 4 or 10 header bytes
+                    n, head = buf[1] & 0x7F, 2
+                    if n >= 126:
+                        head = 4 if n == 126 else 10
+                        n = int.from_bytes(buf[2:head], "big") if len(buf) >= head else 1 << 62
+                    if len(buf) < head + n:
+                        break
+                    ops.add(buf[0] & 0x0F)
+                    buf = buf[head + n:]
+        self.assertEqual(ops, {2, 8})
+        with open(counted) as fh:
+            self.assertEqual(fh.read(), str(sent))
+
+    def test_a_silent_page_is_dropped_and_keepalives_keep_it(self):
+        with mock.patch.object(prv, "WS_IDLE", 1.5):
+            self.serve()
+            status, s, f = self.ws()
+            self.until(f, "size")
+            for _ in range(10):  # 2 s: past the limit, with a keepalive every 0.2 s
+                s.sendall(ws_client_frame(1, b"{}"))
+                time.sleep(0.2)
+            s.sendall(ws_client_frame(2, b"hi\r"))
+            self.until(f, "got:hi\r")
+            self.assertEqual(len(self.console.procs), 1)
+            deadline = time.monotonic() + 5  # silent from here on
+            while self.console.procs and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(self.console.procs, {})
+            self.assertEqual(f.read(), b"")  # hung up
+
+    def test_goto_from_tmuxs_default_server_lists_its_panes_once(self):
+        # prv started outside tmux calls tmux's default server "", and `prv goto` sends its socket path.
+        sock_dir = os.path.join(self.tmp, f"tmux-{os.getuid()}")
+        os.mkdir(sock_dir)
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(os.path.join(sock_dir, "default"))
+        self.addCleanup(srv.close)
+        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.tmp}):
+            del os.environ["TMUX"]
+            console = prv.Console(self.work, "/opt/my claude", tmux=self.tmux)
+            console.note(os.path.join(sock_dir, "default"), "%3")
+            r = console.panes()
+        self.assertEqual([(p["socket"], p["pane"], p["last"]) for p in r["panes"]], [("", "%1", False), ("", "%3", True)])
+        self.assertEqual(console.sockets(), [""])
+
+    def test_a_socket_that_is_no_path_is_ignored(self):
+        self.console.note(1, "%1")  # not os.stat() of fd 1
+        self.console.note(True, "%1")
+        self.assertIsNone(self.console.last)
+
+    def test_closing_while_the_pane_prints_sends_nothing_after_the_close_frame(self):
+        # RFC 6455 5.5.1: no data frame after a Close. A backlog left to send after the page's Close used to grow
+        # with new pane output behind the echoed Close.
+        with mock.patch.dict(os.environ, {"FAKE_TMUX_FLOOD": os.path.join(self.tmp, "counted")}):
+            self.serve()
+            status, s, f = self.ws()
+            self.assertTrue(status.startswith("HTTP/1.1 101"))
+            time.sleep(0.5)  # not reading: a backlog builds up on the server
+            s.sendall(ws_client_frame(8, (1000).to_bytes(2, "big")))
+            ops = []
+            while len(head := f.read(2)) == 2:
+                n = head[1] & 0x7F
+                if n >= 126:
+                    n = int.from_bytes(f.read(2 if n == 126 else 8), "big")
+                f.read(n)
+                ops.append(head[0] & 0x0F)
+        self.assertIn(8, ops)
+        self.assertEqual(ops[ops.index(8):], [8])
+
+    def test_a_page_that_stops_reading_is_dropped(self):
+        # The pane floods; the page keeps sending keepalives but takes nothing: its backlog stops moving.
+        with mock.patch.dict(os.environ, {"FAKE_TMUX_FLOOD": os.path.join(self.tmp, "counted")}), \
+                mock.patch.object(prv, "WS_IDLE", 1.5):
+            self.serve()
+            status, s, f = self.ws()
+            self.assertTrue(status.startswith("HTTP/1.1 101"))
+            deadline = time.monotonic() + 15
+            while self.console.procs or time.monotonic() < deadline - 13:
+                self.assertLess(time.monotonic(), deadline, "the stalled page was never dropped")
+                with contextlib.suppress(OSError):
+                    s.sendall(ws_client_frame(1, b"{}"))
+                time.sleep(0.2)
+        self.assertEqual(self.console.procs, {})
 
 
 class ListenTest(unittest.TestCase):

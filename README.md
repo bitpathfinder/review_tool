@@ -97,6 +97,7 @@ The commit card in "Uncommitted changes":
 - Optional: [GitHub CLI](https://cli.github.com/) (`gh`, logged in) for PR links, review comments
   and `prv new_review`; the qodo CLI for the Qodo review.
 - git-lfs is not needed: without it, `prv new_review` checks LFS files out as their pointer files.
+- For `--with-ai-console`: tmux and the openssl command.
 
 ## Install on a new machine
 
@@ -319,6 +320,31 @@ Both find the prv serving the checkout through `<git-dir>/prv/server.json`, whic
 token and is readable only by you. To teach a session, add a line such as this to its `CLAUDE.md`:
 "To show me code, run `prv goto PATH:LINE`; to propose a review comment, run `prv draft PATH:LINE TEXT`."
 
+### AI console
+
+`prv --with-ai-console` (also on `prv new_review`) adds **Console** to the header: a side panel with the
+Claude Code session that works on the PR, running in tmux. The panel attaches to the session's tmux pane,
+so it shows the same live session as your terminal; closing the panel or the tab only detaches, and claude
+keeps running.
+
+- **Which pane:** the panel opens on the pane that last ran `prv goto` or `prv draft` (they send
+  `$TMUX_PANE`), unless you picked another pane since. Otherwise pick it in the list and press
+  **Connect**. **New claude** starts claude in a new tmux window in the checkout.
+- **To console** in a line's composer pastes the place (`src/foo.cc:120-135`) and the text into the
+  session's prompt, without Enter. tmux pastes it into the chosen pane itself; typing in the panel goes
+  to the window's active pane, as in your terminal. Connecting makes the chosen pane the active one.
+  Claude Code and current shells take a multi-line text as one paste; a program that does not ask
+  for bracketed pastes gets each line as if Enter were pressed.
+- The panel gets its own grouped tmux session, `prv-console-*`, so choosing a window there does not move
+  your own tmux client. The window takes the size of the client used last, as tmux does by default, so
+  typing in the panel resizes it in your terminal too, until you type there again.
+
+The panel is a shell. With the flag prv serves https, so the token in the URL does not cross the network
+in clear text. The certificate is self-signed and kept in `~/.config/prv/tls/`, so the browser warns
+once per certificate: proceed if its SHA-256 fingerprint matches the one prv prints. prv makes a new
+certificate when this machine's address or name changes, and 30 days before it expires. Anyone with the URL gets a shell, so share it with
+nobody. The https page is a new origin to the browser, with its own theme, layout and Viewed marks.
+
 ## Commit and push
 
 In "Uncommitted changes", **Commit all changes** runs `git add -A` and `git commit`. **Amend the last
@@ -380,7 +406,7 @@ in a Claude session without the skill.
 Everything prv writes for a checkout lives in `<git-dir>/prv/`: threads, explanations, review
 findings, call paths, the ids of its Claude sessions, the cached GitHub data and your pending GitHub
 comments. `lock` holds the pid of the prv serving the checkout, and `server.json` its port and token
-for `prv goto` and `prv draft`.
+for `prv goto` and `prv draft` (with `--with-ai-console`, also the certificate they trust).
 
 ## Tests
 
@@ -392,8 +418,9 @@ python3 -m unittest test_prv.py
 
 `vendor/` holds [highlight.js](https://highlightjs.org/) (BSD-3-Clause),
 [marked](https://marked.js.org/) (MIT), [DOMPurify](https://github.com/cure53/DOMPurify)
-(Apache-2.0 or MPL-2.0) and [Mermaid](https://mermaid.js.org/) 11.4.1 (MIT), each with its license header.
-The page loads Mermaid only when it draws a diagram.
+(Apache-2.0 or MPL-2.0) and [Mermaid](https://mermaid.js.org/) 11.4.1 (MIT), each with its license header,
+and [xterm.js](https://xtermjs.org/) 5.5.0 with its fit add-on 0.10.0 (MIT, license in `vendor/LICENSE-xterm`).
+The page loads Mermaid only when it draws a diagram, and xterm.js only when the AI console opens.
 
 ## License
 
