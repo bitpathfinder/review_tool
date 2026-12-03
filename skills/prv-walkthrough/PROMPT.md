@@ -36,7 +36,9 @@ checkout, never push or build the scratch branch.
     "notes":   [{"path": "<file>", "line": <MARK's line>, "side": "new", "text": "**N.** <note>"}]}
    In the texts, write a reference to another step as `[mark N](#goto=<file>:<its mark's line>&view=all)`,
    and a place as `[file:line](#goto=<file>:<line>&view=all)`, its line shifted past the marks above it in
-   that file, so the reader can click it in any commit's view.
+   that file, so the reader can click it in any commit's view. Start each note but the first with
+   `[← mark N-1](#goto=<file>:<its mark's line>&view=all)` and a blank line, and end each but the last
+   with a blank line and `[mark N+1 →](#goto=...)` the same way, so the reader can step through.
    Import it from the worktree: `prv explain --import NOTES.json <base>..HEAD`.
    It must report as many notes as steps; fewer means a wrong line, so fix it and import again.
 

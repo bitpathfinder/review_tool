@@ -6526,16 +6526,35 @@ class WalkthroughTest(unittest.TestCase):
         with open(os.path.join(self.git("rev-parse", "--absolute-git-dir", cwd=wt), "prv", "walkthrough-notes.json")) as fh:
             notes = json.load(fh)
         self.assertEqual(notes["summary"], "Start at [mark 1](#goto=src/a.cc:3&view=all).")
+        # Each note also links its neighbours in the spec's order: the previous mark on top, the next at the end.
         self.assertEqual([n["text"] for n in notes["notes"]], [
-            "**1.** Next: [mark 2](#goto=src/a.cc:8&view=all), then [`a.cc:9`](#goto=src/a.cc:9&view=all).",
-            "**2.** Lines [src/a.cc:7-10](#goto=src/a.cc:7-10&view=all) and [b.py:1](#goto=b.py:1&view=all).",
-            "**3.** Back to [Mark 1](#goto=src/a.cc:3&view=all)."])
+            "**1.** Next: [mark 2](#goto=src/a.cc:8&view=all), then [`a.cc:9`](#goto=src/a.cc:9&view=all)."
+            "\n\n[mark 2 →](#goto=src/a.cc:8&view=all)",
+            "[← mark 1](#goto=src/a.cc:3&view=all)\n\n"
+            "**2.** Lines [src/a.cc:7-10](#goto=src/a.cc:7-10&view=all) and [b.py:1](#goto=b.py:1&view=all)."
+            "\n\n[mark 3 →](#goto=b.py:2&view=all)",
+            "[← mark 2](#goto=src/a.cc:8&view=all)\n\n**3.** Back to [Mark 1](#goto=src/a.cc:3&view=all)."])
         with open(os.path.join(wt, "src", "a.cc")) as fh:
             a = fh.read().splitlines()
         # The lines each link shows are the ones the note named at base, and a mark link shows its mark.
         self.assertEqual(a[8], "int f7();")
         self.assertEqual(a[6:10], ["int f6();", "// WALKTHROUGH 2: m", "int f7();", "int f8();"])
         self.assertEqual(a[2], "// WALKTHROUGH 1: m")
+
+    def test_step_links_skip_empty_notes_and_show_any_label(self):
+        steps = [{"path": "src/a.cc", "line": 3, "note": "first\n```\ncode"},  # a fence left open
+                 {"path": "src/a.cc", "line": 5},  # no note, marker or label: an empty note, which prv drops
+                 {"path": "b.py", "line": 2, "label": "x]`<b>", "marker": "m", "note": "last"}]
+        spec = self.write_spec(steps)
+        r = self.run_script("create", spec, "--prv", os.path.join(self.HERE, "prv.py"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.git("rev-parse", "--absolute-git-dir", cwd=os.path.join(self.root, "wt-test")),
+                               "prv", "walkthrough-notes.json")) as fh:
+            texts = [n["text"] for n in json.load(fh)["notes"]]
+        # The links pass the dropped note, the fence is closed so the next link is not code, and the label's
+        # markdown characters are escaped so they show as written and keep the link a link.
+        self.assertEqual(texts, ["first\n```\ncode\n```\n\n[mark x\\]\\`\\<b\\> →](#goto=b.py:2&view=all)", "",
+                                 "[← step 1](#goto=src/a.cc:3&view=all)\n\n**x]`<b>.** last"])
 
     def test_a_note_is_linked_with_its_label_in_front(self):
         # "**1.** - x" is a paragraph, so the indented row below it is code, not the list item's text.
@@ -6600,6 +6619,34 @@ class WalkthroughLinkTest(unittest.TestCase):
         out, err = self.link("mark 1 and mark 2", steps)
         self.assertEqual(out, "mark 1 and [mark 2](#goto=src/a.cc:8&view=all)")
         self.assertIn("labels used by more than one step are not linked: 1", err)
+
+    def test_close_ends_only_a_top_level_fence_left_open(self):
+        linker = self.w.Linker(self.STEPS, self.MARKS, self.FILES)
+        for md, closer in [("x\n```cpp\ncode", "```"), ("~~~~\ncode", "~~~~"), ("```\ndone\n```", None),
+                           # Rows that close a fence only in a list or a quote, or 4 columns in: still code.
+                           ("```md\n> ```\n- ```\n    ```\nx", "```"),
+                           # As in marked: a tab after a closer leaves the fence open (the mark is code), while
+                           # ` or ~ after one closes it.
+                           ("x\n```\ncode\n```\t\nmark 1", "```"), ("x\n```\ncode\n```~", None),
+                           ("~~~\ncode\n~~~` \r", None),
+                           # In a list or a quote, text after a blank line ends the block; a closer would open one.
+                           ("- a\n\n  ```\n  code", None), ("> ```\n> code", None), ("    ```\n    code", None),
+                           # A ``` row 4 columns in, as indented code or a paragraph's row, opens no fence, so
+                           # the next ``` row opens one rather than closing it.
+                           ("    ```\n\n```\ncode\n```", None), ("a\n    ```\n```\ncode", "```"),
+                           ("- a\n  100. b\n\n      ```\n\n```\ncode\n```", None),  # 4 past the outer item's text
+                           # 2 past the item's text, though 4 past a quote's item above: opens a fence in the item.
+                           ("- a\n  > - b\n    ```\n  code\n  ```\n```\ncode", "```")]:
+            with self.subTest(md=md):
+                self.assertEqual(linker.markdown(md, close=True), md + (f"\n{closer}" if closer else ""))
+                self.assertEqual(linker.markdown(md), md)
+
+    def test_a_fence_in_a_quote_in_a_list_item_is_code(self):
+        # "- > ```" opens a fence in the item's quote, and "  > ```" closes it: the mark inside stays code, the
+        # one after it is linked, and the top-level fence after that is closed for the next step's link.
+        md = "- > ```\n  > mark 1\n  > ```\n\nmark 1\n```\ncode"
+        self.assertEqual(self.w.Linker(self.STEPS, self.MARKS, self.FILES).markdown(md, close=True),
+                         "- > ```\n  > mark 1\n  > ```\n\n[mark 1](#goto=src/a.cc:3&view=all)\n```\ncode\n```")
 
     def test_steps_without_labels_still_shift_places(self):
         out, _ = self.link("a.cc:5 and mark 1", [{"path": "src/a.cc", "line": 3}], {0: 3})

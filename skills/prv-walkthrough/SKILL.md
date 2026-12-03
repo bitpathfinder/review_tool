@@ -83,7 +83,9 @@ Save it outside the repository (a scratch directory):
   function, such as `dispatch()`, opens its definition on the page; a function links only when a
   file with marks (or the PR's diff, with `show_from`) defines it. A label used by two steps is
   not linked, and neither is a file name that matches several files; the script warns when one of
-  them has marks. Write the full path then.
+  them has marks. Write the full path then. Each note also gets "← mark N" on top and "mark N →" at
+  its end, linking the previous and next steps in the order of `steps` (past a step with no label
+  and an empty note, which prv drops), so do not write those yourself.
 - `show_from` (optional): prv shows `show_from..HEAD` instead of `base..HEAD`. Set it to the
   PR's merge base to show the PR's own diff together with the marks.
 - `comment` (optional, per step): the comment prefix, when the file type is not one the

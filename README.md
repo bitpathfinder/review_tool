@@ -360,7 +360,8 @@ lines that matter, each with a note, served as a prv page the reader steps throu
 on diff lines, so `skills/prv-walkthrough/walkthrough.py` makes a scratch worktree with one commit that
 adds a `WALKTHROUGH N: ...` comment above each line, imports the notes with `prv explain --import` and
 serves the worktree. The reader's checkout is not touched. A note's "mark N" and `path:line`
-references become links to the walkthrough commit's lines.
+references become links to the walkthrough commit's lines, and each note links the previous step's
+mark at its top and the next one's at its end.
 
 In Claude Code, ask for it ("walk me through how X reaches Y in prv") or run `/prv-walkthrough`.
 Without Claude, write the spec and run the script yourself:

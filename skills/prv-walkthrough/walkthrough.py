@@ -39,6 +39,9 @@ language holding "[N]" (not an index such as buf[1]), "mark N" or such a place b
 lists or quotes, and other inline code are left alone.
 A label used by two steps is not linked, nor is a file name matching several
 files (write the full path); the script warns.
+Each note also gets a link to the previous step's mark at its top and one to the next step's at
+its end, in the order of "steps": "mark N" with an arrow, or "step N" for a step without a label.
+A step with no label and an empty note (prv drops the note) is skipped.
 """
 import argparse
 import fcntl
@@ -125,8 +128,9 @@ def insert_marks(root, steps):
     return mark_line
 
 
-# Also inside list items and block quotes, at any indent: a fence taken for one only leaves text unlinked.
-FENCE_RE = re.compile(r"^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(`{3,}|~{3,})")
+# Also inside list items and block quotes, nested in any order ("- > ```"), at any indent: a fence taken for
+# one only leaves text unlinked.
+FENCE_RE = re.compile(r"^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*(`{3,}|~{3,})")
 # Rows that start a block (list items, headings, table rows) and rows that are one whole block (headings,
 # table rows): a paragraph ends there, so a stray backtick does not pair with one in the next block.
 BLOCK_RE = re.compile(r"[ \t]*(?:(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)|#{1,6}(?:[ \t]|$)|\|)")
@@ -149,6 +153,20 @@ def goto_href(path, line, end):
     path = urllib.parse.quote(path.encode("utf-8", "surrogateescape"), safe="/._-~")
     return (f"#goto={path}:{line}{f'-{end}' if end > line else ''}"
             "&view=all")
+
+
+def step_nav(steps, marks, prev, nxt):
+    """(link to step prev's mark, link to step nxt's), "" for None: the reader walks the steps from the notes."""
+    def link(j, text):
+        return f"[{text}]({goto_href(steps[j]['path'], marks[j], marks[j])})"
+
+    def name(j):
+        label = steps[j].get("label")
+        # Every ASCII punctuation escaped: a backtick or "]" breaks the link, "<b>" would be HTML.
+        return "mark " + re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", str(label)) if label else f"step {j + 1}"
+
+    return (link(prev, f"← {name(prev)}") if prev is not None else "",
+            link(nxt, f"{name(nxt)} →") if nxt is not None else "")
 
 
 class Linker:
@@ -241,7 +259,8 @@ class Linker:
         # Markdown passes a <pre> block through as it is, blank lines too, up to the row holding </pre>.
         return "<pre><code>" + "".join(out) + html.escape(body[at:], quote=False) + "\n</code></pre>"
 
-    def markdown(self, md):
+    def markdown(self, md, close=False):
+        """md with its links. close: end a top-level fence left open, so text appended after it is not code."""
         out, para, fence, prev, block = [], [], None, "", None  # block: the rows of a plain top-level fence
         # Open list items as (quote depth, column of their text); whether the last row was paragraph text.
         items, in_para, prev_depth = [], False, 0
@@ -259,11 +278,12 @@ class Linker:
             depth, body = row[:q.end()].count(">"), row[q.end():].expandtabs(4)
             if fence:
                 # A closer indented 4 more than its opener is the block's code, as in a fence about markdown.
-                # A converted block drops its closer row, so it closes only as marked closes a top-level
-                # block: at most 3 spaces in front, and no quote or list marker.
+                # A top-level block closes only as marked closes one: at most 3 spaces in front, and no quote
+                # or list marker. A converted block drops its closer row, and close= appends one.
+                # As in marked, "```~" closes and "```<tab>" does not: only ` and ~, then spaces, may follow.
                 if (f and f[1][0] == fence[0][0] and len(f[1]) >= len(fence[0]) and col - fence[1] < 4
-                        and not row[f.end():].strip()
-                        and (block is None or col <= 3 and not row[:f.start(1)].strip())):
+                        and re.fullmatch(r"[~`]* *\r?", row[f.end():])
+                        and (not fence[2] or col <= 3 and not row[:f.start(1)].strip())):
                     fence = None
                 if block is None:
                     out.append(row)
@@ -279,6 +299,10 @@ class Linker:
                 continue
             opener = f and (f[1][0] == "~" or "`" not in row[f.end():])  # ```x``` is inline code
             indent, blank, item = len(body) - len(body.lstrip(" ")), not body.strip(), None
+            # 4 columns past the text's start a ``` row is indented code or a paragraph's row, not an opener;
+            # checked again below for the items the row ends. The items of a deeper quote do not count.
+            near = next((it for it in reversed(items) if it[0] <= depth), None)
+            opener = opener and indent < (near[1] if near and near[0] == depth else 0) + 4
             if not blank:
                 # An ordered list that does not start at 1 cannot interrupt a paragraph.
                 item = not THEMATIC_RE.match(body) and ITEM_RE.match(body)
@@ -289,6 +313,7 @@ class Linker:
                     while items and (items[-1][0] > depth or items[-1][0] == depth and indent < items[-1][1]):
                         items.pop()
             base = items[-1][1] if items and items[-1][0] == depth else 0
+            opener = opener and indent < base + 4
             # Indented code cannot interrupt a paragraph.
             code = not blank and not opener and indent >= base + 4 and not in_para
             if item and not code:
@@ -299,9 +324,10 @@ class Linker:
             prev_depth = depth
             if opener:
                 flush()
-                fence = (f[1], col)
+                # Third: outside lists and quotes, where a closer at column 0 ends it; elsewhere it would open one.
+                fence = (f[1], col, depth == 0 and not items and col <= 3)
                 # Only outside lists and quotes, and with no language: a block with one is code to read as it is.
-                if depth == 0 and not items and col <= 3 and not row[f.end():].strip():
+                if fence[2] and not row[f.end():].strip():
                     block = [row]
                 else:
                     out.append(row)
@@ -317,6 +343,8 @@ class Linker:
             prev = row
         flush()
         out.extend(block or [])  # a fence never closed stays as it is
+        if close and fence and fence[2]:
+            out.append(fence[0])
         return "\n".join(out)
 
 
@@ -403,12 +431,19 @@ def create(args):
     linker = Linker(steps, marks, set(r.stdout.decode("utf-8", "surrogateescape").split("\0")) - {""})
     # A summary that is not a string goes to prv as it is, as before links (prv drops it).
     link = lambda t: linker.markdown(t) if isinstance(t, str) else t
+    # Linked with its label: "**1.** - x" is a paragraph, not the list the note alone starts.
+    texts = [linker.markdown((f"**{s['label']}.** " if s.get("label") else "") + s.get("note", s.get("marker", "")),
+                             close=True) for s in steps]
+    # prv drops an empty note, so it gets no links and its neighbours link past it: no step ends the walk.
+    shown = [i for i, t in enumerate(texts) if t.strip()]
+    for k, i in enumerate(shown):
+        prev, nxt = step_nav(steps, marks, shown[k - 1] if k else None, shown[k + 1] if k + 1 < len(shown) else None)
+        texts[i] = "\n\n".join(x for x in (prev, texts[i], nxt) if x)
+
     notes = {
         "summary": link(spec.get("summary", "")),
         "commits": [{"sha": head, "summary": "Walkthrough marks only. Not for any PR."}],
-        "notes": [{"path": s["path"], "line": marks[i], "side": "new",
-                   # Linked with its label: "**1.** - x" is a paragraph, not the list the note alone starts.
-                   "text": link((f"**{s['label']}.** " if s.get("label") else "") + s.get("note", s.get("marker", "")))}
+        "notes": [{"path": s["path"], "line": marks[i], "side": "new", "text": texts[i]}
                   for i, s in enumerate(steps)],
     }
     git_dir = git("rev-parse", "--absolute-git-dir", cwd=wt)
