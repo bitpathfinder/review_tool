@@ -4295,12 +4295,24 @@ if cmd == "list-panes" and "#{window_id}" in args[-1]:  # Console._home()
     print("%1\t$1\t@1\tprv-console-1-1")  # a panel's grouped session, which ends with its panel
     print("%1\t$0\t@1\t0")
     print("%3\t$2\t@2\twork")
+elif cmd == "list-panes" and args[-1].endswith("#{@prv_review}"):  # Console.review_pane()
+    if os.environ.get("FAKE_TMUX_NOSERVER"):
+        sys.exit("no server running on /tmp/tmux-1000/default")
+    review = os.environ.get("FAKE_TMUX_REVIEW", "")
+    print(f"%6\tprv-console-1-2\t{review}")  # a panel's grouped session, listed first: not the user's
+    print(f"%5\tprv-review-x\t{review}")
+    print("%1\t0\t")
 elif cmd == "list-panes":
-    print("%1\t0\t1\tclaude\tthe PR")
-    print("%1\tprv-console-1-1\t1\tclaude\tthe PR")  # a panel's grouped session lists the pane again
-    print("%3\twork\t2\tbash\tother\twith a tab")
-elif cmd == "new-window":
-    print("%7")
+    review = os.environ.get("FAKE_TMUX_REVIEW", "")
+    print("%1\t0\t1\tclaude\t\tthe PR")
+    print("%1\tprv-console-1-1\t1\tclaude\t\tthe PR")  # a panel's grouped session lists the pane again
+    print("%3\twork\t2\tbash\t\tother\twith a tab")
+    if review:
+        print(f"%5\tprv-review-x\t0\tclaude\t{review}\treview")
+elif cmd == "has-session":
+    sys.exit(0 if os.environ.get("FAKE_TMUX_HAS") else "can't find session")
+elif cmd in ("new-window", "new-session") and "-d" in args:
+    print("%8")
 elif cmd == "load-buffer":
     with open(os.environ["FAKE_TMUX_LOG"], "a") as fh:
         fh.write(json.dumps({"argv": ["stdin"], "text": sys.stdin.read()}) + "\n")
@@ -4456,7 +4468,8 @@ class ConsoleTest(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {"FAKE_TMUX_LOG": self.log, "TMUX": "/tmp/prv-test-own,1,0"})
         patch.start()
         self.addCleanup(patch.stop)
-        self.console = prv.Console(self.work, "/opt/my claude", tmux=self.tmux)
+        self.console = prv.Console(self.work, "/opt/my claude", self.repo.git_dir, tmux=self.tmux,
+                                   context=lambda: prv.review_context(self.repo))
         self.addCleanup(self.console.close_all)
 
     def serve(self, console=True, context=None):
@@ -4596,31 +4609,151 @@ class ConsoleTest(unittest.TestCase):
         self.assertIsNone(self.console.last)
         self.console.note("/tmp/prv-test-own", "%3")  # missing: ignored
         self.assertIsNone(self.console.last)
-        self.assertEqual(json.loads(self.get("/api/console/panes")[1])["last_at"], 0)
-        before = time.time()
         self.console.note(sock_path, "%3")
         r = json.loads(self.get("/api/console/panes")[1])
-        self.assertGreaterEqual(r["last_at"], before)
         own = [p for p in r["panes"] if p["socket"] == "/tmp/prv-test-own"]
         self.assertEqual([(p["pane"], p["session"], p["name"], p["last"]) for p in own],
                          [("%1", "0", "the PR", False), ("%3", "work", "other\twith a tab", False)])
         self.assertIn({"socket": sock_path, "pane": "%3", "session": "work", "window": "2", "command": "bash",
-                       "name": "other\twith a tab", "last": True}, r["panes"])
+                       "name": "other\twith a tab", "last": True, "review": False}, r["panes"])
         self.assertTrue(json.loads(self.get("/api/meta")[1])["console"])
 
-    def test_new_claude_window_starts_in_the_checkout(self):
+    def review_env(self, **env):
+        """Transcripts in a scratch CLAUDE_CONFIG_DIR, never ~/.claude."""
+        config = os.path.join(self.tmp, "claude-config")
+        patch = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config, **env})
+        patch.start()
+        self.addCleanup(patch.stop)
+        return os.path.join(config, "projects", prv._project_name(self.work))
+
+    def started(self):
+        """The claude command line of each review session started, as argv."""
+        rows = [r["argv"] for r in self.calls("-d")]
+        return [shlex.split(a[-1]) for a in rows if {"new-session", "new-window"} & set(a)]
+
+    def test_review_session_starts_in_the_checkout_and_is_found_again(self):
+        self.review_env()
         self.serve()
-        r = prv.call_server(self.base, "tok", "/api/console/new", {"socket": "/tmp/prv-test-own"}, self.pem)
-        self.assertEqual(r, {"socket": "/tmp/prv-test-own", "pane": "%7"})
+        r = prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
+        self.assertEqual(r, {"socket": "/tmp/prv-test-own", "pane": "%8"})
+        key = self.console.review_key()
+        argv = self.calls("new-session")[0]["argv"]
+        self.assertEqual(argv[:3], ["-S", "/tmp/prv-test-own", "new-session"])
+        self.assertEqual(argv[argv.index("-s") + 1], "prv-review-" + key)
+        self.assertEqual(argv[argv.index("-c") + 1:argv.index("-c") + 4], [self.work, "-n", "review"])
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
+            sid = json.load(fh)["session_id"]
+        cmd = self.started()[0]
+        self.assertEqual(cmd[:2], ["env", "CLAUDE_CONFIG_DIR=" + os.environ["CLAUDE_CONFIG_DIR"]])
+        self.assertEqual(cmd[2:5], ["/opt/my claude", "-n", "prv review work"])
+        self.assertEqual(cmd[-2:], ["--session-id", sid])  # no transcript yet: a new session with that id
+        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
+        self.assertIn(context, cmd[cmd.index("--append-system-prompt") + 1])
+        with open(context) as fh:
+            text = fh.read()
+        self.assertIn(f"Range: {self.repo.base}..HEAD", text)
+        self.assertIn(" c1 (t, ", text)
+        self.assertEqual(self.calls("set-option")[0]["argv"][2:], ["set-option", "-p", "-t", "%8", "@prv_review", key])
+        self.assertEqual([(e["id"], e["kind"]) for e in prv.load_session_log(self.repo.git_dir)], [(sid, "console")])
+        # Running: found by its pane option, in the user's session rather than a panel's; nothing starts.
+        os.environ["FAKE_TMUX_REVIEW"] = key
+        r = prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
+        self.assertEqual(r, {"socket": "/tmp/prv-test-own", "pane": "%5"})
+        self.assertEqual(len(self.started()), 1)
+        panes = json.loads(self.get("/api/console/panes")[1])["panes"]
+        self.assertEqual([p["pane"] for p in panes if p["review"]], ["%5"])
+
+    def test_review_session_resumes_the_newest_conversation_after_it_ended(self):
+        projects = self.review_env()
+        os.makedirs(projects)
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
+            json.dump({"session_id": first}, fh)
+        with open(os.path.join(projects, first + ".jsonl"), "w") as fh:  # a /clear continued it in second
+            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": second}) + "\n")
+        with open(os.path.join(projects, second + ".jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "user", "cwd": self.work, "message": {"content": "hi"}}) + "\n")
+        with mock.patch.dict(os.environ, {"FAKE_TMUX_HAS": "1"}):  # its tmux session holds other windows
+            self.assertEqual(self.console.review_session(), {"socket": "/tmp/prv-test-own", "pane": "%8"})
         argv = self.calls("new-window")[0]["argv"]
-        self.assertEqual(argv[argv.index("-c") + 1:], [self.work, "-n", "claude work", "'/opt/my claude'"])
-        self.assertNotIn("-t", argv)  # no goto yet: tmux picks the session
-        self.console.last = ("/tmp/prv-test-own", "%1", time.time())
-        prv.call_server(self.base, "tok", "/api/console/new", {"socket": "/tmp/prv-test-own"}, self.pem)
-        argv = self.calls("new-window")[1]["argv"]
-        self.assertEqual(argv[argv.index("-t") + 1], "$0:")  # the goto pane's session, not a panel's
-        with self.assertRaisesRegex(ValueError, "unknown tmux server"):
-            prv.call_server(self.base, "tok", "/api/console/new", {"socket": "/elsewhere"}, self.pem)
+        self.assertEqual(argv[argv.index("-t") + 1], f"=prv-review-{self.console.review_key()}:")
+        self.assertEqual(self.started()[0][-2:], ["--resume", second])
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
+            self.assertEqual(json.load(fh), {"session_id": second})
+
+    def test_review_session_starts_tmux_when_no_server_runs(self):
+        self.review_env(FAKE_TMUX_NOSERVER="1")
+        self.assertEqual(self.console.review_session()["pane"], "%8")
+        self.assertEqual(len(self.calls("new-session")), 1)
+
+    def test_opening_the_panel_rewrites_the_context_of_a_running_review_session(self):
+        # The page attaches to a running review pane without /api/console/review; the PR may arrive later.
+        self.review_env(FAKE_TMUX_REVIEW=self.console.review_key())
+        text = ["no PR yet\n"]
+        self.console.context = lambda: text[0]
+        self.serve()
+        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
+        for t in ("no PR yet\n", "the PR\n"):
+            text[0] = t
+            status, body = self.get("/api/console/panes")
+            self.assertEqual(status, 200)
+            self.assertEqual([p["pane"] for p in json.loads(body)["panes"] if p["review"]], ["%5"])
+            with open(context) as fh:
+                self.assertEqual(fh.read(), t)
+        self.assertEqual(self.calls("new-session") + self.calls("new-window"), [])
+
+        def broken():
+            raise prv.GitError("bad base")
+        self.console.context = broken  # the pane list still loads; the failure goes to stderr
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            status, body = self.get("/api/console/panes")
+        self.assertEqual((status, len(json.loads(body)["panes"])), (200, 3))
+        self.assertIn("bad base", err.getvalue())
+        with self.assertRaisesRegex(ValueError, "bad base"):  # a 400 with the reason, not a dropped connection
+            prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
+
+    def test_review_session_replaces_a_bad_console_json(self):
+        self.review_env()
+        path = os.path.join(self.repo.git_dir, "prv", "console.json")
+        for bad in ("{", json.dumps({"session_id": "x"}), "[]"):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(bad)
+            with open(self.log, "w"):
+                pass
+            self.console.review_session()
+            with open(path) as fh:  # or the next start makes yet another id, and never resumes
+                self.assertEqual(json.load(fh), {"session_id": self.started()[0][-1]}, bad)
+
+    def test_review_session_gets_a_new_id_over_an_empty_transcript(self):
+        # claude refuses --session-id when <id>.jsonl exists at all, and --resume finds nothing in an empty one.
+        projects = self.review_env()
+        os.makedirs(projects)
+        sid = str(uuid.uuid4())
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
+            json.dump({"session_id": sid}, fh)
+        open(os.path.join(projects, sid + ".jsonl"), "w").close()
+        self.console.review_session()
+        cmd = self.started()[0]
+        self.assertEqual(cmd[-2], "--session-id")
+        self.assertNotEqual(cmd[-1], sid)
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
+            self.assertEqual(json.load(fh), {"session_id": cmd[-1]})
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_connecting_to_the_review_session_is_not_saved_as_a_pick(self):
+        # tmux reuses pane ids after a restart: a saved review pane's id would then win over the review session.
+        pre = ("(() => { const st = {}, el = {value: '0'}; globalThis.ls = {get: k => st[k] ?? null, set: (k, v) => { st[k] = v; }};"
+               "globalThis.$ = () => el; globalThis.TOKEN = 't'; globalThis.location = {host: 'h'};"
+               "globalThis.WebSocket = class {}; globalThis.setInterval = globalThis.clearInterval = () => 0;"
+               "globalThis.conDisconnect = globalThis.conFit = globalThis.conStatus = () => {};"
+               "globalThis.CON = {term: {cols: 80, rows: 24}, panes: [{socket: 's', pane: '%5', review: true},"
+               " {socket: 's', pane: '%3', review: false}]};"
+               "const out = []; for (const v of ['1', '0']) { el.value = v; conConnect(); out.push(st['prv:conpane']); }"
+               "return out; })()")
+        self.assertEqual(node_eval(pre, ["paneKey", "conConnect"]), ["s %3", ""])
 
     def test_to_console_pastes_into_the_chosen_pane_itself(self):
         self.serve()
@@ -4658,7 +4791,7 @@ class ConsoleTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(prv.main(["goto", "a.txt:1"]), 0)
         self.assertIn("showing a.txt:1", out.getvalue())
-        self.assertEqual(self.console.last[:2], (sock_path, "%5"))
+        self.assertEqual(self.console.last, (sock_path, "%5"))
         other = os.path.join(self.tmp, "other")
         other_pem = prv.ensure_cert({"IP:127.0.0.1"}, other)[2]
         with self.assertRaisesRegex(ValueError, "cannot reach prv"):
@@ -4783,7 +4916,7 @@ class ConsoleTest(unittest.TestCase):
         self.addCleanup(srv.close)
         with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.tmp}):
             del os.environ["TMUX"]
-            console = prv.Console(self.work, "/opt/my claude", tmux=self.tmux)
+            console = prv.Console(self.work, "/opt/my claude", self.repo.git_dir, tmux=self.tmux)
             console.note(os.path.join(sock_dir, "default"), "%3")
             r = console.panes()
         self.assertEqual([(p["socket"], p["pane"], p["last"]) for p in r["panes"]], [("", "%1", False), ("", "%3", True)])

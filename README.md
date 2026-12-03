@@ -323,13 +323,19 @@ token and is readable only by you. To teach a session, add a line such as this t
 ### AI console
 
 `prv --with-ai-console` (also on `prv new_review`) adds **Console** to the header: a side panel with the
-Claude Code session that works on the PR, running in tmux. The panel attaches to the session's tmux pane,
-so it shows the same live session as your terminal; closing the panel or the tab only detaches, and claude
-keeps running.
+checkout's review session, a Claude Code session in tmux. The panel attaches to a tmux pane, so it shows the
+live session; closing the panel or the tab only detaches, and claude keeps running.
 
-- **Which pane:** the panel opens on the pane that last ran `prv goto` or `prv draft` (they send
-  `$TMUX_PANE`), unless you picked another pane since. Otherwise pick it in the list and press
-  **Connect**. **New claude** starts claude in a new tmux window in the checkout.
+- **Review session:** the panel opens on a claude that prv starts for the checkout, in a tmux session
+  `prv-review-*` on prv's tmux server, with the checkout as its folder. Its system prompt tells it about
+  prv: `.git/prv/review-context.md` (the range, its commits and the PR, rewritten whenever the panel opens)
+  and `prv goto` / `prv draft` to show you code and propose review comments. Its id is kept in
+  `.git/prv/console.json`: once claude ends, opening the panel or **Review session** resumes the same
+  conversation, also after a reboot, and after a `/clear` the newest one. It is listed under prv's
+  sessions too.
+- **Other sessions:** pick any tmux pane in the list and press **Connect**; the panel then opens on that
+  pane until you pick another one or press **Review session**. The pane that last ran `prv goto` or
+  `prv draft` is marked "last prv goto".
 - **To console** in a line's composer pastes the place (`src/foo.cc:120-135`) and the text into the
   session's prompt, without Enter. tmux pastes it into the chosen pane itself; typing in the panel goes
   to the window's active pane, as in your terminal. Connecting makes the chosen pane the active one.
