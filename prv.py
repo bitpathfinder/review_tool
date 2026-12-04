@@ -6661,7 +6661,7 @@ span.queued{color:var(--accent)}
 .m .err{color:var(--err);white-space:pre-wrap;font-size:12px}
 .m .foot{font-size:11px;color:var(--muted);margin-top:4px}
 .md{overflow-x:auto}.md pre{background:var(--bg2);padding:8px;border-radius:6px;overflow:auto}
-.md code{font-family:ui-monospace,monospace;font-size:12px}.md a[data-symlink]{cursor:pointer;color:var(--accent)}.md p{margin:.4em 0}
+.md code{font-family:ui-monospace,monospace;font-size:12px}.md a[data-symlink]{cursor:pointer;color:var(--accent)}.md a[href^="#goto="]{color:var(--accent)}.md p{margin:.4em 0}
 .plain{white-space:pre-wrap}
 .composer{padding:8px 10px;display:flex;flex-direction:column;gap:6px}
 .composer textarea{width:100%;min-height:60px;padding:6px 8px;resize:vertical}
@@ -6679,7 +6679,7 @@ body.ghhide tr.ghrow:not(.ghdraft){display:none}
 .pushcard pre{white-space:pre-wrap;font-size:12px;margin:4px 0}
 .pushcard .muted{color:var(--muted);font-size:12px}
 .defpop{position:fixed;z-index:7;max-width:min(560px,calc(100vw - 32px));max-height:50vh;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:6px 10px;font-size:12px}
-.defpop a{font-family:ui-monospace,monospace;cursor:pointer}.defpop .muted{color:var(--muted)}.defpop .err{color:var(--err);white-space:pre-wrap}
+.defpop a{font-family:ui-monospace,monospace;cursor:pointer;color:var(--accent)}.defpop .muted{color:var(--muted)}.defpop .err{color:var(--err);white-space:pre-wrap}
 body.defkey td.code{cursor:pointer}
 .pushcard .warn,.commitcard .err{color:var(--err);white-space:pre-wrap}
 .pushcard .row,.commitcard .row{display:flex;gap:8px;align-items:center;margin-top:8px}
@@ -6735,7 +6735,7 @@ td.xhl{background:var(--sel)!important}
 .cpcard{border-left-color:var(--accent)}
 .frames{margin:4px 0 2px;padding-left:22px;font-size:12px}
 .frames li{margin:1px 0;overflow-wrap:anywhere}
-.frames a{cursor:pointer;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.frames a{cursor:pointer;color:var(--accent);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .frames a.off{cursor:default;color:var(--muted)}
 .frames li:last-child a{font-weight:600}
 .frames .where{color:var(--muted)}
