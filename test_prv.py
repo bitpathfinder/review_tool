@@ -4423,6 +4423,31 @@ class CertTest(unittest.TestCase):
         self.assertEqual(prv.cert_names("::1", "bad name", "", "a.b"),
                          {"IP:127.0.0.1", "DNS:localhost", "IP:::1", "DNS:a.b"})
 
+    def test_url_hosts_list_the_hostname_and_the_other_live_interfaces(self):
+        live = prv.IFF_UP | prv.IFF_RUNNING
+        interfaces = [("lo", live | prv.IFF_LOOPBACK, "127.0.0.1"), ("wlan0", live, "192.168.1.5"),
+                      ("eth0", live, "10.0.0.2"), ("docker0", prv.IFF_UP, "172.17.0.1"),  # no link
+                      ("eth1", prv.IFF_RUNNING, "10.1.0.2"), ("tun0", live, "100.64.0.7")]  # eth1 is down
+        self.assertEqual(prv.url_hosts("192.168.1.5", interfaces, "box"),
+                         ["192.168.1.5", "box", "10.0.0.2", "100.64.0.7"])
+        for bad in ("", "localhost", "bad name"):
+            self.assertEqual(prv.url_hosts("10.0.0.2", [], bad), ["10.0.0.2"])
+        # No default route: local_ip() falls back to the hostname, printed once.
+        self.assertEqual(prv.url_hosts("box", interfaces[:2], "box"), ["box", "192.168.1.5"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "interface_ips reads Linux ioctls")
+    def test_interface_ips_reads_the_loopback(self):
+        found = {name: (flags, addr) for name, flags, addr in prv.interface_ips()}
+        self.assertEqual(found["lo"][1], "127.0.0.1")
+        self.assertTrue(found["lo"][0] & prv.IFF_LOOPBACK and found["lo"][0] & prv.IFF_UP)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "interface_ips reads Linux ioctls")
+    def test_interface_ips_skip_a_gone_interface_with_a_non_utf8_name(self):
+        # Linux allows any bytes in a name; one that vanished after if_nameindex() fails its ioctl.
+        gone = [(999999, os.fsdecode(b"prv\xff"))]
+        with mock.patch.object(socket, "if_nameindex", return_value=gone):
+            self.assertEqual(prv.interface_ips(), [])
+
     def test_missing_openssl_is_named(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"PATH": d}):
             with self.assertRaisesRegex(ValueError, "needs openssl"):

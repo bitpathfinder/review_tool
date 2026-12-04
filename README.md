@@ -195,9 +195,11 @@ prv upstream/master    # or name the base
 prv --fetch            # fetch upstream (or origin) first
 ```
 
-prv prints a URL with a token: open it in a browser. It listens on all interfaces by default, so
-you can open it from another machine by IP; the token is the only guard. Use `--host 127.0.0.1` to
-keep it local. The port is fixed per repository, so browser settings stick.
+prv prints a URL with a token: open it in a browser. It listens on all interfaces by default, so you
+can open it from another machine by IP; the token is the only guard. Below the main URL (the default
+route's address) it prints the same URL with the hostname and with the address of each other
+interface that is up and has a link, such as a second network or a VPN (Linux). Use
+`--host 127.0.0.1` to keep it local. The port is fixed per repository, so browser settings stick.
 
 To review someone's PR from a folder that holds your checkouts:
 
@@ -347,11 +349,12 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   your own tmux client. The window takes the size of the client used last, as tmux does by default, so
   typing in the panel resizes it in your terminal too, until you type there again.
 
-The panel is a shell. With the flag prv serves https, so the token in the URL does not cross the network
-in clear text. The certificate is self-signed and kept in `~/.config/prv/tls/`, so the browser warns
-once per certificate: proceed if its SHA-256 fingerprint matches the one prv prints. prv makes a new
-certificate when this machine's address or name changes, and 30 days before it expires. Anyone with the URL gets a shell, so share it with
-nobody. The https page is a new origin to the browser, with its own theme, layout and Viewed marks.
+The panel is a shell. With the flag prv serves https, so the token in the URL does not cross the
+network in clear text. The certificate is self-signed and kept in `~/.config/prv/tls/`, so the
+browser warns once per certificate: proceed if its SHA-256 fingerprint matches the one prv prints.
+prv makes a new certificate when an interface address or the hostname is one the certificate lacks,
+and 30 days before it expires. Anyone with the URL gets a shell, so share it with nobody. The https
+page is a new origin to the browser, with its own theme, layout and Viewed marks.
 
 ## Commit and push
 

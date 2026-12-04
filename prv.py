@@ -3504,6 +3504,9 @@ def tls_dir():
     return os.path.join(os.path.dirname(config_path()), "tls")
 
 
+HOST_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
+
+
 def cert_names(*hosts):
     """subjectAltName entries for the names a browser may reach this prv by: the loopback (`prv goto`) and hosts."""
     names = {"IP:127.0.0.1", "DNS:localhost"}
@@ -3511,7 +3514,7 @@ def cert_names(*hosts):
         try:
             names.add(f"IP:{ipaddress.ip_address(h)}")
         except ValueError:
-            if h and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", h):
+            if h and HOST_NAME_RE.fullmatch(h):
                 names.add(f"DNS:{h}")
     return names
 
@@ -5516,6 +5519,40 @@ def local_ip():
         return socket.gethostname()
 
 
+IFF_UP, IFF_LOOPBACK, IFF_RUNNING = 0x1, 0x8, 0x40
+
+
+def interface_ips():
+    """[(interface, flags, IPv4 address)] of this machine's interfaces; Linux only, [] elsewhere."""
+    if not sys.platform.startswith("linux"):
+        return []
+    found = []
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for _, name in socket.if_nameindex():
+            # struct ifreq: name, then a union at offset 16. fsencode: Linux allows non-UTF-8 names,
+            # which if_nameindex() decodes with surrogateescape and str.encode() would reject.
+            req = struct.pack("40s", os.fsencode(name)[:15])
+            try:
+                flags = struct.unpack_from("H", fcntl.ioctl(sock, 0x8913, req), 16)[0]  # SIOCGIFFLAGS
+                addr = socket.inet_ntoa(fcntl.ioctl(sock, 0x8915, req)[20:24])  # SIOCGIFADDR: sockaddr_in
+            except OSError:  # no IPv4 address
+                continue
+            found.append((name, flags, addr))
+    return found
+
+
+def url_hosts(first, interfaces, hostname):
+    """Hosts to print a URL for: first (the default route's source), the hostname, then the IPv4 address of
+    every other interface that is up and has a link (an idle docker0 has none). Loopback is left out."""
+    hosts = [first]
+    if hostname and hostname != "localhost" and HOST_NAME_RE.fullmatch(hostname):
+        hosts.append(hostname)
+    for _, flags, addr in interfaces:
+        if flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK) == IFF_UP | IFF_RUNNING and not addr.startswith("127."):
+            hosts.append(addr)
+    return list(dict.fromkeys(hosts))
+
+
 def lock_instance(git_dir):
     """Hold <git-dir>/prv/lock for the process lifetime: two servers in one
     checkout would overwrite each other's threads.json. None if already held.
@@ -6394,14 +6431,22 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
         reviewers["qodo"] = Reviewer(repo, args.claude, "qodo", qodo=qodo)
     changes = Changes(repo, runner, github, args.allow_push, reference)
     callpaths = Callpaths(repo, args.claude)
-    host = local_ip() if args.host in ("0.0.0.0", "") else args.host
+    if args.host in ("0.0.0.0", ""):
+        try:
+            interfaces = interface_ips()
+        except OSError:
+            interfaces = []
+        hosts = url_hosts(local_ip(), interfaces, socket.gethostname())
+    else:
+        hosts = [args.host]
+    host = hosts[0]
     console = cert = None
     server = ThreadingHTTPServer
     if args.with_ai_console:
         try:
             server = type("Server", (TLSServer,), {"context": ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)})
             # server.json gets the PEM served, not the path: another prv may remake the shared files.
-            cert = ensure_cert(cert_names(host, socket.gethostname()), context=server.context)[2]
+            cert = ensure_cert(cert_names(*hosts, socket.gethostname()), context=server.context)[2]
         except (ValueError, OSError, ssl.SSLError) as e:
             print(f"prv: {e}", file=sys.stderr)
             return 2
@@ -6419,6 +6464,8 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
     server_file = write_server_file(repo.git_dir, args.host, httpd.server_address[1], token, cert)
     print(f"prv: {root}  {label} ({base[:10]})..{head}")
     print(f"prv: open {url}")
+    for other in hosts[1:]:  # another network, a VPN or the hostname; the first may not be reachable
+        print(f"prv:   or {url.replace(f'://{host}:', f'://{other}:', 1)}")
     if console:
         print("prv: the AI console is on: anyone with this URL gets a shell in your tmux sessions")
         print("prv: the browser warns that the certificate is self-signed; proceed if its SHA-256 fingerprint is")
