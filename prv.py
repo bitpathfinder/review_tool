@@ -1890,16 +1890,20 @@ def label_line(files, a):
     return {"side": "new", "line": ln["n"]} if ln["t"] == "+" else {"side": "old", "line": ln["o"]}
 
 
-def commit_prompt(sha, message, files, series, pr_summary):
-    """The prompt plus {line label: anchor}; see label_diff()."""
+def commit_prompt(sha, message, files, series, pr_summary, wt=False):
+    """The prompt plus {line label: anchor}; see label_diff(). wt: the diff is the working tree's uncommitted
+    changes on top of commit sha, and message describes them."""
     parts, labels, omitted_bodies = label_diff(files)
     head_note = ""
     if omitted_bodies:
-        head_note = (f"Some hunk bodies are not shown to save space; read them with `{GIT_CMD} show {sha} -- <path>`. "
-                     "Notes can use only the labels shown.\n")
-    prompt = (f"Write line-by-line review notes for commit {sha}.\n\n"
-              f"Commit message:\n{message[:20_000]}\n\n"
-              f"The pull request's commits, oldest first; * marks this one:\n{series[:20_000]}\n\n"
+        read = f"`{GIT_CMD} diff HEAD -- <path>` (an untracked file: Read it)" if wt else f"`{GIT_CMD} show {sha} -- <path>`"
+        head_note = f"Some hunk bodies are not shown to save space; read them with {read}. Notes can use only the labels shown.\n"
+    # COMMIT_SYSTEM's `show HEAD^:<path>` is the state before a commit; for wt, HEAD itself is the "before".
+    what = (f"the uncommitted changes in the working tree, on top of commit {sha}. The files on disk are the changed "
+            f"ones; `{GIT_CMD} show HEAD:<path>` shows a file before the uncommitted changes" if wt else f"commit {sha}")
+    prompt = (f"Write line-by-line review notes for {what}.\n\n"
+              f"{'About the changes' if wt else 'Commit message'}:\n{message[:20_000]}\n\n"
+              f"The pull request's commits, oldest first{'' if wt else '; * marks this one'}:\n{series[:20_000]}\n\n"
               + (f"Summary of the whole pull request:\n{pr_summary[:20_000]}\n\n" if pr_summary else "")
               + f"{head_note}The diff. Changed lines are labeled L<n>; context lines start with a space:\n"
               + "\n".join(parts))
@@ -2085,6 +2089,15 @@ def check_commits_doc(doc):
     if not ok:
         raise ValueError("not a valid explain-commits.json (version 1)")
 
+
+def check_wt_doc(doc):
+    """Validate explain-wt.json: explain-commits.json's form with one entry, "wt", that has {path: fingerprint}."""
+    check_commits_doc(doc)
+    e = doc["commits"].get("wt")
+    if not (len(doc["commits"]) == 1 and isinstance(e, dict) and isinstance(e.get("fps"), dict)
+            and all(isinstance(v, str) for v in e["fps"].values())):
+        raise ValueError("not a valid explain-wt.json (version 1)")
+
 def budget_left(budget, spent):
     """What a USD cap leaves after `spent`; None is no cap."""
     return None if budget is None else budget - spent
@@ -2102,6 +2115,8 @@ class Explainer:
         self.path = os.path.join(repo.git_dir, "prv", "explain.json")
         # Line notes per commit, keyed by patch-id so they survive a rebase.
         self.cpath = os.path.join(repo.git_dir, "prv", "explain-commits.json")
+        # Line notes on the uncommitted changes, with each file's diff fingerprint: shown while it matches.
+        self.wpath = os.path.join(repo.git_dir, "prv", "explain-wt.json")
         self.lock = threading.Lock()
         self.job = None
         self.proc = None
@@ -2131,6 +2146,11 @@ class Explainer:
     def load_commits(self):
         """The stored line notes per commit, or None. Raises OSError or ValueError on a bad file."""
         return self._read(self.cpath, check_commits_doc)
+
+    def load_wt(self):
+        """The stored line notes on the uncommitted changes, or None. Raises OSError or ValueError on a bad file."""
+        doc = self._read(self.wpath, check_wt_doc)
+        return doc and doc["commits"]["wt"]
 
     def patch_id(self, sha):
         if sha not in self._pids:  # a sha's patch-id never changes
@@ -2187,7 +2207,12 @@ class Explainer:
             doc = self.load()
         except (OSError, ValueError) as e:
             errors.append(f"{self.path}: {e}")
-        if view not in ("all", "wt"):
+        if view == "wt":
+            try:
+                entry = self.load_wt()
+            except (OSError, ValueError) as e:
+                errors.append(f"{self.wpath}: {e}")
+        elif view != "all":
             try:
                 cdoc = self.load_commits()
                 pid = cdoc and self.patch_id(view)
@@ -2199,14 +2224,23 @@ class Explainer:
             return out  # the page polls every 2 s during a first generation; no doc needs no diff
         d = self.repo.diff(view)
         if entry is not None:
+            stale = []
+            if view == "wt":  # the working tree changes: notes only on files whose diff is the one annotated
+                cur = path_fps(d["files"])
+                ok = {p for p, fp in cur.items() if entry["fps"].get(p) == fp}
+                stale = sorted(p for p in set(cur) | set(entry["fps"]) if p not in ok)
+                entry = {**entry, "notes": [n for n in entry["notes"] if n["path"] in ok],
+                         "files": {p: x for p, x in entry["files"].items() if p in ok}}
             notes, lost = commit_notes(entry, d["files"])
             out["doc"] = {
-                "kind": "lines", "summary": entry["summary"], "stale": [], "lost": lost,
+                "kind": "lines", "summary": entry["summary"], "stale": stale, "lost": lost,
                 "dropped": entry.get("dropped", 0) if type(entry.get("dropped")) is int else 0,
                 "head": entry["sha"], "created": entry["created"], "source": str(entry.get("source", "")),
                 "model": entry.get("model", ""), "cost": finite_cost(entry.get("cost")),
                 "files": {p: x for p, x in entry["files"].items() if x}, "notes": notes,
             }
+            if view == "wt":  # the page places notes on the diff it loaded last: see wtFresh()
+                out["doc"]["fps"] = {p: entry["fps"][p] for p in ok}
             return out
         cur = path_fps(d["files"])
         ok = {p for p, fp in cur.items() if p in doc["files"] and doc["files"][p]["fp"] == fp}
@@ -2332,6 +2366,29 @@ class Explainer:
             done += 1
         return done, len(todo), failed, spent
 
+    def generate_wt(self, model, budget, on_tool=lambda name, detail: None):
+        """Line notes on the uncommitted changes, by Claude in the reviewer's checkout, where the files are the
+        changed ones. Returns the stored entry."""
+        repo = self.repo
+        d = repo.diff("wt")
+        if not d["files"]:
+            raise ExplainError("no uncommitted changes")
+        head = self._head()
+        try:
+            pr = self.load()
+        except (OSError, ValueError):
+            pr = None  # the PR summary is optional context
+        series = git(repo.root, "log", "--reverse", f"--max-count={MAX_COMMITS}", "--format=%h %s",
+                     f"{repo.base}..{head}").strip() or "(none: all changes are uncommitted)"
+        prompt, labels = commit_prompt(head, d["message"], d["files"], series, pr["summary"] if pr else "", wt=True)
+        out, cost = self._claude(prompt, model, budget, on_tool, COMMIT_SYSTEM, COMMIT_SCHEMA,
+                                 run=("line notes", "uncommitted changes"))
+        entry = build_commit_entry(out, d["files"], labels, head, {"model": model, "cost": cost})
+        entry["fps"] = path_fps(d["files"])
+        with self.lock:
+            self.save({"version": 1, "commits": {"wt": entry}}, self.wpath)
+        return entry
+
     def _supervise(self, cmd, name, stdin_text, read_stdout, read_stderr, cwd=None):
         """Run cmd in its own session as self.proc, so stop() can signal it. read_stdout(proc.stdout)
         runs here and read_stderr(proc.stderr) in a thread. cwd: repo.root by default. Returns (exit code, stopped)."""
@@ -2454,7 +2511,8 @@ class Explainer:
 
     def start(self, model, budget=None, kind="pr", commit=None, blocked=None):
         """kind "pr": notes for the whole range. "commits": line notes for `commit`, or for
-        every commit without them. "prepare": "pr" unless current, then "commits".
+        every commit without them. "prepare": "pr" unless current, then "commits". "wt": line notes on the
+        uncommitted changes.
         budget: USD cap, or None for no cap. Returns False when a job runs, None when blocked() is true."""
         with self.lock:
             if self.job and self.job["running"]:
@@ -2543,6 +2601,10 @@ class Explainer:
             elif kind == "commits":
                 done, _, failed, spent = self.generate_commits(model, budget, commit, on_tool, on_progress)
                 res = {"error": None, "cost": spent, "done": done, "failed": failed}
+            elif kind == "wt":
+                entry = self.generate_wt(model, budget, on_tool)
+                # No "dropped": the page shows the job's count as unknown hunk labels; the doc has its own.
+                res = {"error": None, "cost": entry.get("cost"), "created": entry["created"]}
             else:
                 doc, dropped = self.generate(model, budget, on_tool)
                 # "created" tells the page which doc "dropped" belongs to.
@@ -4177,8 +4239,10 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 if model not in MODELS:
                     return self._json({"error": "unknown model"}, 400)
                 kind, commit = body.get("kind", "pr"), body.get("commit")
-                if kind not in ("pr", "commits"):
+                if kind not in ("pr", "commits", "wt"):
                     return self._json({"error": "unknown kind"}, 400)
+                if kind == "wt" and not repo.head_is_worktree():  # the prompt names the served head as the base
+                    return self._json({"error": "prv serves a fixed head, not the working tree"}, 400)
                 if commit is not None:
                     if (kind != "commits" or not isinstance(commit, str) or commit in ("all", "wt")
                             or commit.startswith(SINCE)):
@@ -8082,10 +8146,23 @@ async function loadExplain(){
   try { x = await api('/api/explain?view=' + encodeURIComponent(v)); } catch(e){ x = {error: e.message, job: S.x?.job, doc: S.x?.doc ?? null}; }
   // Matched against the diff on the page: after Refresh, an older response filtered notes by the old diff.
   if (S.seq !== seq) return;
+  if (S.diff) x.doc = wtFresh(x.doc, S.diff.files);
   const same = S.x && JSON.stringify(S.x.doc) === JSON.stringify(x.doc);
   S.x = x;
   renderExplain(!same);
   if (x.job?.running && !S.xtimer) S.xtimer = setTimeout(() => { S.xtimer = null; loadExplain(); }, 2000);
+}
+function wtFresh(d, files){
+  // Notes on the uncommitted changes carry the fingerprints of the files' diffs. The page's diff is the one loaded
+  // last, so a file edited since would show notes on the wrong lines; they wait for Refresh, listed in reload.
+  if (!d?.fps) return d;
+  const fps = Object.create(null);  // a file named constructor or __proto__ must not hit Object.prototype
+  for (const f of files) { const p = filePath(f); fps[p] = p in fps ? fps[p] + '+' + f.fp : f.fp; }
+  const ok = p => fps[p] === d.fps[p];
+  const reload = Object.keys(d.fps).filter(p => !ok(p)).sort();
+  if (!reload.length) return d;
+  return {...d, reload, notes: d.notes.filter(n => n.anchors.every(a => ok(a.path))),
+          files: Object.fromEntries(Object.entries(d.files).filter(([p]) => ok(p)))};
 }
 function hunkOf(a){
   // A type change (symlink to file) lists one path twice, so every entry with the path is searched.
@@ -8109,15 +8186,17 @@ function renderExplain(notes = true){
   const shown = d && (d.notes.length || Object.keys(d.files).length);
   let h = '';
   const p = job?.progress;
-  const what = job?.kind === 'commits' ? `Writing line notes${p ? ` for commit ${p[0]}/${p[1]} ${esc(p[2].slice(0, 10))}` : ''}` : 'Writing explanations';
+  const what = job?.kind === 'commits' ? `Writing line notes${p ? ` for commit ${p[0]}/${p[1]} ${esc(p[2].slice(0, 10))}` : ''}`
+    : job?.kind === 'wt' ? 'Writing line notes on the uncommitted changes' : 'Writing explanations';
   if (job?.running) h += `<div class="xmeta"><span class="spin">${what} with ${esc(job.model)}</span><span>${job.tool_count} tool calls${job.tools.length ? ' · ' + esc(job.tools[job.tools.length - 1]) : ''}</span><span class="sp"></span><button data-xstop>Stop</button></div>`;
   else if (job?.error === 'stopped') h += '<div class="xmeta">Generation stopped.</div>';
-  else if (job?.error) h += `<div class="err">Generating ${job.kind === 'commits' ? 'line notes' : 'explanations'} failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
+  else if (job?.error) h += `<div class="err">Generating ${job.kind === 'commits' || job.kind === 'wt' ? 'line notes' : 'explanations'} failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
   else if (job?.kind === 'commits' && job.failed?.length) h += `<div class="err">Line notes failed for ${job.failed.length} commit${job.failed.length === 1 ? '' : 's'}:\n${esc(job.failed.join('\n'))}</div>`;
   if (job?.range_error && !job.running) h += `<div class="err">Explanations for the whole range failed: ${esc(job.range_error)}. Line notes per commit ran anyway.</div>`;
   if (x.error) h += `<div class="err">${esc(x.error)}</div>`;
   if (d && d.summary) h += renderMd(d.summary);
   if (d && d.stale.length) h += `<div class="warn">The diff changed since these explanations were written. ${d.stale.length} file${d.stale.length === 1 ? ' differs' : 's differ'}, and any notes on them are hidden: ${esc(d.stale.slice(0, 5).join(', '))}${d.stale.length > 5 ? ', …' : ''}</div>`;
+  if (d?.reload) h += `<div class="warn">${d.reload.length} file${d.reload.length === 1 ? '' : 's'} changed since this page loaded the diff; Refresh to show the notes on them: ${esc(d.reload.slice(0, 5).join(', '))}${d.reload.length > 5 ? ', …' : ''}</div>`;
   const parts = [];
   if (d && (d.summary || shown)) {
     parts.push(`${d.kind === 'lines' ? 'Line notes' : 'Explanations'} by ${esc(d.source)}${d.model ? ' ' + esc(d.model) : ''}`, `${d.notes.length} note${d.notes.length === 1 ? '' : 's'}`);
@@ -8130,7 +8209,9 @@ function renderExplain(notes = true){
   let ctl = '';
   if (S.view === 'all' && !job?.running)
     ctl = `<span class="sp"></span>${modelSelect()}<button data-xgen>${d ? 'Regenerate' : 'Generate explanations'}</button><button data-xgen="commits" title="One Claude run per commit that has no line notes yet">Line notes for all commits</button>`;
-  else if (S.view !== 'wt' && !job?.running)
+  else if (S.view === 'wt' && !job?.running)
+    ctl = `<span class="sp"></span>${modelSelect()}<button data-xgen="wt" title="Notes on the uncommitted changes; a file's notes hide once its changes differ">${d?.kind === 'lines' ? 'Regenerate line notes' : 'Generate line notes'}</button>`;
+  else if (!job?.running)
     ctl = `<span class="sp"></span>${modelSelect()}<button data-xgen="commits" data-commit="${esc(S.view)}">${d?.kind === 'lines' ? 'Regenerate line notes' : 'Generate line notes'}</button>`;
   h += `<div class="xmeta"><span>${parts.join(' · ')}</span>${ctl}</div>`;
   if (S.view === 'all' && !d && !job?.running) h += '<div class="xmeta">Or run <code>prv explain</code> (or <code>prv explain --commits</code> for line notes per commit) in the repository; <code>prv explain -h</code> shows how a session can write them itself.</div>';

@@ -6137,6 +6137,102 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(ex.generate_commits("haiku", 5.0), (0, 0, [], 0.0))
         self.assertEqual(len(self.fake_calls()), 3)
 
+    def test_line_notes_on_the_uncommitted_changes(self):
+        with open(os.path.join(self.root, "a.txt"), "w") as fh:
+            fh.write("one\nTWO\nTHREE\n")
+        self.assertIsNone(self.explain("wt")["doc"])
+        self.req("/api/explain", {"model": "haiku", "kind": "wt"})
+        x = self.wait_job()
+        self.assertEqual((x["job"]["kind"], x["job"]["error"], x["job"]["dropped"]), ("wt", None, 0))
+        [call] = self.fake_calls()
+        head = self.git("rev-parse", "HEAD")
+        self.assertIn(f"the uncommitted changes in the working tree, on top of commit {head}", call["prompt"])
+        # COMMIT_SYSTEM's `show HEAD^:<path>` would count the last commit as part of the uncommitted changes.
+        self.assertIn("show HEAD:<path>` shows a file before the uncommitted changes", call["prompt"])
+        self.assertIn("L1 -three", call["prompt"])
+        self.assertIn("+u", call["prompt"])  # the untracked file
+        self.assertEqual(call["cwd"], self.root)  # the reviewer's checkout: its files are the changed ones
+        d = self.explain("wt")["doc"]
+        self.assertEqual((d["kind"], d["summary"], d["files"], d["stale"], d["dropped"], d["lost"]),
+                         ("lines", "CS " + head[:7], {"a.txt": "F"}, [], 1, 0))
+        self.assertEqual(d["notes"], [{"text": "LN", "anchors": [{"path": "a.txt", "side": "old", "line": 3}],
+                                       "end": {"side": "old", "line": 3}}])
+        self.assertIsNone(self.explain("all")["doc"])  # the range's notes are a separate file
+        # Editing a file hides its notes; the other file's diff is unchanged.
+        with open(os.path.join(self.root, "a.txt"), "w") as fh:
+            fh.write("one\nTWO\nthree!\n")
+        d = self.explain("wt")["doc"]
+        self.assertEqual((d["notes"], d["files"], d["stale"]), ([], {}, ["a.txt"]))
+        # Committing everything leaves no uncommitted changes to annotate.
+        self.git("add", "-A")
+        self.git("commit", "-qm", "all")
+        with self.assertRaisesRegex(prv.ExplainError, "no uncommitted changes"):
+            self.explainer.generate_wt("haiku", None)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_line_notes_on_the_uncommitted_changes_wait_for_a_refresh_of_an_older_page_diff(self):
+        # The page loaded the diff, then the file changed and notes were written on the new diff: placed by line
+        # number on the page's diff, they would sit next to the wrong lines.
+        with open(os.path.join(self.root, "a.txt"), "w") as fh:
+            fh.write("one\nTWO\nTHREE\n")
+        old = json.loads(self.req("/api/diff?view=wt"))["files"]
+        with open(os.path.join(self.root, "a.txt"), "w") as fh:
+            fh.write("zero\none\nTWO\nTHREE\n")
+        self.req("/api/explain", {"model": "haiku", "kind": "wt"})
+        self.assertIsNone(self.wait_job()["job"]["error"])
+        d = self.explain("wt")["doc"]
+        self.assertEqual((d["files"], len(d["notes"]), d["stale"]), ({"a.txt": "F"}, 1, []))
+        got = node_json("wtFresh", d, old, deps=["filePath"])
+        self.assertEqual((got["notes"], got["files"], got["reload"], got["stale"]), ([], {}, ["a.txt"], []))
+        # loadExplain() filters what it keeps for the page by the page's diff.
+        fns = "".join(re.search(rf"^function {n}\(.*?\n}}\n|^function {n}\([^\n]*}}\n", prv.PAGE, re.S | re.M).group(0)
+                      for n in ["filePath", "wtFresh"])
+        js = (f"const S = {{view: 'wt', seq: 1, x: null, diff: {{files: {json.dumps(old)}}}}};"
+              f"const api = async () => ({json.dumps({'job': None, 'error': None, 'doc': d})});"
+              "const renderExplain = () => {};" + fns
+              + re.search(r"^async function loadExplain\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+              + "loadExplain().then(() => process.stdout.write(JSON.stringify(S.x.doc)));")
+        kept = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual((kept["notes"], kept["reload"]), ([], ["a.txt"]))
+        cur = json.loads(self.req("/api/diff?view=wt"))["files"]
+        self.assertEqual(node_json("wtFresh", d, cur, deps=["filePath"]), d)
+        # A type change lists a path twice; its fingerprint joins both, as path_fps() does.
+        two = [{"status": "D", "old_path": "p", "new_path": "p", "fp": "x"},
+               {"status": "A", "old_path": "p", "new_path": "p", "fp": "y"}]
+        d2 = {**d, "fps": {"p": "x+y"}, "files": {"p": "F"}, "notes": []}
+        self.assertEqual(node_json("wtFresh", d2, two, deps=["filePath"]), d2)
+        # Paths that name Object.prototype members are plain keys: their notes show while the fps match.
+        odd = [{"status": "M", "old_path": p, "new_path": p, "fp": "z"} for p in ("constructor", "toString", "__proto__")]
+        d3 = {**d, "fps": {"constructor": "z", "toString": "z", "__proto__": "z"},
+              "files": {"constructor": "F", "toString": "G", "__proto__": "H"},
+              "notes": [{"text": "N", "anchors": [{"path": "constructor", "side": "new", "line": 1}]}]}
+        # Through JSON.parse, as api() reads the response: in an object literal "__proto__" sets the prototype.
+        self.assertEqual(node_eval(f"wtFresh(JSON.parse({json.dumps(json.dumps(d3))}), {json.dumps(odd)})",
+                                   ["filePath", "wtFresh"]), d3)
+        # Range and commit notes carry no fps and are left alone.
+        self.assertIsNone(self.explain("all")["doc"])
+        self.assertEqual(node_json("wtFresh", {"notes": [], "files": {"a.txt": "F"}}, [], deps=["filePath"]),
+                         {"notes": [], "files": {"a.txt": "F"}})
+
+    def test_line_notes_on_the_uncommitted_changes_refuse_a_commit_and_a_bad_file(self):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.req("/api/explain", {"model": "haiku", "kind": "wt", "commit": "HEAD"})
+        self.assertEqual(cm.exception.code, 400)
+        cm.exception.close()
+        self.repo.head = self.git("rev-parse", "HEAD")  # served as BASE..SHA: no working tree in the range
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self.req("/api/explain", {"model": "haiku", "kind": "wt"})
+        self.assertIn("not the working tree", cm.exception.read().decode())
+        cm.exception.close()
+        self.repo.head = "HEAD"
+        os.makedirs(os.path.dirname(self.explainer.wpath), exist_ok=True)
+        with open(self.explainer.wpath, "w") as fh:
+            json.dump({"version": 1, "commits": {"wt": {"sha": "x", "summary": "", "created": 1, "files": {},
+                                                        "notes": []}}}, fh)  # no fps
+        x = self.explain("wt")
+        self.assertIn("not a valid explain-wt.json", x["error"])
+        self.assertIsNone(x["doc"])
+
     def test_line_notes_follow_a_rebase_that_shifts_lines(self):
         ex, (s1, s2) = self.long_file_branch()
         ex.generate_commits("haiku", 5.0)

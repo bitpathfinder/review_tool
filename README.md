@@ -21,6 +21,8 @@ to answer.
   about that commit, or with **Whole PR** checked about the whole PR, with the same PR details.
 - **Explanations.** A summary of the PR, and notes next to each hunk or, per commit, next to the
   lines they explain. Run from the page, or with `prv explain` (`prv explain --commits` for line notes).
+  In "Uncommitted changes", **Generate line notes** writes line notes on the uncommitted changes; a file's
+  notes hide once its changes differ from the ones annotated.
 - **AI review.** A Claude review (Fable by default) that reports defects with a failure scenario.
   Each finding shows next to its lines; **Discuss** opens a thread about it.
 - **Call paths.** Claude walks the callers of the changed code and lists call stacks from an entry point
