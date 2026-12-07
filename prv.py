@@ -6742,6 +6742,8 @@ td.xhl{background:var(--sel)!important}
 .cpdiag{overflow:auto;margin:8px 0}
 .cpdiag svg{max-width:100%;height:auto}
 .cpdiag g.node.link{cursor:pointer}
+/* Mermaid's own rules are scoped by the svg id, which outranks these. */
+.cpdiag g.node.link .label-container{stroke:var(--accent)!important}.cpdiag g.node.link .nodeLabel{color:var(--accent)!important}
 .srcpop{position:fixed;top:52px;right:16px;z-index:6;width:min(900px,calc(100vw - 32px));max-height:75vh;display:flex;flex-direction:column;background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);font-size:12px}
 .srcpop .sh{display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--border);color:var(--muted)}
 .srcpop .sh b{color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
