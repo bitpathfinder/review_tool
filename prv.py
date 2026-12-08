@@ -4611,6 +4611,10 @@ def check_gh_data(d):
         raise ValueError("not a valid github.json")
 
 
+NOT_IN_HUNK = ("GitHub takes comments only on lines of one hunk of the PR's diff, "
+               "and a range that ends on a removed line cannot start on an added one")
+# The fields of a line draft that place it; drafts_at_head() replaces them all when it moves a draft.
+DRAFT_ANCHOR = ("path", "start", "end", "head", "base", "commit", "cstart", "cend", "on", "shown", "cpath")
 SINCE_NEAR = 20  # lines a changed line may move in a since view and still carry its review thread
 MAX_GH_BODY = 65536  # GitHub's limit for a comment body
 
@@ -4626,11 +4630,14 @@ def check_gh_draft(d):
     # commit, cstart and cend: a comment written in a commit's view, on these lines of the commit. on: the
     # commit the review goes to (else the head), and path, start and end are its lines there; shown: the
     # lines at the head, for "All changes". cpath: an older draft's path in the commit, posted on the head.
+    # base: the PR's base when the comment was written, where its removed lines are numbered.
     shown = d.get("shown")
     if ("on" in d or "shown" in d) and "commit" not in d:
         return False
+    full_sha = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
     return (isinstance(d.get("path"), str) and pos(d.get("start")) and pos(d.get("end")) and isinstance(d.get("head"), str)
-            and ("commit" not in d or (isinstance(d["commit"], str) and re.fullmatch(r"[0-9a-f]{40}", d["commit"])
+            and ("base" not in d or full_sha(d["base"]))
+            and ("commit" not in d or (full_sha(d["commit"])
                                        and pos(d.get("cstart")) and pos(d.get("cend"))
                                        and isinstance(d.get("cpath", ""), str)
                                        and d.get("on", d["commit"]) == d["commit"]
@@ -4702,22 +4709,51 @@ def commit_lines(repo, commit, path, start, end, onto):
         if r is None:
             raise ChangeError(why)
         return r
-    # A range on one side is checked line by line: a later change inside it would put other code under the comment.
+    return (opath or path, *map_range(at, start, end))
+
+
+def map_range(at, start, end):
+    """start and end ({side, line}) moved by at(side, lo, hi) -> (lo, hi). A range on one side moves as one
+    block, so a change inside it fails too: it would put other code under the comment."""
     if start["side"] == end["side"]:
         lo, hi = at(start["side"], min(start["line"], end["line"]), max(start["line"], end["line"]))
         a, b = (lo, hi) if start["line"] <= end["line"] else (hi, lo)
     else:
         a, b = at(start["side"], start["line"], start["line"])[0], at(end["side"], end["line"], end["line"])[0]
-    return opath or path, {"side": start["side"], "line": a}, {"side": end["side"], "line": b}
+    return {"side": start["side"], "line": a}, {"side": end["side"], "line": b}
+
+
+def follow_lines(root, old_head, old_base, new_head, new_base, path, start, end):
+    """(path, start, end) of lines of the diff old_base..old_head, as the diff new_base..new_head numbers them:
+    added and context lines as new_head has them, removed lines as new_base has them. Raises ChangeError when
+    old_head..new_head or old_base..new_base changes any of them."""
+    npath = path if old_head == new_head else renamed(root, old_head, new_head, path)
+    if npath is None:
+        raise ChangeError("the new HEAD deletes the file")
+
+    def at(side, lo, hi):
+        if side == "new":
+            mapped = (lo, hi) if old_head == new_head else map_lines(root, old_head, new_head, path, lo, hi, npath)
+            why = "the new HEAD changes these lines"
+        elif old_base == new_base:
+            mapped = lo, hi
+        else:  # removed lines are numbered in the base's file, under its own name
+            base_path = renamed(root, old_head, old_base, path)
+            mapped = base_path and map_lines(root, old_base, new_base, base_path, lo, hi,
+                                             renamed(root, old_base, new_base, base_path))
+            why = "the new base changes these removed lines"
+        if mapped is None:
+            raise ChangeError(why)
+        return mapped
+    return (npath, *map_range(at, start, end))
 
 
 def gh_range(files, path, start, end):
     """Lines start and end ({side, line}) of path as GitHub takes them: in one hunk of the -U3 diff files, and
     a range that ends on a removed line all on the old side. None when GitHub would refuse them."""
     def find(h, p):
-        if p["side"] == "old":
-            return next((ln for ln in h["lines"] if ln["t"] != "+" and ln["o"] == p["line"]), None)  # LEFT has context
-        return next((ln for ln in h["lines"] if ln["t"] != "-" and ln["n"] == p["line"]), None)
+        i = hunk_row(h["lines"], p)
+        return None if i is None else h["lines"][i]
     for f in files:
         if file_path(f) != path:
             continue
@@ -4727,6 +4763,25 @@ def gh_range(files, path, start, end):
                 if start["side"] == "new" and end["side"] == "old":  # a context line has an old number too
                     return ({"side": "old", "line": a["o"]}, end) if a["t"] == " " else None
                 return start, end
+    return None
+
+
+def hunk_row(rows, pos):
+    """Index of line pos ({side, line}) in a hunk's rows, or None. The old side (LEFT) matches context rows too."""
+    skip, key = ("+", "o") if pos["side"] == "old" else ("-", "n")
+    return next((i for i, row in enumerate(rows) if row["t"] != skip and row[key] == pos["line"]), None)
+
+
+def range_rows(files, path, start, end):
+    """The rows of path's -U3 diff in files from line start to line end ({side, line}) as (type, text) pairs,
+    or None when they are not in one hunk."""
+    for file in files:
+        if file_path(file) != path:
+            continue
+        for hunk in file["hunks"]:
+            i, j = hunk_row(hunk["lines"], start), hunk_row(hunk["lines"], end)
+            if i is not None and j is not None and i <= j:
+                return [(row["t"], row["s"]) for row in hunk["lines"][i:j + 1]]
     return None
 
 
@@ -4758,6 +4813,10 @@ class GitHub:
         self.dpath = os.path.join(repo.git_dir, "prv", "github-drafts.json")
         self.dlock = threading.Lock()
         self.submitting = threading.Lock()
+        # Set by Changes.pull() while HEAD and the base move: a draft renumbered between the two
+        # moves numbers its removed lines on the old base.
+        self.pulling = threading.Event()
+        self._at_head = {}  # drafts_at_head() cache: (draft id, head, base) -> anchor fields or {"move_error": reason}
         try:
             with open(self.dpath) as fh:
                 self._drafts = _load_json(fh, parse_constant=_reject_constant, parse_float=_finite_float)
@@ -4781,7 +4840,7 @@ class GitHub:
 
     def save_draft(self, body, anchor=None, reply_to=None, did=None):
         """Adds a draft, or changes the body of draft did. anchor: lines of the "All changes" view or of a commit's
-        view, with the head the page drew them from, for a new comment; reply_to: the id of a thread's first comment, for a reply. Raises ChangeError or OSError."""
+        view, with the head and optionally the base the page drew them from, for a new comment; reply_to: the id of a thread's first comment, for a reply. Raises ChangeError or OSError."""
         body = body.strip()
         if not body or len(body) > MAX_GH_BODY:
             raise ChangeError(f"a comment needs 1 to {MAX_GH_BODY} characters")
@@ -4800,25 +4859,22 @@ class GitHub:
             # The lines are numbered from this head's commits: submit() checks that HEAD is still this one.
             if anchor.get("head") != self.repo.head_sha():
                 raise ChangeError("HEAD moved since the page drew these lines; reload the page", 409)
+            # Removed lines are numbered on the base the page drew. `prv draft` has no page and sends none.
+            base = self.repo.base
+            if anchor.get("base", base) != base:
+                raise ChangeError("the base moved since the page drew these lines; reload the page", 409)
             path, cstart, cend, shown = anchor["path"], start, end, None
             if not commit:
-                files = self.repo.diff("all")["files"]
+                # GitHub refuses the whole review over one line outside its diff, such as a "Whole file" line.
+                span = gh_range(self.repo.diff("all")["files"], path, start, end)
+                if not span:
+                    raise ChangeError(NOT_IN_HUNK)
+                start, end = span
             else:
-                # Posted on its own commit, as GitHub's commit-by-commit review does: GitHub numbers the lines
-                # in the PR's diff up to that commit, and marks the comment outdated once a later commit changes them.
-                path, start, end = commit_lines(self.repo, commit, path, start, end, commit)
-                try:  # where "All changes" shows it: the same lines at the head, unless a later commit changes them
-                    hpath, hs, he = commit_lines(self.repo, commit, path, cstart, cend, anchor["head"])
-                    shown = {"path": hpath, "start": hs, "end": he}
-                except ChangeError:
-                    pass
-                files = self.repo.diff_from_base(commit)
-            # GitHub refuses the whole review over one line outside its diff, such as a "Whole file" line.
-            span = gh_range(files, path, start, end)
-            if not span:
-                raise ChangeError("GitHub takes comments only on lines of one hunk of the PR's diff, "
-                                  "and a range that ends on a removed line cannot start on an added one")
-            start, end = span
+                path, start, end, shown = self._commit_review_lines(commit, path, start, end, anchor["head"])
+            # A pull may have moved HEAD or the base during the checks above, so they ran on another diff.
+            if self.repo.head_sha() != anchor["head"] or self.repo.base != base:
+                raise ChangeError("HEAD or the base moved since the page drew these lines; reload the page", 409)
         with self.dlock:
             if did and self.submitting.locked():
                 raise ChangeError("a review is being posted; edit the comment when it ends", 409)
@@ -4834,8 +4890,9 @@ class GitHub:
                 d = {"id": uuid.uuid4().hex[:12], "created": time.time(), "body": body, "reply_to": reply_to}
                 self._drafts.append(d)
             else:
+                # base: where removed lines are numbered, so drafts_at_head() can map them onto a new base.
                 d = {"id": uuid.uuid4().hex[:12], "created": time.time(), "body": body, "path": path,
-                     "start": start, "end": end, "head": anchor["head"]}
+                     "start": start, "end": end, "head": anchor["head"], "base": base}
                 if commit:
                     d.update(commit=commit, cstart=cstart, cend=cend, on=commit)
                     if shown:
@@ -4843,6 +4900,99 @@ class GitHub:
                 self._drafts.append(d)
             self._save_drafts_locked()
             return dict(d)
+
+    def _commit_review_lines(self, commit, path, start, end, head):
+        """(path, start, end, shown): lines start..end of commit's view, numbered as GitHub's review of that commit
+        numbers them. GitHub marks the comment outdated once a later commit changes them. shown: the same lines at
+        head, for "All changes", or None. Raises ChangeError."""
+        review_path, review_start, review_end = commit_lines(self.repo, commit, path, start, end, commit)
+        span = gh_range(self.repo.diff_from_base(commit), review_path, review_start, review_end)
+        if not span:
+            raise ChangeError(NOT_IN_HUNK)
+        try:
+            head_path, head_start, head_end = commit_lines(self.repo, commit, path, start, end, head)
+            shown = {"path": head_path, "start": head_start, "end": head_end}
+        except ChangeError:
+            shown = None
+        return (review_path, *span, shown)
+
+    def drafts_at_head(self, head=None, base=None):
+        """The drafts, with each line comment renumbered for head and base (default: the current ones). A comment
+        that cannot move keeps its own head and gets "move_error": the reason. Stored drafts keep their original
+        lines, so each move starts there."""
+        drafts = self.drafts()
+        if head is None:
+            try:
+                head, base = self.repo.head_sha(), self.repo.base
+            except GitError:  # the drafts as stored; submit() refuses any written on another HEAD
+                return drafts
+        diffs = {}  # (base, head) -> the PR's parsed diff, read once for all the drafts
+
+        def pr_diff(from_base, to_head):
+            if (from_base, to_head) not in diffs:
+                diffs[from_base, to_head] = parse_diff(git(self.repo.root, "diff", *Repo.DIFF_OPTS,
+                                                           from_base, to_head, "--"))
+            return diffs[from_base, to_head]
+        out = []
+        for d in drafts:
+            if "path" not in d or (d["head"] == head and d.get("base", base) == base):
+                out.append(d)
+                continue
+            # Keyed by base too: a pull moves HEAD before the base, and a page may poll between them.
+            key = (d["id"], head, base)
+            placed = self._at_head.get(key)
+            if placed is None:
+                try:
+                    placed = self._move_draft(d, head, base, pr_diff)
+                except (ChangeError, GitError) as e:
+                    placed = {"move_error": str(e)}
+                if len(self._at_head) >= 256:  # a cheap bound: keys pile up as HEAD and base move
+                    self._at_head.clear()
+                self._at_head[key] = placed
+            if "move_error" in placed:
+                out.append({**d, "move_error": placed["move_error"]})
+            else:
+                kept = {field: value for field, value in d.items() if field not in DRAFT_ANCHOR}
+                out.append({**kept, **placed})
+        return out
+
+    def _move_draft(self, d, head, base, pr_diff):
+        """The anchor fields of line draft d, moved to head and base. pr_diff(base, head): a parsed diff.
+        Raises ChangeError or GitError."""
+        root, old_head = self.repo.root, d["head"]
+        if subprocess.run(["git", "cat-file", "-e", f"{old_head}^{{commit}}"], cwd=root, capture_output=True).returncode:
+            raise ChangeError(f"the HEAD it was written on, {old_head[:10]}, is not in this checkout")
+        commit = d.get("commit")
+        if d.get("on"):
+            if is_ancestor(root, commit, head) and not is_ancestor(root, commit, base):
+                path, start, end, shown = self._commit_review_lines(commit, d["path"], d["cstart"], d["cend"], head)
+                return {"path": path, "start": start, "end": end, "head": head, "base": base, "commit": commit,
+                        "cstart": d["cstart"], "cend": d["cend"], "on": commit, **({"shown": shown} if shown else {})}
+            # A force push replaced the commit: the comment goes on the head, where "All changes" showed it.
+            if not d.get("shown"):
+                raise ChangeError(f"its commit {commit[:10]} left the PR, and a later commit changed its lines")
+            src, replaced = d["shown"], True
+        else:
+            src, replaced = d, False
+        old_base = d.get("base") or self.repo.since_base(old_head)  # drafts from before "base" was stored
+        path, start, end = follow_lines(root, old_head, old_base, head, base, src["path"], src["start"], src["end"])
+        span = gh_range(pr_diff(base, head), path, start, end)
+        if not span:
+            raise ChangeError("its lines are not in the PR's diff any more")
+        # follow_lines() moved only the two ends of a range across sides; a line between them may be new.
+        if start["side"] != end["side"]:
+            # A replaced commit's comment is compared with the PR's diff up to that commit, where d's lines are
+            # numbered. "shown" may span a later commit's lines.
+            rows = (range_rows(pr_diff(old_base, commit), d["path"], d["start"], d["end"]) if replaced
+                    else range_rows(pr_diff(old_base, old_head), src["path"], src["start"], src["end"]))
+            if rows is None or rows != range_rows(pr_diff(base, head), path, *span):
+                # Either a later commit or the force push itself changed them, so the reason names neither.
+                raise ChangeError(f"lines inside the range written on {commit[:10]} have changed" if replaced
+                                  else "the new HEAD changes lines inside the range")
+        out = {"path": path, "start": span[0], "end": span[1], "head": head, "base": base}
+        if commit and not d.get("on"):  # a draft from before "on": shown in its commit's view, posted on the head
+            out.update((field, d[field]) for field in ("commit", "cstart", "cend", "cpath") if field in d)
+        return out
 
     def delete_draft(self, did):
         with self.dlock:
@@ -4873,12 +5023,12 @@ class GitHub:
             if not pr or not target:
                 raise ChangeError("no pull request read from GitHub in this run; press Refresh in the GitHub card")
             path = f"repos/{target[0]}/{target[1]}/pulls/{pr['number']}"
-            drafts = self.drafts()
+            local, base = self.repo.head_sha(), self.repo.base
+            drafts = self.drafts_at_head(local, base)
             lines = [d for d in drafts if "path" in d]
             replies = [d for d in drafts if "reply_to" in d]
             # A review goes to one commit: the head's carries the summary and the event, each older commit
             # written on gets a Comment review of its own. submit() refuses a local HEAD that is not GitHub's.
-            local = self.repo.head_sha()
             older = {}
             for d in lines:
                 if d.get("on") and d["on"] != local:
@@ -4898,10 +5048,16 @@ class GitHub:
                 if local != head:
                     raise ChangeError(f"HEAD {local[:10]} is not the PR head {head[:10]} on GitHub, so line numbers "
                                       "would not match; pull, or push, first")
-                stale = [d for d in lines if d["head"] != head]
-                if stale:
-                    raise ChangeError(f"{len(stale)} comment(s) were written on another HEAD; delete them or write them "
-                                      "again on this one")
+                # A pull moves HEAD before the base: drafts numbered between the two have the old base's removed lines.
+                if self.pulling.is_set() or self.repo.base != base:
+                    raise ChangeError(PULLING, 409)
+                # move_error on this head: only the base moved, and the comment keeps the old base's removed lines.
+                unmoved = [draft for draft in lines if draft["head"] != head or "move_error" in draft]
+                if unmoved:
+                    where = "; ".join(f"{draft['path']}:{draft['end']['line']}: "
+                                      f"{draft.get('move_error') or 'written on another HEAD'}" for draft in unmoved[:3])
+                    raise ChangeError(f"{len(unmoved)} comment(s) cannot move to this HEAD and base ({where}); "
+                                      "delete them or write them again")
                 side = lambda s: "LEFT" if s == "old" else "RIGHT"
 
                 def comments(ds):
@@ -5116,7 +5272,7 @@ class GitHub:
                "resolved_error": d.get("resolved_error"),
                "own": bool(self.login and pr and pr.get("user") == self.login),
                "jira": [{"key": k, "url": self.jira_url + k} for k in d.get("jira") or [] if isinstance(k, str)],
-               "threads": [], "conversation": d.get("conversation") or [], "drafts": self.drafts()}
+               "threads": [], "conversation": d.get("conversation") or [], "drafts": self.drafts_at_head()}
         since, commit = view.startswith(SINCE), bool(SHA_RE.match(view))
         if (view == "all" or since or commit) and d.get("threads"):
             try:
@@ -5181,7 +5337,7 @@ class Changes:
         self.reference = reference  # new_review's reference clone; None: the one in the config
         self.lock = threading.Lock()  # one commit, push or pull at a time
         # Set while a pull moves the tree: threads, explanations and reviews refuse to start.
-        self.pulling = threading.Event()
+        self.pulling = github.pulling if github else threading.Event()
 
     def commit(self, message, amend):
         if not self.repo.head_is_worktree():
@@ -6592,7 +6748,7 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 .ghcomposer{padding:6px 10px;display:flex;flex-direction:column;gap:6px}
 .ghcomposer .row{display:flex;gap:8px}.ghcomposer .sp{flex:1}
 .ghcomposer textarea,#reviewcard textarea{width:100%;min-height:64px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px}
-#reviewcard ul{margin:6px 0;padding-left:18px}#reviewcard label{display:inline-flex;gap:4px;align-items:center}
+#reviewcard ul{margin:6px 0;padding-left:18px}#reviewcard .warn{color:var(--warn)}#reviewcard label{display:inline-flex;gap:4px;align-items:center}
 button{font:inherit;font-size:13px;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer}
 button:hover{background:var(--bg2)}
 button.primary{background:#1f883d;border-color:#1f883d;color:#fff}
@@ -7439,6 +7595,8 @@ function lowestRow(fi, a, b){
 }
 
 function lineRef(p){ return `${p.side === 'old' ? 'L-' : 'L'}${p.line}`; }
+// The line drafts numbered for head. A draft with move_error may keep head when only the base moved.
+function headDrafts(drafts, head){ return drafts.filter(draft => draft.path && draft.head === head && !draft.move_error); }
 function rangeRef(a){
   return a.start.side === a.end.side && a.start.line === a.end.line ? lineRef(a.end) : `${lineRef(a.start)}–${lineRef(a.end)}`;
 }
@@ -7972,9 +8130,8 @@ function drawGitHub(){
   });
   // A draft written in a commit's view shows there, on the commit's lines, and in "All changes" on the same
   // lines at the head unless a later commit changes them. An older draft (no d.on) has the head's lines.
-  // A draft written on another HEAD would land on whatever line has its number now; the Review card lists it.
-  const head = S.meta?.commits.at(-1)?.sha;
-  for (const d of (g.drafts || []).filter(d => d.path && d.head === head)) {
+  // The server renumbers a draft written on another HEAD or base for this one; only the Review card lists one it cannot move.
+  for (const d of headDrafts(g.drafts || [], S.meta?.commits.at(-1)?.sha)) {
     const r = d.commit === S.view ? {path: d.cpath || d.path, start: d.cstart, end: d.cend}
       : S.view === 'all' ? (d.on ? d.shown : d) : null;
     const at = r && lineK({path: r.path, side: r.end.side, line: r.end.line});
@@ -8093,7 +8250,7 @@ function openGhComposer(a, text){
 async function addGhDraft(th){
   const body = $('textarea', th).value.trim(), b = $('.ghadd', th);
   if (!body || b.disabled) return;  // a second click while the first saves would save the comment twice
-  const anchor = {...th._anchor, head: S.meta.commits.at(-1)?.sha};  // the head this diff was drawn from
+  const anchor = {...th._anchor, head: S.meta.commits.at(-1)?.sha, base: S.meta.base};  // what this diff was drawn from
   b.disabled = true;
   try { await api('/api/gh/draft', {method:'POST', body:JSON.stringify({body, anchor})}); }
   catch(e){ b.disabled = false; return alert(e.message); }
@@ -8104,7 +8261,8 @@ function openReview(keep){
   const c = $('#reviewcard'), g = S.gh, ds = g?.drafts || [];
   if (!g?.pr) return;
   const body = keep ? $('.rbody', c)?.value || '' : '', ev = keep ? $('input[name=rev]:checked', c)?.value : 'COMMENT';
-  const where = d => d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`;
+  const where = d => (d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`)
+    + (d.move_error ? ` <span class="warn">cannot move: ${esc(d.move_error)}</span>` : '');
   $('#pushcard').hidden = $('#pullcard').hidden = true;
   c.innerHTML = `<div><b>Review of PR #${g.pr.number}</b> ${esc(g.pr.title)}</div>`
     + (ds.length ? `<ul>${ds.map(d => `<li>${where(d)}: ${esc(d.body.split('\n')[0].slice(0, 120))} <a data-ghdel="${esc(d.id)}">delete</a></li>`).join('')}</ul>`

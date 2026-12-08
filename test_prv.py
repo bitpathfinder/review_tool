@@ -753,7 +753,13 @@ print("[]")
 """
 
 
+def text_of(*rows):
+    return "".join(f"{row}\n" for row in rows)
+
+
 class GitHubTest(unittest.TestCase):
+    REVIEW_POST = {"POST repos/scylla/db/pulls/55/reviews": {"html_url": "https://github.com/r"}}
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = self.root = os.path.join(self.tmp.name, "PR_4321", "scylladb")
@@ -942,7 +948,7 @@ class GitHubTest(unittest.TestCase):
             fh.write(lines("top a", "top b", *old[:5], "new five", "NEW six", *old[5:7], "LINE 8", *old[8:]))
         g("commit", "-qam", "c2")
         head = self.git_head()
-        gh = self.review_pr(head, **{"POST repos/scylla/db/pulls/55/reviews": {"html_url": "https://github.com/r"}})
+        gh = self.review_pr(head, **self.REVIEW_POST)
         at = lambda view, side, line, end=None: {"view": view, "path": "a.txt", "start": {"side": side, "line": line},
                                                  "end": {"side": side, "line": end or line}, "head": head}
         # GitHub numbers a review of c1 by the PR's diff up to c1: c1's own line numbers.
@@ -1037,7 +1043,7 @@ class GitHubTest(unittest.TestCase):
         g("mv", "b.txt", "c.txt")
         g("commit", "-qm", "rename to c")
         head = self.git_head()
-        gh = self.review_pr(head, **{"POST repos/scylla/db/pulls/55/reviews": {"html_url": "https://github.com/r"}})
+        gh = self.review_pr(head, **self.REVIEW_POST)
         at = lambda side, line: {"view": c, "path": "b.txt", "start": {"side": side, "line": line},
                                  "end": {"side": side, "line": line}, "head": head}
         # c names the file b.txt; the base names it a.txt, where the removed line is line 8; the head names it c.txt.
@@ -1072,6 +1078,347 @@ class GitHubTest(unittest.TestCase):
         g("mv", "p[1].txt", "q.txt")
         g("commit", "-qm", "c3")
         self.assertEqual(prv.map_lines(self.root, c1, self.git_head(), "p[1].txt", 10, 10, "q.txt"), (10, 10))
+
+    def commit_file(self, text, message, path="a.txt"):
+        with open(os.path.join(self.root, path), "w") as fh:
+            fh.write(text)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", message],
+                       cwd=self.root, check=True, capture_output=True)
+        return self.git_head()
+
+    def force_push(self, master_text, pr_texts):
+        """Rewrites the PR onto master, one commit per text in pr_texts. A master commit with master_text comes
+        first unless it is None. Branch old-tip keeps the old tip, as move_pr_branch() does. Returns the new commits."""
+        g = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.root,
+                                      check=True, capture_output=True)
+        branch = prv.git(self.root, "branch", "--show-current").strip()
+        g("branch", "old-tip")
+        g("checkout", "-q", "master")
+        if master_text is not None:
+            self.commit_file(master_text, "upstream moved")
+        g("checkout", "-qB", branch)
+        new = [self.commit_file(text, f"rewritten {i}") for i, text in enumerate(pr_texts)]
+        self.repo.set_base("master")
+        return new
+
+    def test_drafts_follow_a_force_push_onto_a_newer_base(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        # The PR adds "new five" after line 5 and removes line 9.
+        old_head = self.commit_file(text_of(*old[:5], "new five", *old[5:8], old[9]), "drop line 9")
+        old_base = self.repo.base
+        gh = self.review_pr(old_head)
+        at = lambda side, line, end=None: {"view": "all", "path": "a.txt", "start": {"side": side, "line": line},
+                                           "end": {"side": side, "line": end or line}, "head": old_head}
+        gh.save_draft("added", at("new", 6))  # "new five"
+        gh.save_draft("removed", at("old", 9))  # "line 9"
+        gh.save_draft("range", at("new", 5, 6))  # "line 5" and "new five"
+        gh.save_draft("changed", at("new", 8))  # "line 7", which the new push changes
+        # Rebased onto a master with three new top lines; "line 7" changes too.
+        upstream = ["up 1", "up 2", "up 3"]
+        new_head, = self.force_push(text_of(*upstream, *old), [text_of(*upstream, *old[:5], "new five", *old[5:6], "LINE 7", old[7], old[9])])
+        self.assertNotEqual(self.repo.base, old_base)
+        gh = self.review_pr(new_head, **self.REVIEW_POST)
+        self.assertEqual({d["body"]: d["head"] for d in gh.drafts()}, dict.fromkeys(("added", "removed", "range", "changed"), old_head))
+        shown = {d["body"]: d for d in gh.for_view("all")["drafts"]}
+        self.assertEqual({body: (draft["head"], draft["start"]["line"], draft["end"]["line"], draft.get("move_error")) for body, draft in shown.items()}, {
+            "added": (new_head, 9, 9, None), "removed": (new_head, 12, 12, None), "range": (new_head, 8, 9, None),
+            "changed": (old_head, 8, 8, "the new HEAD changes these lines")})
+        with self.assertRaises(prv.ChangeError) as cm:
+            gh.submit("COMMENT", "")
+        self.assertIn("a.txt:8: the new HEAD changes these lines", str(cm.exception))
+        self.assertEqual(self.posts(), [])
+        # Drafts written before prv stored "base" find the old base from the old head.
+        with gh.dlock:
+            gh._drafts = [{field: value for field, value in d.items() if field != "base"} for d in gh._drafts if d["body"] != "changed"]
+            gh._save_drafts_locked()
+        gh = self.review_pr(new_head, **self.REVIEW_POST)
+        gh.submit("COMMENT", "")
+        self.assertEqual(self.posts()[0]["body"], {"commit_id": new_head, "event": "COMMENT", "body": "", "comments": [
+            {"path": "a.txt", "body": "added", "line": 9, "side": "RIGHT"},
+            {"path": "a.txt", "body": "removed", "line": 12, "side": "LEFT"},
+            {"path": "a.txt", "body": "range", "line": 9, "side": "RIGHT", "start_line": 8, "start_side": "RIGHT"}]})
+        self.assertEqual(gh.drafts(), [])
+
+    def test_drafts_that_cannot_follow_say_why(self):
+        old_head = self.git_head()
+        gh = self.review_pr(old_head)
+        at = lambda line: {"view": "all", "path": "a.txt", "start": {"side": "new", "line": line},
+                           "end": {"side": "new", "line": line}, "head": old_head}
+        context_id = gh.save_draft("context", at(4))["id"]  # unchanged, in the hunk of "new five"
+        with gh.dlock:  # written on a HEAD that is gone from the checkout
+            gh._drafts.append({**gh._drafts[0], "id": "gone", "head": "d" * 40})
+            gh._save_drafts_locked()
+        # The new push drops "new five": line 4 is the same line, but outside the PR's diff.
+        new_head, = self.force_push(None, [text_of(*(f"line {i}" for i in range(1, 10)), "LINE 10")])
+        gh = self.review_pr(new_head)
+        self.assertEqual({d["id"]: d.get("move_error") for d in gh.for_view("all")["drafts"]}, {
+            context_id: "its lines are not in the PR's diff any more",
+            "gone": f"the HEAD it was written on, {'d' * 10}, is not in this checkout"})
+
+    def test_commit_drafts_stay_on_a_kept_commit_and_move_to_the_head_when_it_is_gone(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        c1 = self.git_head()  # "new five" after line 5
+        old_head = self.commit_file(text_of(*old[:5], "new five", *old[5:], "tail"), "c2")
+        gh = self.review_pr(old_head)
+        gh.save_draft("on c1", {"view": c1, "path": "a.txt", "start": {"side": "new", "line": 6},
+                                "end": {"side": "new", "line": 6}, "head": old_head})
+        # A plain push of one more commit with two top lines: the comment stays on c1, shown two lines down.
+        new_head = self.commit_file(text_of("top a", "top b", *old[:5], "new five", *old[5:], "tail"), "c3")
+        gh = self.review_pr(new_head, **self.REVIEW_POST)
+        d, = gh.for_view("all")["drafts"]
+        self.assertEqual((d["head"], d["on"], d["start"], d["shown"]["start"]),
+                         (new_head, c1, {"side": "new", "line": 6}, {"side": "new", "line": 8}))
+        # A force push replaces c1: the comment goes in the head's review, on the line "All changes" showed.
+        forced_head, = self.force_push(None, [text_of("top a", "top b", *old[:5], "new five", *old[5:], "tail")])
+        gh = self.review_pr(forced_head, **self.REVIEW_POST)
+        gh.submit("COMMENT", "")
+        self.assertEqual([post["body"] for post in self.posts()], [{"commit_id": forced_head, "event": "COMMENT", "body": "", "comments": [
+            {"path": "a.txt", "body": "on c1", "line": 8, "side": "RIGHT"}]}])
+
+    def test_review_refused_while_a_pull_moves_head_and_base(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        old_head = self.commit_file(text_of(*old[:8], old[9]), "drop line 9")
+        old_base = self.repo.base
+        gh = self.review_pr(old_head)
+        gh.save_draft("removed", {"view": "all", "path": "a.txt", "start": {"side": "old", "line": 9},
+                                  "end": {"side": "old", "line": 9}, "head": old_head})
+        upstream = ["up 1", "up 2", "up 3"]
+        new_head, = self.force_push(text_of(*upstream, *old), [text_of(*upstream, *old[:8], old[9])])
+        new_base = self.repo.base
+        # Pull moved HEAD and has not set the new base yet, so "line 9" would be numbered as the old base has it.
+        self.repo.base = old_base
+        gh = self.review_pr(new_head, **self.REVIEW_POST)
+        gh.pulling.set()
+        with self.assertRaises(prv.ChangeError) as cm:
+            gh.submit("COMMENT", "")
+        self.assertEqual(str(cm.exception), prv.PULLING)
+        gh.pulling.clear()
+        # The pull sets the new base and ends while submit() reads the PR's head from GitHub.
+        read = gh._api
+
+        def set_base_then_read(*args, **kwargs):
+            self.repo.base = new_base
+            return read(*args, **kwargs)
+        with mock.patch.object(gh, "_api", set_base_then_read), self.assertRaises(prv.ChangeError) as cm:
+            gh.submit("COMMENT", "")
+        self.assertEqual(str(cm.exception), prv.PULLING)
+        self.assertEqual(self.posts(), [])
+        gh.submit("COMMENT", "")
+        self.assertEqual(self.posts()[0]["body"]["comments"], [{"path": "a.txt", "body": "removed", "line": 12, "side": "LEFT"}])
+
+    def test_cross_side_range_moves_only_when_its_inside_is_unchanged(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        old_head = self.commit_file(text_of(*old[:4], "five a", *old[5:]), "change line 5")
+        gh = self.review_pr(old_head)
+        gh.save_draft("range", {"view": "all", "path": "a.txt", "start": {"side": "old", "line": 5},
+                                "end": {"side": "new", "line": 5}, "head": old_head})  # "-line 5" and "+five a"
+        new_head = self.commit_file(text_of("top", *old[:4], "five a", *old[5:]), "top line")
+        d, = self.review_pr(new_head).for_view("all")["drafts"]
+        self.assertEqual((d["head"], d["start"], d["end"]), (new_head, {"side": "old", "line": 5}, {"side": "new", "line": 6}))
+        # A new line between the two ends: the comment would cover code it was not written on.
+        self.commit_file(text_of("top", *old[:4], "five z", "five a", *old[5:]), "a line inside")
+        d, = self.review_pr(self.git_head()).for_view("all")["drafts"]
+        self.assertEqual((d["head"], d.get("move_error")), (old_head, "the new HEAD changes lines inside the range"))
+        # Ends in the wrong order have no rows, so such a range cannot move either.
+        files = self.repo.diff_from_base(old_head)
+        start, end = {"side": "old", "line": 5}, {"side": "new", "line": 5}
+        self.assertEqual(prv.range_rows(files, "a.txt", start, end), [("-", "line 5"), ("+", "five a")])
+        self.assertIsNone(prv.range_rows(files, "a.txt", end, start))
+
+    def test_removed_lines_the_new_base_changes_and_replaced_commits_cannot_move(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        c1 = self.git_head()  # "new five" after line 5
+        old_head = self.commit_file(text_of(*old[:5], "NEW FIVE", *old[5:8], old[9]), "c2 changes c1's line, drops line 9")
+        gh = self.review_pr(old_head)
+        draft = gh.save_draft("on c1", {"view": c1, "path": "a.txt", "start": {"side": "new", "line": 6},
+                                        "end": {"side": "new", "line": 6}, "head": old_head})
+        self.assertNotIn("shown", draft)  # c2 changes the line, so "All changes" does not show it
+        # "base" must be a full sha: a branch name moves, so removed lines could not be mapped from it.
+        self.assertFalse(prv.check_gh_draft({**draft, "base": "master"}))
+        gh.save_draft("removed", {"view": "all", "path": "a.txt", "start": {"side": "old", "line": 9},
+                                  "end": {"side": "old", "line": 9}, "head": old_head})
+        # Master changes "line 9", and the PR is rebased onto it as one commit.
+        self.force_push(text_of(*old[:8], "LINE 9", old[9]), [text_of(*old[:5], "NEW FIVE", *old[5:8], old[9])])
+        errors = {d["body"]: d.get("move_error") for d in self.review_pr(self.git_head()).for_view("all")["drafts"]}
+        self.assertEqual(errors, {"on c1": f"its commit {c1[:10]} left the PR, and a later commit changed its lines",
+                                "removed": "the new base changes these removed lines"})
+
+    def test_drafts_follow_a_rename_and_each_later_push(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        body = [*old[:5], "new five", *old[5:8], old[9]]
+        old_head = self.commit_file(text_of(*body), "drop line 9")
+        gh = self.review_pr(old_head)
+        at = lambda side, line: {"view": "all", "path": "a.txt", "start": {"side": side, "line": line},
+                                 "end": {"side": side, "line": line}, "head": old_head}
+        gh.save_draft("added", at("new", 6))  # "new five"
+        gh.save_draft("removed", at("old", 9))  # "line 9"
+        for args in (("mv", "a.txt", "b.txt"), ("commit", "-qm", "rename")):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.root,
+                           check=True, capture_output=True)
+        place = lambda gh: {d["body"]: (d["head"], d["path"], d["end"]) for d in gh.for_view("all")["drafts"]}
+        new_head = self.git_head()
+        self.assertEqual(place(self.review_pr(new_head)), {"added": (new_head, "b.txt", {"side": "new", "line": 6}),
+                                                     "removed": (new_head, "b.txt", {"side": "old", "line": 9})})
+        # Moved again from the lines it was written on, not from new_head's.
+        forced_head = self.commit_file(text_of("top", *body), "top line", path="b.txt")
+        gh = self.review_pr(forced_head, **self.REVIEW_POST)
+        self.assertEqual(place(gh), {"added": (forced_head, "b.txt", {"side": "new", "line": 7}),
+                                     "removed": (forced_head, "b.txt", {"side": "old", "line": 9})})
+        gh.submit("COMMENT", "")
+        self.assertEqual(self.posts()[0]["body"]["comments"], [
+            {"path": "b.txt", "body": "added", "line": 7, "side": "RIGHT"},
+            {"path": "b.txt", "body": "removed", "line": 9, "side": "LEFT"}])
+
+    def test_review_refused_when_a_new_base_changes_a_removed_line_on_the_same_head(self):
+        c1 = self.git_head()  # "new five" after line 5
+        head = self.commit_file(text_of(*(f"line {i}" for i in range(1, 11) if i != 9)), "drop new five and line 9")
+        self.repo.set_base(c1)
+        gh = self.review_pr(head, **self.REVIEW_POST)
+        gh.save_draft("removed", {"view": "all", "path": "a.txt", "start": {"side": "old", "line": 6},
+                                  "end": {"side": "old", "line": 6}, "head": head})  # "new five"
+        # The PR is retargeted to a base without "new five": the head stays, and old line 6 is now "line 6".
+        self.repo.set_base("master")
+        draft, = gh.for_view("all")["drafts"]
+        self.assertEqual((draft["head"], draft.get("move_error")), (head, "the new base changes these removed lines"))
+        with self.assertRaises(prv.ChangeError) as cm:
+            gh.submit("COMMENT", "")
+        self.assertIn("a.txt:6: the new base changes these removed lines", str(cm.exception))
+        self.assertEqual(self.posts(), [])
+
+    def test_draft_refused_when_the_base_moves_while_it_is_saved(self):
+        head, old_base = self.git_head(), self.repo.base
+        gh = self.review_pr(head)
+        at = {"view": "all", "path": "a.txt", "start": {"side": "old", "line": 6}, "end": {"side": "old", "line": 6},
+              "head": head}
+        diff = self.repo.diff
+
+        def diff_then_set_base(*args, **kwargs):  # a pull sets the new base while save_draft() checks the lines
+            files = diff(*args, **kwargs)
+            self.repo.base = head
+            return files
+        with mock.patch.object(self.repo, "diff", diff_then_set_base), self.assertRaises(prv.ChangeError) as cm:
+            gh.save_draft("removed", at)
+        self.assertEqual(cm.exception.status, 409)
+        self.repo.base = old_base
+        # The page drew its lines on another base than the one served now.
+        with self.assertRaises(prv.ChangeError) as cm:
+            gh.save_draft("removed", {**at, "base": head})
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(gh.drafts(), [])
+        self.assertEqual(gh.save_draft("removed", {**at, "base": old_base})["base"], old_base)
+
+    def test_draft_refused_when_head_moves_while_it_is_saved(self):
+        head = self.git_head()
+        github = self.review_pr(head)
+        diff = self.repo.diff
+
+        def pull_then_diff(*args, **kwargs):  # a fast-forward pull moves HEAD and keeps the base
+            old = [f"line {i}" for i in range(1, 11)]
+            self.commit_file(text_of("top", *old[:5], "new five", *old[5:]), "top line")
+            return diff(*args, **kwargs)
+        anchor = {"view": "all", "path": "a.txt", "start": {"side": "new", "line": 6},
+                  "end": {"side": "new", "line": 6}, "head": head}  # "new five"; the new head's line 6 is "line 5"
+        with mock.patch.object(self.repo, "diff", pull_then_diff), self.assertRaises(prv.ChangeError) as cm:
+            github.save_draft("added", anchor)
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(github.drafts(), [])
+
+    def test_removed_lines_of_a_renamed_file_follow_a_newer_base(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        g = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.root,
+                                      check=True, capture_output=True)
+        branch = prv.git(self.root, "branch", "--show-current").strip()
+        g("mv", "a.txt", "b.txt")
+        old_head = self.commit_file(text_of(*old[:8], old[9]), "rename, drop line 9", path="b.txt")
+        gh = self.review_pr(old_head)
+        gh.save_draft("removed", {"view": "all", "path": "b.txt", "start": {"side": "old", "line": 9},
+                                  "end": {"side": "old", "line": 9}, "head": old_head})  # "line 9" of a.txt
+        # Rebased onto a master with three new top lines in a.txt; old-tip keeps the old head, as a pull does.
+        upstream = ["up 1", "up 2", "up 3"]
+        g("branch", "old-tip")
+        g("checkout", "-q", "master")
+        self.commit_file(text_of(*upstream, *old), "upstream moved")
+        g("checkout", "-qB", branch)
+        g("mv", "a.txt", "b.txt")
+        new_head = self.commit_file(text_of(*upstream, *old[:8], old[9]), "rename, drop line 9", path="b.txt")
+        self.repo.set_base("master")
+        gh = self.review_pr(new_head, **self.REVIEW_POST)
+        gh.submit("COMMENT", "")
+        self.assertEqual(self.posts()[0]["body"]["comments"], [{"path": "b.txt", "body": "removed", "line": 12, "side": "LEFT"}])
+
+    def test_commit_draft_on_a_kept_commit_posts_on_that_commit(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        c1 = self.git_head()  # "new five" after line 5
+        old_head = self.commit_file(text_of(*old[:5], "new five", *old[5:], "tail"), "c2")
+        gh = self.review_pr(old_head)
+        gh.save_draft("on c1", {"view": c1, "path": "a.txt", "start": {"side": "new", "line": 6},
+                                "end": {"side": "new", "line": 6}, "head": old_head})
+        new_head = self.commit_file(text_of("top a", "top b", *old[:5], "new five", *old[5:], "tail"), "c3")
+        gh = self.review_pr(new_head, **self.REVIEW_POST)
+        gh.submit("COMMENT", "")
+        self.assertEqual([post["body"] for post in self.posts()], [{"commit_id": c1, "event": "COMMENT", "body": "", "comments": [
+            {"path": "a.txt", "body": "on c1", "line": 6, "side": "RIGHT"}]}])
+
+    def test_removed_line_of_a_replaced_commit_moves_to_the_head(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        c2 = self.commit_file(text_of(*old[:5], "new five", *old[5:8], old[9]), "drop line 9")
+        old_head = self.commit_file(text_of(*old[:5], "new five", *old[5:8], old[9], "tail"), "c3")
+        gh = self.review_pr(old_head)
+        # Line 10 of c2's parent is "line 9", line 9 of the base; "All changes" shows it there.
+        draft = gh.save_draft("removed in c2", {"view": c2, "path": "a.txt", "start": {"side": "old", "line": 10},
+                                                "end": {"side": "old", "line": 10}, "head": old_head})
+        self.assertEqual((draft["end"], draft["shown"]["end"]), ({"side": "old", "line": 9}, {"side": "old", "line": 9}))
+        upstream = ["up 1", "up 2", "up 3"]
+        new_head, = self.force_push(text_of(*upstream, *old), [text_of(*upstream, *old[:5], "new five", *old[5:8], old[9], "tail")])
+        gh = self.review_pr(new_head, **self.REVIEW_POST)
+        gh.submit("COMMENT", "")
+        self.assertEqual([post["body"] for post in self.posts()], [{"commit_id": new_head, "event": "COMMENT", "body": "", "comments": [
+            {"path": "a.txt", "body": "removed in c2", "line": 12, "side": "LEFT"}]}])
+
+    def test_cross_side_range_of_a_replaced_commit_keeps_the_commits_rows(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        tail = ["new five", *old[5:7], "eight a", *old[8:]]
+        # The commit changes line 2 and line 8; a later commit adds "two z" between the two rows of line 2.
+        commit = self.commit_file(text_of(old[0], "two a", *old[2:5], *tail), "change lines 2 and 8")
+        old_head = self.commit_file(text_of(old[0], "two z", "two a", *old[2:5], *tail), "add two z")
+        github = self.review_pr(old_head)
+        anchor = lambda line: {"view": commit, "path": "a.txt", "start": {"side": "old", "line": line},
+                               "end": {"side": "new", "line": line}, "head": old_head}
+        two = github.save_draft("line 2", anchor(2))  # "-line 2" and "+two a"
+        github.save_draft("line 8", anchor(9))  # "-line 8" and "+eight a"
+        self.assertEqual(two["shown"]["end"], {"side": "new", "line": 3})  # "All changes" spans "two z" too
+        upstream = ["up 1", "up 2", "up 3"]
+        new_head, = self.force_push(text_of(*upstream, *old), [text_of(*upstream, old[0], "two z", "two a", *old[2:5], *tail)])
+        shown = {draft["body"]: draft for draft in self.review_pr(new_head).for_view("all")["drafts"]}
+        self.assertEqual(shown["line 2"].get("move_error"), f"lines inside the range written on {commit[:10]} have changed")
+        self.assertEqual((shown["line 8"]["head"], shown["line 8"]["start"], shown["line 8"]["end"]),
+                         (new_head, {"side": "old", "line": 11}, {"side": "new", "line": 13}))
+
+    def test_cross_side_range_the_force_push_changes_blames_no_later_commit(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        tail = ["new five", *old[5:]]
+        commit = self.commit_file(text_of(old[0], "two a", *old[2:5], *tail), "change line 2")
+        old_head = self.commit_file(text_of(old[0], "two a", *old[2:5], *tail, "end"), "append a line")
+        github = self.review_pr(old_head)
+        github.save_draft("line 2", {"view": commit, "path": "a.txt", "start": {"side": "old", "line": 2},
+                                     "end": {"side": "new", "line": 2}, "head": old_head})  # "-line 2" and "+two a"
+        # No later commit touches the range: the force push's rewrite of the commit adds "two z" inside it.
+        new_head, = self.force_push(None, [text_of(old[0], "two z", "two a", *old[2:5], *tail, "end")])
+        draft, = self.review_pr(new_head).for_view("all")["drafts"]
+        self.assertEqual(draft.get("move_error"), f"lines inside the range written on {commit[:10]} have changed")
+
+    def test_cross_side_range_of_a_replaced_commit_spans_an_earlier_commits_line(self):
+        old = [f"line {i}" for i in range(1, 11)]
+        # c1 adds "new five"; the commit replaces "line 5" with "five b", so "new five" is context in its view.
+        commit = self.commit_file(text_of(*old[:4], "new five", "five b", *old[5:]), "replace line 5")
+        github = self.review_pr(commit)
+        github.save_draft("range", {"view": commit, "path": "a.txt", "start": {"side": "old", "line": 5},
+                                    "end": {"side": "new", "line": 6}, "head": commit})  # "-line 5" to "+five b"
+        upstream = ["up 1", "up 2", "up 3"]
+        new_head, = self.force_push(text_of(*upstream, *old), [text_of(*upstream, *old[:4], "new five", "five b", *old[5:])])
+        draft, = self.review_pr(new_head).for_view("all")["drafts"]
+        self.assertEqual((draft["head"], draft["start"], draft["end"], draft.get("move_error")),
+                         (new_head, {"side": "old", "line": 8}, {"side": "new", "line": 9}, None))
 
     def test_review_refused_unless_head_is_the_prs(self):
         gh = self.review_pr("b" * 40, **{"POST repos/scylla/db/pulls/55/reviews": "!",
@@ -1914,8 +2261,9 @@ class NewReviewTest(unittest.TestCase):
 
     def test_pull_fast_forward_and_rewrite(self):
         repo, _, _, github, changes = self.serving()
-        busy = lambda: None
+        busy = lambda: self.assertTrue(github.pulling.is_set())  # GitHub.submit() refuses while it is set
         r = changes.pull(busy)
+        self.assertFalse(github.pulling.is_set())
         self.assertEqual((r["before"], r["after"], r["backup"]), (self.p1, self.p1, None))
         self.assertIn("pr7 is up to date", r["messages"][-1])
         # New commit on top: a fast-forward, the same fork point.
@@ -1948,7 +2296,7 @@ class NewReviewTest(unittest.TestCase):
         self.assertEqual([c["sha"] for c in repo.meta()["commits"]], [self.p1])
 
     def test_pull_refusals(self):
-        repo, _, runner, _, changes = self.serving()
+        repo, _, runner, github, changes = self.serving()
         self.git(self.up, "checkout", "-q", "feat")
         p2 = self.write(self.up, "base\nfeature\nmore\n", "more")
         self.set_pr(p2)
@@ -1956,6 +2304,7 @@ class NewReviewTest(unittest.TestCase):
             changes.pull(lambda: "the AI review")
         self.assertEqual((str(e.exception), e.exception.status),
                          ("the AI review is running; wait for it or stop it, then pull", 409))
+        self.assertFalse(github.pulling.is_set())  # a refused pull must not block GitHub.submit()
         with runner.edit_lock:
             with self.assertRaises(prv.ChangeError) as e:
                 changes.pull(lambda: None)
@@ -2245,6 +2594,16 @@ class ThreadFoldTest(unittest.TestCase):
               "async " + re.search(r"function loadThreads\(.*?\n}\n", prv.PAGE, re.S).group(0)
               + "loadThreads().then(done);")
         self.assertEqual(self.run_fold(["kept", "deleted"], js), ["kept", "late"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class GitHubDraftsTest(unittest.TestCase):
+    def test_only_drafts_placed_on_the_head_are_drawn(self):
+        placed = {"id": "placed", "path": "a.txt", "head": "h"}
+        drafts = [placed, {**placed, "id": "older", "head": "o"}, {"id": "reply", "reply_to": 1},
+                  # The base moved and the draft could not: it keeps the head with the old base's lines.
+                  {**placed, "id": "stuck", "move_error": "the new base changes these removed lines"}]
+        self.assertEqual(node_json("headDrafts", drafts, "h"), [placed])
 
 
 class BuildCallpathsTest(unittest.TestCase):

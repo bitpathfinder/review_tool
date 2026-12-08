@@ -268,9 +268,15 @@ a commit's lines in the PR's diff up to that commit, which has no removed lines 
 the PR added; prv refuses comments on them. **GitHub comment** is disabled while the reviewed head is not
 the PR's head on GitHub.
 
-Review is refused when HEAD is not the PR head GitHub reports, or when a pending line comment was written
-on an older head, since GitHub places a comment by its line number. Pull, or delete the
-stale comment and write it again.
+Review is refused when HEAD is not the PR head GitHub reports, since GitHub places a comment by its line
+number. When HEAD or the base moves, after a Pull or a force push, prv renumbers each pending comment for
+the new head, so each comment stays on the same lines. prv maps added and context lines through the diff
+from the old head to the new one. It maps removed lines through the diff from the old base to the new
+one. A comment written on a commit stays on that commit while the commit is in the PR. When a force push
+replaces the commit, the comment goes in the head's review, on the lines "All changes" showed. A range
+from a removed line to an added line moves only while the lines between its two ends are unchanged. When
+prv cannot move a comment, the comment keeps its old lines and the Review card shows why. Review is
+refused until you delete the comment or write it again.
 
 ## Claude sessions
 
