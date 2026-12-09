@@ -1,0 +1,84 @@
+# Changelog
+
+User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
+
+## 2026-12-09
+
+- **Your last review** in "Changes since…": the commit of your newest GitHub review of the PR, so a
+  re-review shows only what changed after it. prv fetches the commit from GitHub when a force push
+  removed it from the checkout.
+
+## 2026-12-08
+
+- Pending GitHub comments survive a force push: after Pull, each one moves to the same lines in the new
+  diff. A comment whose lines changed stays pending, and the Review card says why.
+
+## 2026-12-07
+
+- Call paths diagram: clickable boxes use the theme's link color.
+
+## 2026-12-04
+
+- Line notes on uncommitted changes.
+- Startup prints a URL for the hostname and for each live network interface.
+- Clickable function names and `path:line` links use the theme's link color.
+
+## 2026-12-03
+
+- AI console: a side panel with the checkout's own Claude Code review session.
+- prv-walkthrough: each note links the previous and the next step.
+
+## 2026-12-02
+
+- `prv goto` and `prv draft`: a Claude session shows code in the open page and proposes review comments.
+- Rendered markdown links to places and functions; call paths in code blocks are clickable.
+- prv-walkthrough skill: guided code walkthroughs served by prv.
+
+## 2026-12-01
+
+- GitHub comments written in a commit's view go on that commit, like GitHub's commit-by-commit review.
+- GitHub threads: hide one, or hide all resolved ones.
+
+## 2026-11-26
+
+- Unfold buttons show the hidden lines around a hunk.
+- Save to review works in a commit's view.
+- A whole-PR question can be asked from a commit's view.
+- A new prv can stop the one already serving the checkout.
+
+## 2026-11-24
+
+- GitHub comments and replies are posted together as one review.
+- GitHub review threads show inline in commit views.
+- Batch mode for questions to Claude.
+- The line box switches between Ask Claude and GitHub comment.
+
+## 2026-11-23
+
+- Install on a new machine: `install.sh` installs missing tools; works with older git and without git-lfs.
+- Questions and explanations read the reviewed commit's files.
+
+## 2026-11-20
+
+- Call paths and component diagrams for a change.
+
+## 2026-11-19
+
+- Go to definition with Ctrl/Cmd-click, and Back.
+- Hide and show Claude threads.
+
+## 2026-11-18
+
+- Pull: bring a `new_review` checkout to the PR's head from the page.
+- Claude sessions list in the side panel.
+- Previous and next change buttons.
+
+## 2026-11-16
+
+- Changes since an earlier version of the branch, after a rebase, an amend or a force push.
+- `new_review` reviews a merged PR against its base commit.
+- Resizable side panel and notes column.
+
+## 2026-11-13
+
+- First version: local PR review UI with Claude per line, whole-PR chat, commit and push from the page.

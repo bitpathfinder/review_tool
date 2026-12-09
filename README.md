@@ -156,6 +156,7 @@ is enough, except once: a `--dev` install made before the walkthrough skill exis
 The saved `--reference` and `--repo` stay. A running prv keeps the old code: run
 `prv new_review <N>` (or `prv`) again where it runs, answer `y` to stop the old one, and open the new
 URL. Threads, explanations, reviews and pending GitHub comments carry over.
+[CHANGELOG.md](CHANGELOG.md) lists what each update brings.
 
 The history was rewritten on 2026-11-23. In a clone made before that, `git pull` fails; run
 `git fetch origin && git reset --hard origin/main` instead, which drops local commits.
