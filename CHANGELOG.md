@@ -4,6 +4,9 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-09
 
+- **Review state in the AI console:** each message to the review session carries what changed in prv's
+  review state since the previous one: questions to Claude and their answers, GitHub threads and the PR
+  conversation, pending comments, AI findings. `prv context` prints the whole state for any session.
 - **Your last review** in "Changes since…": the commit of your newest GitHub review of the PR, so a
   re-review shows only what changed after it. prv fetches the commit from GitHub when a force push
   removed it from the checkout.

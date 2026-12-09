@@ -349,6 +349,18 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   `.git/prv/console.json`: once claude ends, opening the panel or **Review session** resumes the same
   conversation, also after a reboot, and after a `/clear` the newest one. It is listed under prv's
   sessions too.
+- **Review state with each message:** before each of your messages reaches the review session, prv adds
+  what changed in its review state since your previous message: your questions to Claude on lines of the
+  diff and their answers, GitHub review threads (with their state) and the PR conversation, your pending
+  GitHub comments and AI review findings. The first message, and the first after a `/compact` or a
+  `/clear`, gets the whole state. So you can ask "did the author answer Gleb's comment?" or "is anything
+  I asked still open?" without pasting threads.
+
+  prv adds the digest with Claude Code `UserPromptSubmit` and `SessionStart` hooks given to that session
+  alone (`--settings`), and keeps what each session was told in `.git/prv/digests.json`. One digest is at
+  most 9,000 characters; items that do not fit come with the next messages. Each text is cut at 600
+  characters; `prv context --full` prints it whole. With no prv running, messages go through without a
+  digest.
 - **Other sessions:** pick any tmux pane in the list and press **Connect**; the panel then opens on that
   pane until you pick another one or press **Review session**. The pane that last ran `prv goto` or
   `prv draft` is marked "last prv goto".
@@ -367,6 +379,14 @@ browser warns once per certificate: proceed if its SHA-256 fingerprint matches t
 prv makes a new certificate when an interface address or the hostname is one the certificate lacks,
 and 30 days before it expires. Anyone with the URL gets a shell, so share it with nobody. The https
 page is a new origin to the browser, with its own theme, layout and Viewed marks.
+
+### Review state for any session
+
+`prv context` prints the same review state for any Claude session in the checkout, or for you:
+the whole state, not only the changes. `--section` picks sections (`pr`, `questions`, `github`, `drafts`,
+`findings`; repeatable), and `--full` prints every text whole, with no 30,000-character limit. Text that
+people or Claude wrote is fenced and marked as data. Tell a session of your own about it as you would
+about `prv goto`.
 
 ## Commit and push
 
@@ -429,7 +449,7 @@ in a Claude session without the skill.
 Everything prv writes for a checkout lives in `<git-dir>/prv/`: threads, explanations, review
 findings, call paths, the ids of its Claude sessions, the cached GitHub data and your pending GitHub
 comments. `lock` holds the pid of the prv serving the checkout, and `server.json` its port and token
-for `prv goto` and `prv draft` (with `--with-ai-console`, also the certificate they trust).
+for `prv goto`, `prv draft` and `prv context` (with `--with-ai-console`, also the certificate they trust).
 
 ## Tests
 

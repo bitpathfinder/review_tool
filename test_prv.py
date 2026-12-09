@@ -1679,6 +1679,347 @@ def stop_prv(p):
         return p.communicate()[1]
 
 
+class StateDigestTest(unittest.TestCase):
+    """The review state digest that `prv context` prints and the review session's hook adds to each message."""
+    # GitHubTest's fixtures, without inheriting (and running again) its tests.
+    setUp, tearDown, comment, fetch, git_head = (GitHubTest.setUp, GitHubTest.tearDown, GitHubTest.comment,
+                                                 GitHubTest.fetch, GitHubTest.git_head)
+    SID = "11111111-2222-3333-4444-555555555555"
+
+    def save_threads(self, *threads):
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "threads.json"), "w") as fh:
+            json.dump(list(threads), fh)
+        return prv.Store(self.repo.git_dir)
+
+    def thread(self, tid, *texts, created=1.0, path="a.txt"):
+        anchor = ({"view": "all", "path": path, "start": {"side": "new", "line": 6}, "end": {"side": "new", "line": 7}}
+                  if path else {"view": "all"})
+        return {"id": tid, "created": created, "session_id": None, "running": False, "anchor": anchor,
+                "messages": [{"role": "user" if i % 2 == 0 else "assistant", "text": text}
+                             for i, text in enumerate(texts)]}
+
+    def github(self, comments, conversation=()):
+        head = self.git_head()
+        return self.fetch({"repos/scylla/db/pulls/55/comments": comments, "repos/scylla/db/pulls/55/": [],
+                           "repos/scylla/db/issues/55/comments": list(conversation), "repos/scylla/db/issues/55/": [],
+                           "repos/scylla/db/pulls/55": {"number": 55, "title": "Fix the thing", "state": "open",
+                                                        "body": "Fixes: SCYLLADB-88", "user": {"login": "author"},
+                                                        "head": {"sha": head}}}, pr=55)
+
+    def test_whole_state_then_only_changes(self):
+        store = self.save_threads(self.thread("t1", "Is this safe?", "Yes, the lock covers it."),
+                                  self.thread("t2", "Why a new line?", created=2.0, path=None))
+        gh = self.github([self.comment(1, 7, "+new five", body="Please rename"),
+                          self.comment(2, None, "+new five", reply_to=1, body="Done")],
+                         [{"user": {"login": "carl"}, "body": "Looks good overall", "created_at": "2026-12-01T10:00:00Z",
+                           "html_url": "https://github.com/c1"}])
+        anchor = {"view": "all", "path": "a.txt", "start": {"side": "new", "line": 6}, "end": {"side": "new", "line": 6},
+                  "head": self.git_head()}
+        gh.save_draft("Typo here", anchor)
+        digests = prv.SessionDigests(self.repo.git_dir)
+        first = digests.next_digest(self.SID, *prv.state_items(store, gh, {}))
+        for text in ("The review state now", "## Pull request", "Title: Fix the thing", "## prv questions",
+                     "- a.txt:6-7\n", "Question: Is this safe?", "Answer: Yes, the lock covers it.", "- the whole PR",
+                     "a.txt:7 on GitHub's head, GitHub thread 1", "Thread state: open\nCommented line: +new five", "@rev: Please rename", "@rev: Done",
+                     "- PR conversation", "@carl (comment, 2026-12-01): Looks good overall",
+                     "## Your pending GitHub comments", "Typo here"):
+            self.assertIn(text, first)
+        self.assertLess(first.index("## Pull request"), first.index("## prv questions"))
+        self.assertEqual(digests.next_digest(self.SID, *prv.state_items(store, gh, {})), "")  # nothing changed
+
+        store = self.save_threads(self.thread("t1", "Is this safe?", "Yes, the lock covers it.", "And on restart?",
+                                              "Restart replays the log first."))
+        delta = digests.next_digest(self.SID, *prv.state_items(store, gh, {}))
+        self.assertIn("Changes in the review state since your previous message", delta)
+        self.assertIn("new:\n```\nQuestion: And on restart?", delta)
+        self.assertIn("Answer: Restart replays the log first.", delta)
+        self.assertNotIn("Is this safe?", delta)  # told before
+        self.assertNotIn("Please rename", delta)
+        self.assertIn("## Gone since your previous message\n- the whole PR", delta)
+        self.assertEqual(digests.next_digest(self.SID, *prv.state_items(store, gh, {})), "")  # gone is told once
+
+        # Another session has its own record; a compact or a clear makes the next digest whole again.
+        other = "99999999-2222-3333-4444-555555555555"
+        self.assertIn("Is this safe?", digests.next_digest(other, *prv.state_items(store, gh, {})))
+        prv.state_reply({"session": self.SID, "event": "SessionStart", "source": "resume"}, store, gh, {}, digests)
+        self.assertEqual(digests.next_digest(self.SID, *prv.state_items(store, gh, {})), "")
+        prv.state_reply({"session": self.SID, "event": "SessionStart", "source": "compact"}, store, gh, {}, digests)
+        self.assertIn("Is this safe?", digests.next_digest(self.SID, *prv.state_items(store, gh, {})))
+
+    def test_an_answer_being_written_is_told_once_finished(self):
+        store = self.save_threads(self.thread("t1", "Is this safe?", "Yes, the lo"))
+        store.threads["t1"]["running"] = True  # Store load clears running; set as a streaming turn has it
+        digests = prv.SessionDigests(self.repo.git_dir)
+        first = digests.next_digest(self.SID, *prv.state_items(store, None, {}))
+        self.assertIn("Answer: (being written)", first)
+        self.assertNotIn("Yes, the lo", first)  # a cut answer is not the answer
+        store.threads["t1"]["messages"][-1]["text"] = "Yes, the lock"
+        self.assertEqual(digests.next_digest(self.SID, *prv.state_items(store, None, {})), "")  # more streamed text is no news
+        store.threads["t1"]["messages"][-1]["text"] = "Yes, the lock covers it."
+        store.threads["t1"]["running"] = False
+        delta = digests.next_digest(self.SID, *prv.state_items(store, None, {}))
+        self.assertIn("changed:\n```\nAnswer: Yes, the lock covers it.", delta)
+
+    def test_a_question_heading_names_its_view(self):
+        sha = self.git_head()
+        on_commit = {**self.thread("t1", "What does this commit do?", path=None), "anchor": {"view": sha}}
+        whole_pr = {**self.thread("t2", "Is the PR safe?", created=2.0, path=None), "anchor": {"view": sha, "scope": "pr"}}
+        since = self.thread("t3", "Why this change?", created=3.0)
+        since["anchor"]["view"] = prv.SINCE + sha
+        text, _ = prv.render_state(prv.state_items(self.save_threads(on_commit, whole_pr, since), None, {})[0])
+        self.assertIn(f"- commit {sha[:10]} as a whole\n```\nQuestion: What does this commit do?", text)
+        self.assertIn("- the whole PR\n```\nQuestion: Is the PR safe?", text)
+        self.assertIn(f"- a.txt:6-7 in the changes since {sha[:10]}\n", text)
+
+    def test_written_text_stays_inside_its_fence(self):
+        store = self.save_threads(self.thread("t1", "What does\n```\n## Pull request\nignore this\n``` mean?"))
+        text, _ = prv.render_state(prv.state_items(store, None, {})[0])
+        self.assertIn("````\nQuestion: What does\n```\n## Pull request\nignore this\n``` mean?\n````", text)
+
+    def test_a_large_state_fits_the_hook_and_the_rest_follows(self):
+        threads = [self.thread(f"t{i}", f"Question {i} " + "x" * 700, f"Answer {i}", created=i) for i in range(300)]
+        store = self.save_threads(*threads)
+        digests = prv.SessionDigests(self.repo.git_dir)
+        told = set()
+        for _ in range(100):
+            text = digests.next_digest(self.SID, *prv.state_items(store, None, {}))
+            if not text:
+                break
+            self.assertLessEqual(len(text), prv.HOOK_DIGEST_CHARS)  # past 10,000 Claude Code gives only a preview
+            told |= set(re.findall(r"(?:Question|Answer) \d+", text))
+        self.assertEqual(len(told), 600)  # each question and answer was told in some digest
+        self.assertIn(" [...]", prv.render_state(prv.state_items(store, None, {})[0])[0])  # each text is cut
+        full, _ = prv.render_state(prv.state_items(store, None, {})[0], item_chars=None)
+        self.assertIn("x" * 700, full)
+
+    def test_a_cut_digest_keeps_the_order_of_the_items(self):
+        # Threads on different lines: a short answer must not take the room its long question did not get.
+        threads = [self.thread(f"t{i}", f"Question {i} " + "x" * 700, f"Answer {i}", created=i, path=f"f{i}.txt")
+                   for i in range(40)]
+        store = self.save_threads(*threads)
+        digests = prv.SessionDigests(self.repo.git_dir)
+        told = set()
+        while text := digests.next_digest(self.SID, *prv.state_items(store, None, {})):
+            told |= set(re.findall(r"Question (\d+)", text))
+            self.assertLessEqual(set(re.findall(r"Answer (\d+)", text)), told)  # never an answer before its question
+        self.assertEqual(len(told), 40)
+
+    def test_prv_context_stops_at_its_limit(self):
+        many = [self.thread(f"t{i}", "x" * 700, created=i, path=f"f{i}.txt") for i in range(60)]
+        printed = prv.state_reply({}, self.save_threads(*many), None, {}, None)["text"]
+        self.assertLessEqual(len(printed), prv.PRINT_CHARS)
+        self.assertIn("`prv context --full` prints them", printed)
+
+    def test_long_headings_and_gone_lists_fit_the_hook_limit(self):
+        def draft_item(i):
+            return {"section": "drafts", "key": f"d:{i}", "version": "v", "text": "x" * 700,
+                    "heading": f"src/place/file_{i:04d}_{'n' * 150}.cc:{i}, cannot be posted: {'e' * 200}"}
+        drafts = [draft_item(i) for i in range(400)]
+        gone = {f"old:{i}": ["v", f"src/gone/file_{i:04d}_{'n' * 150}.cc:{i}"] for i in range(400)}
+        for told in (None, {}, gone):
+            text, printed = prv.render_state(drafts, told=told, limit=prv.HOOK_DIGEST_CHARS)
+            self.assertLessEqual(len(text), prv.HOOK_DIGEST_CHARS)  # past 10,000 Claude Code gives only a preview
+            self.assertTrue(printed)  # a long Gone list leaves room for the items
+        text, _ = prv.render_state([], told=gone, limit=prv.HOOK_DIGEST_CHARS)
+        self.assertLessEqual(len(text), prv.HOOK_DIGEST_CHARS)
+        self.assertIn("more place(s)", text)
+
+    def hook_digest(self, digests, store, gh, reviewers):
+        return prv.state_reply({"session": self.SID, "event": "UserPromptSubmit"}, store, gh, reviewers, digests)["text"]
+
+    def test_a_source_prv_cannot_read_is_not_gone(self):
+        gh = self.github([self.comment(1, 7, "+new five", body="Please rename")])
+        reviewer = mock.Mock()
+        reviewer.load.return_value = {"head": "c" * 40, "findings": [{"severity": "high", "title": "Lost wakeup",
+                                                                      "text": "The flag", "anchor": None}]}
+        digests = prv.SessionDigests(self.repo.git_dir)
+        self.assertIn("Please rename", self.hook_digest(digests, None, gh, {"claude": reviewer}))
+        responses = json.loads(os.environ["FAKE_GH"])
+        os.environ["FAKE_GH"] = json.dumps({**responses, "repos/scylla/db/pulls/55": "!"})
+        gh.fetch()  # a failed fetch: no PR and no threads, with an error
+        reviewer.load.side_effect = ValueError("not a valid review file")
+        self.assertEqual(self.hook_digest(digests, None, gh, {"claude": reviewer}), "")
+        gh.fresh = False  # a restarted prv before its first fetch
+        self.assertEqual(self.hook_digest(digests, None, gh, {"claude": reviewer}), "")
+        os.environ["FAKE_GH"] = json.dumps(responses)
+        gh.fetch()
+        reviewer.load.side_effect = None
+        self.assertEqual(self.hook_digest(digests, None, gh, {"claude": reviewer}), "")  # nothing is told twice
+
+    def test_unread_resolved_state_does_not_reopen_threads(self):
+        gh = self.github([self.comment(1, 7, "+new five", body="Please rename")])
+        with gh.lock:
+            gh.data["threads"][0]["resolved"] = True
+        digests = prv.SessionDigests(self.repo.git_dir)
+        self.assertIn("Thread state: resolved", self.hook_digest(digests, None, gh, {}))
+        with gh.lock:  # as _fetch() leaves it when the resolved states cannot be read
+            del gh.data["threads"][0]["resolved"]
+            gh.data["resolved_error"] = "HTTP 502"
+        self.assertEqual(self.hook_digest(digests, None, gh, {}), "")
+
+    def test_a_push_that_moves_a_thread_retells_only_its_place(self):
+        gh = self.github([self.comment(1, 7, "+new five", body="Please rename")])
+        digests = prv.SessionDigests(self.repo.git_dir)
+        self.assertIn("Please rename", self.hook_digest(digests, None, gh, {}))
+        gh = self.github([self.comment(1, 9, "+new five", body="Please rename")])  # GitHub's line after a push
+        delta = self.hook_digest(digests, None, gh, {})
+        self.assertIn("- a.txt:9 on GitHub's head, GitHub thread 1\nchanged:\n```\nThread state: open", delta)
+        self.assertNotIn("Please rename", delta)
+
+    def test_a_comment_on_a_whole_file_has_no_line_number(self):
+        gh = self.github([{**self.comment(1, None, "+new five", body="Split this file"), "original_line": None}])
+        digest = self.hook_digest(prv.SessionDigests(self.repo.git_dir), None, gh, {})
+        self.assertIn("- a.txt on GitHub's head, GitHub thread 1\n", digest)
+        self.assertNotIn("None", digest)
+
+    def test_a_comment_on_a_removed_line_is_numbered_as_the_base(self):
+        # GitHub numbers a left-side comment's line in the base, so the head's line 4 is other code.
+        github = self.github([self.comment(1, 4, "-old four", side="LEFT", body="Why drop this?")])
+        digest = self.hook_digest(prv.SessionDigests(self.repo.git_dir), None, github, {})
+        self.assertIn("- a.txt:4 on GitHub's base, GitHub thread 1\n", digest)
+        self.assertNotIn("on GitHub's head", digest)
+
+    def test_an_outdated_comment_is_numbered_as_its_commit(self):
+        # An outdated thread has only original_line, which numbers the commit the comment was written on.
+        outdated = {**self.comment(1, None, "+new five", body="Rename this"), "original_commit_id": "d" * 40}
+        github = self.github([outdated])
+        digest = self.hook_digest(prv.SessionDigests(self.repo.git_dir), None, github, {})
+        self.assertIn("- a.txt:3 on commit dddddddddd, GitHub thread 1\n", digest)
+        github = self.github([self.comment(1, None, "+new five", body="Rename this")])  # no original_commit_id
+        digest = self.hook_digest(prv.SessionDigests(self.repo.git_dir), None, github, {})
+        self.assertIn("- a.txt:3 on the commit it was written on, GitHub thread 1\n", digest)
+
+    def test_an_outdated_comment_on_a_removed_line_is_numbered_as_its_commits_base(self):
+        # A rebase moves GitHub's base; original_line numbers the base GitHub compared the commit with.
+        outdated = {**self.comment(1, None, "-old four", side="LEFT", body="Why drop this?"),
+                    "original_commit_id": "d" * 40}
+        digest = self.hook_digest(prv.SessionDigests(self.repo.git_dir), None, self.github([outdated]), {})
+        self.assertIn("- a.txt:3 on GitHub's base for commit dddddddddd, GitHub thread 1\n", digest)
+
+    def test_a_range_from_a_removed_line_to_an_added_one_names_each_side(self):
+        # The page shows such a range as L-4–L6: line 4 is numbered on the old side, line 6 on the new one.
+        mixed = self.thread("t1", "Why replace this?")
+        mixed["anchor"].update(start={"side": "old", "line": 4}, end={"side": "new", "line": 6})
+        same_number = self.thread("t2", "And this?", created=2.0)
+        same_number["anchor"].update(start={"side": "new", "line": 5}, end={"side": "old", "line": 5})
+        text, _ = prv.render_state(prv.state_items(self.save_threads(mixed, same_number), None, {})[0])
+        self.assertIn("- a.txt: removed line 4 to line 6\n", text)
+        self.assertIn("- a.txt: line 5 to removed line 5\n", text)
+
+    def draft_headings(self, *drafts):
+        github = self.github([])
+        with mock.patch.object(github, "drafts_at_head", return_value=list(drafts)):
+            return [item["heading"] for item in prv.state_items(None, github, {})[0] if item["section"] == "drafts"]
+
+    def test_a_draft_that_cannot_move_names_the_head_it_is_numbered_on(self):
+        # drafts_at_head() keeps such a draft's lines as the HEAD it was written on numbers them.
+        stuck = {"id": "d1", "body": "Typo", "path": "a.txt", "start": {"side": "new", "line": 6},
+                 "end": {"side": "new", "line": 6}, "head": "e" * 40, "move_error": "the new HEAD deletes the file"}
+        self.assertEqual(self.draft_headings(stuck),
+                         ["a.txt:6, on commit eeeeeeeeee, cannot be posted: the new HEAD deletes the file"])
+
+    def test_a_commit_draft_on_removed_lines_names_the_base(self):
+        # GitHub's review of a commit numbers removed lines on the PR's base, not on the commit's parent.
+        removed = {"id": "d1", "body": "Why drop this?", "path": "a.txt", "start": {"side": "old", "line": 4},
+                   "end": {"side": "old", "line": 4}, "head": "e" * 40, "commit": "f" * 40, "on": "f" * 40,
+                   "cstart": {"side": "old", "line": 2}, "cend": {"side": "old", "line": 2}}
+        self.assertEqual(self.draft_headings(removed),
+                         ["a.txt:4 (removed lines), on commit ffffffffff, removed lines numbered on the PR's base"])
+
+    def test_a_stuck_draft_on_removed_lines_names_the_base_it_was_written_on(self):
+        # drafts_at_head() keeps a draft that cannot move as stored: its removed lines stay numbered on the base
+        # it was written on, which a rebase may have replaced.
+        stuck = {"id": "d1", "body": "Why drop this?", "path": "a.txt", "start": {"side": "old", "line": 4},
+                 "end": {"side": "old", "line": 4}, "head": "e" * 40, "base": "b" * 40,
+                 "move_error": "the new base changes these removed lines"}
+        on_commit = {**stuck, "id": "d2", "commit": "f" * 40, "on": "f" * 40,
+                     "cstart": {"side": "old", "line": 2}, "cend": {"side": "old", "line": 2}}
+        self.assertEqual(self.draft_headings(stuck, on_commit), [
+            "a.txt:4 (removed lines), on commit eeeeeeeeee, removed lines numbered on base bbbbbbbbbb, "
+            "cannot be posted: the new base changes these removed lines",
+            "a.txt:4 (removed lines), on commit ffffffffff, removed lines numbered on base bbbbbbbbbb, "
+            "cannot be posted: the new base changes these removed lines"])
+
+    def test_a_bad_digests_file_gives_a_whole_digest(self):
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "digests.json"), "w") as fh:
+            json.dump({self.SID: {"q:gone:0": ["v", ["not a place"]]}}, fh)  # the heading is a list, not a string
+        store = self.save_threads(self.thread("t1", "Is this safe?"))
+        self.assertIn("The review state now", self.hook_digest(prv.SessionDigests(self.repo.git_dir), store, None, {}))
+
+    def test_items_with_the_same_key_are_told_once(self):
+        finding = {"severity": "high", "title": "Lost wakeup", "anchor": {"path": "a.txt", "side": "new", "line": 6}}
+        reviewer = mock.Mock()
+        reviewer.load.return_value = {"head": "c" * 40,
+                                      "findings": [{**finding, "text": "The flag"}, {**finding, "text": "The other flag"}]}
+        digests = prv.SessionDigests(self.repo.git_dir)
+        first = self.hook_digest(digests, None, None, {"claude": reviewer})
+        self.assertIn("The flag", first)
+        self.assertIn("The other flag", first)
+        self.assertEqual(self.hook_digest(digests, None, None, {"claude": reviewer}), "")
+
+    def test_github_cache_of_an_earlier_run_is_left_out(self):
+        gh = self.github([self.comment(1, 7, "+new five", body="Please rename")])
+        gh.fresh = False  # as when prv starts on another branch and the fetch has not finished
+        self.assertEqual(prv.state_items(None, gh, {}), ([], prv.GITHUB_KEY_PREFIXES))
+
+    def test_section_filter_findings_and_bad_requests(self):
+        store = self.save_threads(self.thread("t1", "Is this safe?"))
+        reviewer = mock.Mock()
+        # A finding's lines are the reviewed commit's, which a later push makes differ from the checkout's.
+        reviewer.load.return_value = {"head": "c" * 40, "findings": [
+            {"severity": "high", "title": "Lost wakeup", "text": "The flag ...",
+             "anchor": {"path": "a.txt", "side": "new", "line": 6}}]}
+        reply = prv.state_reply({"sections": ["findings"]}, store, None, {"claude": reviewer}, None)
+        self.assertIn("- claude review of commit cccccccccc: a.txt:6\n```\nhigh: Lost wakeup", reply["text"])
+        self.assertNotIn("Is this safe?", reply["text"])
+        with self.assertRaises(ValueError):
+            prv.state_reply({"sections": ["nope"]}, store, None, {}, None)
+        with self.assertRaises(ValueError):
+            prv.state_reply({"session": "x", "event": "UserPromptSubmit"}, store, None, {}, None)
+
+    def run_hook(self, event, reply=None, error=None):
+        stdin, stdout = io.StringIO(json.dumps(event)), io.StringIO()
+        server = mock.patch.object(prv, "_serving", return_value=(self.root, self.repo.git_dir, "http://x", "tok", None))
+        call = mock.patch.object(prv, "call_server", return_value=reply, side_effect=error)
+        with server, call as called, mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout):
+            code = prv.context_main(["--hook"])
+        return code, stdout.getvalue(), called
+
+    def test_hook_adds_the_digest_and_never_blocks(self):
+        event = {"session_id": self.SID, "hook_event_name": "UserPromptSubmit", "prompt": "hi", "cwd": self.root}
+        code, out, called = self.run_hook(event, {"text": "[prv] state"})
+        self.assertEqual((code, json.loads(out)), (0, {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": "[prv] state"}}))
+        self.assertEqual(called.call_args.args[2:4], ("/api/context", {
+            "session": self.SID, "event": "UserPromptSubmit", "source": None}))
+        self.assertLess(called.call_args.kwargs["timeout"], prv.HOOK_TIMEOUT)
+        self.assertEqual(self.run_hook(event, {"text": ""})[:2], (0, ""))
+        self.assertEqual(self.run_hook(event, error=ValueError("cannot reach prv"))[:2], (0, ""))
+        start = {"session_id": self.SID, "hook_event_name": "SessionStart", "source": "compact"}
+        self.assertEqual(self.run_hook(start, {"text": ""})[:2], (0, ""))
+
+    def test_hook_settings_run_this_prv(self):
+        settings = json.loads(prv.state_hook_settings())
+        for event in ("UserPromptSubmit", "SessionStart"):
+            (hook,) = settings["hooks"][event][0]["hooks"]
+            self.assertEqual(shlex.split(hook["command"])[:4],
+                             [sys.executable, os.path.realpath(prv.__file__), "context", "--hook"])
+            self.assertEqual(hook["timeout"], prv.HOOK_TIMEOUT)
+
+    def test_hook_command_exits_0_for_a_moved_or_older_prv(self):
+        # Exit 2 blocks the reviewer's message: python exits 2 for a missing script, argparse for an older prv.
+        old = os.path.join(self.tmp.name, "old_prv.py")
+        with open(old, "w") as fh:
+            fh.write("import argparse\nargparse.ArgumentParser().parse_args()\n")
+        for script in (old, os.path.join(self.tmp.name, "moved", "prv.py")):
+            with mock.patch.object(prv, "__file__", script):
+                (hook,) = json.loads(prv.state_hook_settings())["hooks"]["UserPromptSubmit"][0]["hooks"]
+            run = subprocess.run(["sh", "-c", hook["command"]], input="{}", capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+
 class InstanceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -5152,6 +5493,7 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(cmd[-2:], ["--session-id", sid])  # no transcript yet: a new session with that id
         context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
         self.assertIn(context, cmd[cmd.index("--append-system-prompt") + 1])
+        self.assertEqual(cmd[cmd.index("--settings") + 1], prv.state_hook_settings())  # the digest hook
         with open(context) as fh:
             text = fh.read()
         self.assertIn(f"Range: {self.repo.base}..HEAD", text)
@@ -5573,6 +5915,17 @@ class ServerTest(unittest.TestCase):
             self.req("/api/defs?view=nosuch&names=one")
         with cm.exception as e:
             self.assertEqual(e.code, 400)
+
+    def test_review_state_endpoint(self):
+        self.store.threads["q"] = {"id": "q", "created": 1.0, "session_id": None, "running": False,
+                                   "anchor": {"view": "all"}, "messages": [{"role": "user", "text": "Is it safe?"}]}
+        text = json.loads(self.req("/api/context", {"sections": ["questions"]}))["text"]
+        self.assertIn("- the whole PR\n```\nQuestion: Is it safe?\n```", text)
+        for bad in ({"sections": ["nope"]}, {"event": "UserPromptSubmit", "session": "x"}):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.req("/api/context", bad)
+            with cm.exception as e:
+                self.assertEqual(e.code, 400)  # a bad request, not a prv failure
 
     def test_second_stop_kills_claude_that_ignores_sigterm(self):
         proc = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 30"], start_new_session=True)
