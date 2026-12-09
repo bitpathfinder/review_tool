@@ -225,6 +225,11 @@ they read the working tree.
 
 **Changes since…** in the side panel lists earlier tips of the branch:
 
+- **Your last review**: the commit of the `gh` user's newest review of the PR, submitted from prv or
+  from GitHub. A review that only replies in threads does not count. When the checkout lacks that
+  commit, for example after a force push, prv fetches it from GitHub by its sha and keeps it at
+  `refs/prv/last-review`; Refresh in the GitHub card retries a failed fetch. A review of HEAD is listed
+  but not offered, since nothing changed after it;
 - the PR head GitHub reported, when this checkout has it and HEAD is not behind it;
 - `<branch>-old-*` branches, where `prv new_review` keeps the tip of a rewritten PR;
 - reflog entries of the branch that an amend, a rebase, a reset or a fast-forward replaced.

@@ -16,6 +16,7 @@ import argparse
 import base64
 import concurrent.futures
 import contextlib
+import datetime
 import errno
 import fcntl
 import functools
@@ -68,6 +69,7 @@ SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 SINCE = "since:"  # view prefix: the changes since an earlier tip of the branch
 PULLING = "a pull is moving the working tree; try again when it ends"
 MAX_TIPS = 20
+LAST_REVIEW_REF = "refs/prv/last-review"  # keeps the gh user's last reviewed commit after a force push drops it
 RANGE_DIFF_TIMEOUT = 120  # seconds; a pair of ranges near MAX_COMMITS each can run far longer
 MAX_RANGE_DIFF = 400_000  # chars of range-diff patches; a rewrite of a large PR can produce megabytes
 NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,199}\Z")  # a name to look up with ctags
@@ -697,12 +699,16 @@ class Repo:
             pos += size + 1
         return res, left
 
-    def since_tips(self, github_head=None):
-        """Earlier tips to compare with: GitHub's head, `<branch>-old-*` branches (new_review keeps
-        a rewritten PR's tip there) and the branch's reflog. Newest first per source; at most MAX_TIPS."""
+    def since_tips(self, github_head=None, review=None):
+        """Earlier tips to compare with: the commit of the gh user's last review (GitHub.my_review()), GitHub's
+        head, `<branch>-old-*` branches (new_review keeps a rewritten PR's tip there) and the branch's reflog.
+        Newest first per source; at most MAX_TIPS."""
         head = self.head_sha()
         branch = git(self.root, "branch", "--show-current", check=False).strip() if self.head_is_worktree() else ""
         cands = []  # (sha, label, source, unix time or None)
+        if review:
+            state = {"approved": ", approved", "changes_requested": ", changes requested"}.get(review["state"], "")
+            cands.append((review["commit"], "Your last review" + state, "review", unix_time(review["submitted"])))
         if github_head:
             cands.append((github_head, "GitHub head", "github", None))
         if branch:
@@ -733,16 +739,24 @@ class Repo:
         for sha, label, source, t in cands:
             if len(tips) >= MAX_TIPS:
                 break
+            if source == "review" and sha == head:  # listed, so the reviewer sees why there is nothing to compare
+                tips.append({"sha": sha, "short": sha[:10], "label": label, "source": source, "time": t,
+                             "off": "HEAD itself, nothing changed since"})
+                continue
             if sha in seen:
                 continue
             seen.add(sha)
-            if source == "github":
+            if source in ("github", "review"):
                 # Listed but not offered: "changes since" a newer tip would show the author's new work removed.
                 # A force-push that HEAD lacks diverges from it; the committer dates tell which side is newer.
                 when = lambda c: int(git(self.root, "log", "-1", "--format=%ct", c).strip())
+                error = review.get("error") if source == "review" else None
+                missing = f"not fetched: {error}" if error else "not fetched"
                 # An ancestor of HEAD is older whatever its date says (a rebase can keep committer dates).
-                off = ("not fetched" if git(self.root, "cat-file", "-t", sha, check=False).strip() != "commit"
+                off = (missing if git(self.root, "cat-file", "-t", sha, check=False).strip() != "commit"
                        else None if self._is_ancestor(sha, head)
+                       # HEAD is the PR head, so the author dropped or replaced the reviewed commits: show them removed.
+                       else None if source == "review" and head == github_head
                        else "newer than HEAD; update the checkout"
                        if self._is_ancestor(head, sha) or when(sha) > when(head) else None)
                 if off:
@@ -4090,7 +4104,8 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                         return self._json({"defs": repo.definitions_many(q.get("view", ["all"])[0], names)})
                     return self._json(repo.definitions(q.get("view", ["all"])[0], q.get("name", [""])[0]))
                 if u.path == "/api/since":
-                    return self._json({"tips": repo.since_tips(github.head_sha() if github else None)})
+                    return self._json({"tips": repo.since_tips(github.head_sha() if github else None,
+                                                             github.my_review() if github else None)})
                 if u.path == "/api/threads":
                     return self._json(store.snapshot())
                 if u.path == "/api/batch":
@@ -4263,7 +4278,7 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
             if u.path == "/api/github/refresh":
                 if github is None:
                     return self._json({"error": "GitHub is off (--no-github, or no gh CLI)"}, 400)
-                github.start()
+                github.start(retry=True)
                 return self._json({"started": True})
             if u.path == "/api/explain/stop":
                 return self._json({"stopped": explainer.stop()})
@@ -4589,6 +4604,14 @@ def place_on_diff(t, files, since=False, near=False):
     return {"path": t["path"], **best[1]} if best else None
 
 
+def unix_time(timestamp):
+    """Unix time of a GitHub timestamp such as 2026-12-08T10:00:00Z, or None when timestamp is not one."""
+    try:
+        return int(datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp())
+    except (AttributeError, ValueError):
+        return None
+
+
 def check_gh_data(d):
     """Validate github.json: the fields for_view() and the page read without a guard."""
     def strs(x, keys):
@@ -4597,6 +4620,7 @@ def check_gh_data(d):
     def line(v):
         return v is None or type(v) is int
     pr = d.get("pr") if isinstance(d, dict) else None
+    review = d.get("my_review") if isinstance(d, dict) else None
     ok = (isinstance(d, dict) and isinstance(d.get("jira", []), list)
           and all(isinstance(k, str) for k in d.get("jira", []))
           and (pr is None or (strs(pr, ("title", "url", "state", "user", "head", "body"))
@@ -4606,7 +4630,10 @@ def check_gh_data(d):
                   and isinstance(t.get("comments"), list) and (t.get("id") is None or type(t["id"]) is int)
                   and all(strs(c, ("user", "body", "created", "url")) for c in t["comments"])
                   for t in d.get("threads", []))
-          and all(strs(c, ("user", "body", "created", "url", "kind")) for c in d.get("conversation", [])))
+          and all(strs(c, ("user", "body", "created", "url", "kind")) for c in d.get("conversation", []))
+          and (review is None or (strs(review, ("commit", "submitted", "state"))
+                                  and re.fullmatch(r"[0-9a-f]{40}", review["commit"])
+                                  and isinstance(review.get("error", ""), str))))
     if not ok:
         raise ValueError("not a valid github.json")
 
@@ -4816,6 +4843,7 @@ class GitHub:
         # Set by Changes.pull() while HEAD and the base move: a draft renumbered between the two
         # moves numbers its removed lines on the old base.
         self.pulling = threading.Event()
+        self._pin_failed = {}  # _pin_review(): sha -> why pinning it failed in this run
         self._at_head = {}  # drafts_at_head() cache: (draft id, head, base) -> anchor fields or {"move_error": reason}
         try:
             with open(self.dpath) as fh:
@@ -5194,12 +5222,16 @@ class GitHub:
                              "state": "merged" if pr.get("merged_at") else pr.get("state") or "",
                              "draft": bool(pr.get("draft")), "user": (pr.get("user") or {}).get("login", ""),
                              "head": (pr.get("head") or {}).get("sha", ""), "body": body}
+                line_comments = self._api(f"repos/{o}/{r}/pulls/{n}/comments?per_page=100", paginate=True)
                 cs = [{"id": c["id"], "reply_to": c.get("in_reply_to_id"), "path": c.get("path") or "",
                        "side": c.get("side") or "RIGHT", "line": c.get("line"), "original_line": c.get("original_line"),
                        "original_commit": c.get("original_commit_id") or "",
                        "hunk": c.get("diff_hunk") or "", "user": (c.get("user") or {}).get("login", ""),
                        "body": c.get("body") or "", "created": c.get("created_at") or "", "url": c.get("html_url") or ""}
-                      for c in self._api(f"repos/{o}/{r}/pulls/{n}/comments?per_page=100", paginate=True)]
+                      for c in line_comments]
+                # Reviews that start a thread; a review holding only replies is not a review of its commit.
+                started = {comment.get("pull_request_review_id") for comment in line_comments
+                           if comment.get("in_reply_to_id") is None}
                 out["threads"] = gh_threads(cs)
                 try:
                     resolved = gh_resolved(self.gh, repo.root, o, r, n)
@@ -5210,11 +5242,13 @@ class GitHub:
                 conv = [{"user": (c.get("user") or {}).get("login", ""), "body": c.get("body") or "",
                          "created": c.get("created_at") or "", "url": c.get("html_url") or "", "kind": "comment"}
                         for c in self._api(f"repos/{o}/{r}/issues/{n}/comments?per_page=100", paginate=True)]
+                reviews = self._api(f"repos/{o}/{r}/pulls/{n}/reviews?per_page=100", paginate=True)
                 conv += [{"user": (v.get("user") or {}).get("login", ""), "body": v.get("body") or "",
                           "created": v.get("submitted_at") or "", "url": v.get("html_url") or "",
                           "kind": (v.get("state") or "").lower()}
-                         for v in self._api(f"repos/{o}/{r}/pulls/{n}/reviews?per_page=100", paginate=True)
-                         if (v.get("body") or "").strip()]
+                         for v in reviews if (v.get("body") or "").strip()]
+                out["my_review"] = self._pick_and_pin_my_review(reviews, started, out["pr"]["head"],
+                                                   "upstream" if gh_remote(repo.root, "upstream") else "origin")
                 out["conversation"] = sorted(conv, key=lambda c: c["created"])
         except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, GitError) as e:
             out["error"] = str(e) or type(e).__name__  # AttributeError: a JSON reply that is not an object
@@ -5232,9 +5266,12 @@ class GitHub:
             pass  # the cache only saves a fetch on the next start
         return out
 
-    def start(self):
+    def start(self, retry=False):
+        """retry: fetch again the review commits that failed to fetch earlier in this run (the Refresh button)."""
         # Claimed before returning, so the page's next /api/github already says fetching and polls.
         if self._claim():
+            if retry:
+                self._pin_failed.clear()  # no fetch thread reads it while the claim is held
             threading.Thread(target=self._fetch_claimed, daemon=True).start()
 
     def review_context(self):
@@ -5285,6 +5322,68 @@ class GitHub:
             if commit:  # most threads are on other commits' lines; the GitHub card lists them in "All changes"
                 out["threads"] = [t for t in out["threads"] if t["anchor"]]
         return out
+
+    def _pick_and_pin_my_review(self, reviews, started, head, remote):
+        """{"commit", "submitted", "state"} of the gh user's newest submitted review, or None; "error" says why its
+        commit is not pinned at LAST_REVIEW_REF. started: ids of the reviews that start a thread. A review of only replies
+        does not count: GitHub records the PR head at reply time as its commit, though the reviewer read nothing new."""
+        try:
+            login = self.read_login() if reviews else None
+        except (OSError, ValueError, AttributeError):
+            return None  # no "Your last review" tip until a later fetch reads the login
+        mine = [posted for posted in reviews
+                if (posted.get("user") or {}).get("login") == login and posted.get("state") != "PENDING"
+                and isinstance(posted.get("commit_id"), str) and re.fullmatch(r"[0-9a-f]{40}", posted["commit_id"])
+                and isinstance(posted.get("submitted_at"), str)
+                and (posted.get("state") != "COMMENTED" or (posted.get("body") or "").strip()
+                     or (posted.get("id") is not None and posted["id"] in started))]
+        if not login or not mine:
+            return None
+        last = None
+        for posted in sorted(mine, key=lambda posted: posted["submitted_at"]):  # ISO 8601 in UTC sorts as text
+            # submit() posts the comments on older commits after the head's review: they must not move the tip back.
+            # A review of the PR's head does, as when the author dropped the top commits.
+            if (last and posted["commit_id"] not in (last["commit_id"], head)
+                    and self._is_older(posted["commit_id"], last["commit_id"], remote)):
+                continue
+            last = posted
+        review = {"commit": last["commit_id"], "submitted": last["submitted_at"], "state": str(last.get("state")).lower()}
+        error = self._pin_review(review["commit"], remote)
+        return {**review, "error": error} if error else review
+
+    def _is_older(self, commit, newer, remote):
+        """Whether commit is an ancestor of newer. GitHub tells when the checkout lacks either, as after a force push."""
+        code = subprocess.run(["git", "merge-base", "--is-ancestor", commit, newer], cwd=self.repo.root,
+                              capture_output=True).returncode
+        if code in (0, 1):
+            return code == 0
+        try:  # compare/A...B says "behind" when B is an ancestor of A
+            owner, name = gh_remote(self.repo.root, remote)
+            return self._api(f"repos/{owner}/{name}/compare/{newer}...{commit}?per_page=1").get("status") == "behind"
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False  # unknown: the later review counts, as a review of an unrelated commit does
+
+    def _pin_review(self, sha, remote):
+        """Fetches commit sha when the checkout lacks it (GitHub serves a force-pushed commit by its sha) and
+        points LAST_REVIEW_REF at it, so gc keeps it. Returns None, or why the commit is not here."""
+        root = self.repo.root
+        try:
+            if git(root, "cat-file", "-t", sha, check=False).strip() != "commit":
+                if sha in self._pin_failed:  # only Refresh retries; the fetch after a submit, push or pull reuses the failure
+                    return self._pin_failed[sha]
+                # No submodules: a Pull may be updating them at the same time, and the tip needs none.
+                git_net(root, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", remote, sha,
+                        timeout=120, hint="")
+            git(root, "update-ref", LAST_REVIEW_REF, sha)
+        except (ChangeError, GitError) as e:
+            self._pin_failed[sha] = str(e)[-300:]
+            return self._pin_failed[sha]
+        return None
+
+    def my_review(self):
+        """The gh user's last review as this run fetched it, or None. The cache may be an earlier run's, on another branch."""
+        with self.lock:
+            return self.data.get("my_review") if self.fresh else None
 
     def head_sha(self):
         """The PR head GitHub reported to this run, or None. The cache may be an earlier run's,
@@ -8071,8 +8170,11 @@ async function loadGitHub(){
   let g;
   try { g = await api('/api/github?view=' + encodeURIComponent(v)); } catch(e){ g = {error: e.message, pr: S.gh?.pr, jira: S.gh?.jira, drafts: S.gh?.drafts}; }
   if (S.seq !== seq) return;
+  const ended = S.gh?.fetching && !g.fetching;
   S.gh = g;
   renderGitHub();
+  // The fetch may have read a new PR head or review, or pinned the reviewed commit: an open tips list reads them.
+  if (ended && S.tips) { S.tips = null; toggleTips(); }
   if (g.fetching && !S.ghtimer) S.ghtimer = setTimeout(() => { S.ghtimer = null; loadGitHub(); }, 2000);
 }
 const ext = url => `href="${esc(url)}" target="_blank" rel="noopener noreferrer"`;

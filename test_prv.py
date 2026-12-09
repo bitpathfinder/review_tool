@@ -1420,6 +1420,71 @@ class GitHubTest(unittest.TestCase):
         self.assertEqual((draft["head"], draft["start"], draft["end"], draft.get("move_error")),
                          (new_head, {"side": "old", "line": 8}, {"side": "new", "line": 9}, None))
 
+    def test_last_review_is_the_gh_users_newest_and_its_commit_is_pinned(self):
+        head = self.git_head()
+        base = self.repo.base
+        newer = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", "HEAD^{tree}",
+                                "-p", "HEAD", "-m", "pushed after the review"], cwd=self.root, check=True,
+                               capture_output=True, text=True).stdout.strip()
+        review = lambda user, commit, when, state="COMMENTED", review_id=None: {
+            "id": review_id, "user": {"login": user}, "commit_id": commit, "submitted_at": when, "state": state, "body": ""}
+        reviews = [review("me", base, "2026-12-01T10:00:00Z", "APPROVED"),
+                   review("me", head, "2026-12-02T10:00:00Z", review_id=7),  # starts a thread
+                   review("me", base, "2026-12-02T10:00:03Z", review_id=8),  # submit()'s review of an older commit
+                   review("me", newer, "2026-12-03T10:00:00Z", review_id=9),  # a bare reply after a push
+                   review("rev", newer, "2026-12-04T10:00:00Z", "APPROVED"),
+                   {**review("me", newer, None), "state": "PENDING"}]
+        comments = [{**self.comment(1, 7, "+new five"), "pull_request_review_id": 7},
+                    {**self.comment(2, 7, "+new five"), "pull_request_review_id": 8},
+                    {**self.comment(3, None, "+new five", reply_to=1), "pull_request_review_id": 9}]
+        # FAKE_GH answers the first matching prefix: "pulls/55/" takes the other pulls/55/ lists,
+        # so "pulls/55" answers only the PR.
+        responses = lambda reviews: {"user": {"login": "me"}, "repos/scylla/db/pulls/55/reviews": reviews,
+                                     "repos/scylla/db/pulls/55/comments": comments,
+                                     "repos/scylla/db/pulls/55/": [], "repos/scylla/db/issues/55/": [],
+                                     "repos/scylla/db/pulls/55": {"number": 55, "title": "T", "state": "open",
+                                                                  "user": {"login": "me"}, "head": {"sha": head}}}
+        with mock.patch.object(prv, "git_net", side_effect=prv.ChangeError("no network in tests")) as git_net:
+            gh = self.fetch(responses(reviews), pr=55)
+        self.assertEqual(git_net.call_count, 0)
+        self.assertEqual(gh.my_review(), {"commit": head, "submitted": "2026-12-02T10:00:00Z", "state": "commented"})
+        self.assertEqual(prv.git(self.root, "rev-parse", prv.LAST_REVIEW_REF).strip(), head)
+        cached = prv.GitHub(self.repo, self.gh)
+        self.assertEqual(cached.data["my_review"]["commit"], head)  # a new GitHub loads github.json, so my_review passes check_gh_data()
+        self.assertIsNone(cached.my_review())  # an earlier run's, maybe of another PR
+        # A commit a force push dropped: fetched from upstream once; a failure is reported, and only Refresh retries.
+        gone = "e" * 40
+        os.environ["FAKE_GH"] = json.dumps(responses(reviews + [review("me", gone, "2026-12-05T10:00:00Z", "APPROVED")]))
+        with mock.patch.object(prv, "git_net", side_effect=prv.ChangeError("no such commit")) as git_net:
+            gh.fetch()
+            gh.fetch()
+            self.assertEqual(git_net.call_count, 1)
+            gh.start(retry=True)
+            deadline = time.time() + 30
+            while gh.fetching and time.time() < deadline:
+                time.sleep(0.05)
+        self.assertEqual(git_net.call_count, 2)
+        self.assertEqual(git_net.call_args.args[1:6],
+                         ("fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "upstream"))
+        self.assertEqual((gh.my_review()["commit"], gh.my_review()["error"]), (gone, "no such commit"))
+        self.assertEqual(prv.git(self.root, "rev-parse", prv.LAST_REVIEW_REF).strip(), head)
+        # A force push dropped both the reviewed head and the older commit submit() commented on: GitHub tells their order.
+        dropped_head, dropped_older = "d" * 40, "c" * 40
+        dropped = [review("me", dropped_head, "2026-12-05T10:00:00Z", "APPROVED"),
+                   review("me", dropped_older, "2026-12-05T10:00:03Z", review_id=10)]
+        older_comment = {**self.comment(4, 7, "+new five"), "pull_request_review_id": 10}
+        with mock.patch.object(prv, "git_net", side_effect=prv.ChangeError("no such commit")) as git_net:
+            gh = self.fetch({f"repos/scylla/db/compare/{dropped_head}...{dropped_older}": {"status": "behind"},
+                             **responses(dropped), "repos/scylla/db/pulls/55/comments": comments + [older_comment]}, pr=55)
+        self.assertEqual(gh.my_review()["commit"], dropped_head)
+        self.assertEqual(git_net.call_args.args[6], dropped_head)
+        # The author dropped the reviewed top commit: a review of the PR's head, an ancestor, moves the tip back.
+        again = [review("me", newer, "2026-12-06T10:00:00Z", "APPROVED"), review("me", head, "2026-12-07T10:00:00Z", "APPROVED")]
+        self.assertEqual(self.fetch(responses(again), pr=55).my_review()["commit"], head)
+        # No review by the gh user: no tip.
+        self.assertIsNone(self.fetch(responses([review("rev", head, "2026-12-05T10:00:00Z", "APPROVED")]),
+                                     pr=55).my_review())
+
     def test_review_refused_unless_head_is_the_prs(self):
         gh = self.review_pr("b" * 40, **{"POST repos/scylla/db/pulls/55/reviews": "!",
                                          "POST repos/scylla/db/pulls/55/comments/1/replies": "!"})
@@ -1579,6 +1644,12 @@ class GitHubTest(unittest.TestCase):
             with open(os.path.join(self.repo.git_dir, "prv", "github.json"), "w") as fh:
                 fh.write(bad)
             self.assertIsNone(prv.GitHub(self.repo, self.gh).for_view("all")["pr"])
+        sha = "a" * 40
+        for bad in ({"commit": "HEAD", "submitted": "", "state": ""}, {"commit": sha, "submitted": None, "state": ""},
+                    {"commit": sha, "submitted": "", "state": "", "error": 1}, [sha]):
+            with open(os.path.join(self.repo.git_dir, "prv", "github.json"), "w") as fh:
+                json.dump({"my_review": bad}, fh)
+            self.assertEqual(prv.GitHub(self.repo, self.gh).data, {})
 
 
 def start_prv(cwd, *args):
@@ -3634,6 +3705,35 @@ class SinceTest(unittest.TestCase):
         fixed = prv.Repo(self.root, master, head, "master")
         self.assertEqual(fixed.since_tips(), [])
 
+    def test_last_review_tip_comes_first(self):
+        head = self.sha("HEAD")
+        review = {"commit": self.old, "submitted": "2026-12-01T10:00:00Z", "state": "approved"}
+        tip = self.repo.since_tips(github_head=self.old, review=review)[0]
+        self.assertEqual((tip["sha"], tip["source"], tip["label"], tip["time"], tip.get("off")),
+                         (self.old, "review", "Your last review, approved", 1796119200, None))
+        self.assertNotIn("github", [tip["source"] for tip in self.repo.since_tips(github_head=self.old, review=review)])
+        # Reviewed at HEAD: listed with the reason, not offered.
+        tip = self.repo.since_tips(review={**review, "commit": head, "state": "commented"})[0]
+        self.assertEqual((tip["label"], tip["off"]), ("Your last review", "HEAD itself, nothing changed since"))
+        tip = self.repo.since_tips(review={**review, "commit": "f" * 40, "error": "HTTP 404"})[0]
+        self.assertEqual(tip["off"], "not fetched: HTTP 404")
+
+    def test_last_review_of_a_dropped_top_commit(self):
+        head = self.sha("HEAD")
+        self.edit("a", "five", "FIVE")
+        self.git("commit", "-qam", "pr: dropped by the author")
+        dropped = self.sha("HEAD")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        review = {"commit": dropped, "submitted": "2026-12-01T10:00:00Z", "state": "approved"}
+        # HEAD is the PR head: offered, and the view shows the dropped commit's change removed.
+        tip = self.repo.since_tips(github_head=head, review=review)[0]
+        self.assertEqual((tip["sha"], tip.get("off")), (dropped, None))
+        files = self.repo.diff(prv.SINCE + dropped)["files"]
+        self.assertEqual([(changed["new_path"], changed["add"], changed["del"]) for changed in files], [("a", 1, 1)])
+        # GitHub's head is not HEAD: the checkout may be behind the review.
+        tip = self.repo.since_tips(review=review)[0]
+        self.assertEqual(tip["off"], "newer than HEAD; update the checkout")
+
     def test_tip_with_a_unit_separator_in_its_subject(self):
         # %gs is the last field of a 0x1f-separated reflog row; a 0x1f in it must not drop the row.
         self.git("commit", "-q", "--allow-empty", "-m", "x\x1fy")
@@ -4061,6 +4161,25 @@ class NavTest(unittest.TestCase):
         self.assertEqual(nav.post({}), (1, False))
         nav.polled = time.monotonic() - 10  # a page that stopped polling: closed
         self.assertEqual(nav.post({}), (2, False))
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class LoadGitHubTest(unittest.TestCase):
+    def test_open_tips_list_reloads_when_a_fetch_ends(self):
+        # A list opened while the first fetch runs lacks the review tip; Refresh's retry changes its reason.
+        stubs = r"""
+const log = [], replies = [{fetching: true}, {fetching: true}, {fetching: false}, {fetching: false}];
+const S = {view: 'all', seq: 1, tips: {list: []}};
+async function api(){ return replies.shift(); }
+function renderGitHub(){} function setTimeout(){}
+function toggleTips(){ log.push('tips'); S.tips = {list: []}; }
+"""
+        load_github = re.search(r"^async function loadGitHub\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = (stubs + load_github + "(async () => { for (let i = 0; i < 4; i++) { await loadGitHub(); log.push('load'); }"
+                  " S.tips = null; replies.push({fetching: true}, {fetching: false}); await loadGitHub(); await loadGitHub();"
+                  " process.stdout.write(JSON.stringify(log)); })();")
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, ["load", "load", "tips", "load", "load"])  # a closed list stays closed
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
