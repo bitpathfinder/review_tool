@@ -827,6 +827,8 @@ class Store:
                 if t["running"] and msgs and msgs[-1]["role"] == "assistant" and not msgs[-1].get("error"):
                     msgs[-1]["error"] = "interrupted: prv stopped before the answer finished"
                 t["running"] = False
+                if t.pop("console_state", None):  # a restarted prv has no ConsoleAsk waiting for that answer
+                    msgs.append(console_answer(error="prv stopped before the AI console answered"))
                 t.pop("stopping", None)  # another thread's save can persist a pending stop
                 if t.get("queued") and msgs[-1].get("model") not in MODELS:
                     t.pop("queued")  # a model this prv no longer has; the thread keeps its history
@@ -1411,8 +1413,10 @@ class Runner:
             # last turn that started claude: a turn refused before that leaves the session where it was.
             ran = [m["in_tree"] for m in t["messages"] if m["role"] == "assistant" and "in_tree" in m]
             if not ran:  # saved before in_tree: the previous question's edits flag
-                ran = [not m.get("edits") for m in t["messages"] if m["role"] == "user"][-2:-1]
+                ran = [not m.get("edits") for m in t["messages"]
+                       if m["role"] == "user" and not m.get("console")][-2:-1]  # a console question started no claude -p
             moved = tree and not first and bool(ran) and ran[-1] != (not edits)
+            exchange = console_exchange(t["messages"][:-1])  # [-1] is this question
         msg = {"role": "assistant", "text": "", "tools": [], "model": model,
                "edits": edits, "cost": None, "error": None}
         with st.lock:
@@ -1436,10 +1440,12 @@ class Runner:
                         emit({"type": "done", "is_error": True, "error": msg["error"]})
                         return
                 prompt = question
+                if first or exchange:
+                    prompt = "\n\n".join(filter(None, [exchange, "Question:\n" + question]))
                 if first:
-                    prompt = anchor_context(self.repo, anchor, None if edits else tree) + "\n\nQuestion:\n" + question
+                    prompt = anchor_context(self.repo, anchor, None if edits else tree) + "\n\n" + prompt
                 elif moved:
-                    prompt = (edit_note(self.repo, tree) if edits else tree_note(self.repo, tree, anchor)) + "\n\n" + question
+                    prompt = (edit_note(self.repo, tree) if edits else tree_note(self.repo, tree, anchor)) + "\n\n" + prompt
                 self._run_proc(t, msg, prompt, model, edits, session_id, emit, cwd)
             finally:
                 if edits:
@@ -3399,6 +3405,341 @@ CONSOLE_PREFIX = "prv-console-"
 REVIEW_PREFIX = "prv-review-"  # the tmux session of a checkout's review session; not a panel's
 REVIEW_OPTION = "@prv_review"  # pane option marking that session's claude pane, with Console.review_key()
 
+# Claude Code's screen, as `tmux capture-pane -e` prints it: the input box sits between two rules of "─", its
+# first line starts with "❯", and the status line under it reads "esc to interrupt" while claude works. The top
+# rule carries the session's name, as "──── prv review repo ─", for a claude started with -n.
+INPUT_RULE_RE = re.compile(r"─{10,}(?: .+ ─+)?")
+WORKING_RE = re.compile(r"\besc to interrupt\b")
+SPINNER_RE = re.compile(r"…\s*\(\d+[smh]\b")  # "✽ Architecting… (1s · ↓ 36 tokens)" above the box
+SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
+UNSENT_INPUT = "the console has text that was not sent yet"
+
+
+def _without_dim(line):
+    """line without its escape sequences and its dim text: Claude Code prints an empty box's placeholder dim."""
+    out, dim, pos = [], False, 0
+    for match in SGR_RE.finditer(line):
+        if not dim:
+            out.append(line[pos:match.start()])
+        codes = match.group(1).split(";") if match.group(1) else ["0"]
+        i = 0
+        while i < len(codes):
+            if codes[i] == "2":
+                dim = True
+            elif codes[i] in ("0", "22"):
+                dim = False
+            elif codes[i] in ("38", "48", "58") and i + 1 < len(codes):
+                # A color's operands, "5;N" or "2;R;G;B" (truecolor), hold 2 and 22 that are not dim codes.
+                i += {"5": 2, "2": 4}.get(codes[i + 1], 0)
+            i += 1
+        pos = match.end()
+    if not dim:
+        out.append(line[pos:])
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", "".join(out))
+
+
+def review_input_blocker(screen, in_copy_mode=False):
+    """Why the review session's claude cannot take a question now, or None when it can: its input box is empty and
+    it is not working. A permission prompt or a menu shows no input box; Enter there would pick an option."""
+    if in_copy_mode:
+        return "the console pane is in tmux copy mode"
+    lines = [_without_dim(line).replace("\xa0", " ").rstrip() for line in screen.splitlines()]
+    rules = [i for i, line in enumerate(lines) if INPUT_RULE_RE.fullmatch(line.strip())]
+    box = next(((top, bottom) for top, bottom in reversed(list(zip(rules, rules[1:])))
+                if bottom - top >= 2 and lines[top + 1].lstrip().startswith("❯")), None)
+    if box is None:
+        return "claude shows no input box: it may be asking a question or showing a menu"
+    top, bottom = box
+    if any(WORKING_RE.search(line) for line in lines[bottom + 1:]) or any(
+            SPINNER_RE.search(line) for line in lines[max(top - 4, 0):top]):
+        return "claude is working"
+    typed = " ".join([lines[top + 1].lstrip()[1:], *lines[top + 2:bottom]]).strip()
+    if typed:
+        return UNSENT_INPUT
+    return None
+
+
+def console_answer(text="", error=None):
+    """The assistant message that ends a console question: the answer read from the transcript, an error, or both."""
+    return {"role": "assistant", "text": text, "tools": [], "console": True, "error": error}
+
+
+def _squash(text):
+    return " ".join(text.split())
+
+
+FOLLOW_UP_QUOTE = 150  # characters of the earlier question quoted in a follow-up sent to the AI console
+# The review session's system prompt asks claude to run goto with each answer. The page already shows the
+# question's lines, and a jump would move the reviewer away from them.
+PAGE_QUESTION_NOTE = " (Asked on the page, which shows these lines. Run goto only when the question asks to show a place.)"
+PAGE_VIEW_NOTE = " (Asked on the page. Run goto only when the question asks to show a place.)"  # no lines: a view or the PR
+
+
+def console_exchange(messages):
+    """The thread's questions and answers in the AI console that its claude -p session has not seen, as prompt
+    text, or "". That session saw everything up to its last turn that started claude."""
+    # in_tree marks a turn whose claude started; a turn refused before that left the session unchanged.
+    own_turns = [i for i, msg in enumerate(messages) if not msg.get("console") and "in_tree" in msg]
+    unseen = [msg for msg in messages[own_turns[-1] + 1 if own_turns else 0:] if msg.get("console")]
+    lines = []
+    # A question with no answer text was cancelled, never reached the session, or got no answer: left out.
+    for question, answer in zip(unseen, unseen[1:]):
+        if question["role"] == "user" and answer["role"] == "assistant" and answer.get("text"):
+            interrupted = " (interrupted)" if answer.get("error") else ""
+            lines += ["Question: " + (question.get("text") or ""), f"Answer{interrupted}: " + answer["text"]]
+    if not lines:
+        return ""
+    return ("Earlier in this thread, the reviewer asked these questions in the review session, another Claude "
+            "in a side panel of the page:\n\n" + "\n\n".join(lines))
+
+
+def _entry_text(msg):
+    """The text blocks of a transcript message, joined. A long paste keeps its <pasted_content> tags, so callers
+    find the question as a substring."""
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content
+    blocks = content if isinstance(content, list) else []
+    return "\n".join(block["text"] for block in blocks
+                     if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
+
+
+class ConsoleTurn:
+    """The review session's turn that answers one question, read from the session's transcript entry by entry.
+    The turn starts with the user entry holding the question. It ends with a turn_duration entry, with the next
+    prompt, or with "[Request interrupted by user" after Esc. A question that claude queued behind another
+    message gets its own user entry once that message's turn ends."""
+
+    def __init__(self, question):
+        self.question = _squash(question)
+        self.prompt_id = None
+        self.started = False
+        self.in_claude_queue = False  # claude queued the question behind another message: taken, its turn comes later
+        self.texts = []
+        self.end = None  # "done" or "interrupted"
+
+    def feed(self, entry):
+        if self.end or not isinstance(entry, dict) or entry.get("isSidechain"):
+            return
+        kind = entry.get("type")
+        if not self.started:
+            if kind == "queue-operation" and self.question in _squash(str(entry.get("content") or "")):
+                self.in_claude_queue = True
+            elif kind == "user" and not entry.get("isMeta") and self.question in _squash(_entry_text(entry.get("message"))):
+                self.started, self.prompt_id = True, entry.get("promptId")
+            elif kind == "attachment" and isinstance(entry.get("attachment"), dict) \
+                    and entry["attachment"].get("type") == "queued_command" \
+                    and self.question in _squash(str(entry["attachment"].get("prompt") or "")):
+                self.started = True  # claude took the queued question into the turn it runs; that turn answers it
+            return
+        if kind == "assistant":
+            text = _entry_text(entry.get("message")).strip()
+            if text:
+                self.texts.append(text)
+        elif kind == "system" and entry.get("subtype") == "turn_duration":
+            self.end = "done"
+        elif kind == "user" and not entry.get("isMeta"):
+            text = _entry_text(entry.get("message")).strip()
+            if text.startswith("[Request interrupted by user"):
+                self.end = "interrupted"
+            elif text and entry.get("promptId") != self.prompt_id:  # tool results carry the turn's prompt id
+                self.end = "done"
+
+    def answer(self):
+        return "\n\n".join(self.texts)
+
+
+class TranscriptTail:
+    """New whole lines of a growing JSONL transcript, as dicts."""
+
+    def __init__(self, path, offset):
+        self.path, self.offset = path, offset
+
+    def read(self):
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(self.offset)
+                data = fh.read()
+        except FileNotFoundError:  # claude writes the transcript with its first message
+            return []
+        complete = data[:data.rfind(b"\n") + 1]  # a line still being written waits for the next read
+        self.offset += len(complete)
+        entries = []
+        for raw in complete.split(b"\n"):
+            with contextlib.suppress(ValueError):
+                entries.append(_loads(raw))
+        return entries
+
+
+class ConsoleAsk:
+    """Questions asked on the page and answered by the review session in the AI console, one at a time. A question
+    waits until claude is idle with an empty input box. Then prv pastes it, presses Enter and reads the answer from
+    the session's transcript, so a session started by an older prv answers too. A thread's "console_state" is
+    "waiting", "sent" or "answering" until the answer comes or the question fails."""
+
+    POLL = 1.0  # seconds between two looks at the pane and the transcript
+    TAKE_TIMEOUT = 15.0  # the transcript shows a sent question within this time, or claude did not take it
+
+    def __init__(self, store, console):
+        self.store, self.console = store, console
+        self.cond = threading.Condition()
+        self.waiting = []  # ids of the threads in the "waiting" state, oldest first
+        self.current = None  # the question in the console: {"id", "sent_at", "turn", "tail"}
+        self.worker = None
+
+    def not_ready(self):
+        """Why a question would wait now, or None. Runs tmux to read the review pane, so do not hold store.lock."""
+        with self.cond:
+            if self.current or self.waiting:
+                return "it is answering another question from this page"
+        try:
+            pane = self.console.review_pane()
+            if pane is None:
+                return "the review session is not running"
+            return review_input_blocker(*self.console.pane_screen(pane))
+        except ValueError as error:
+            return str(error)
+
+    def ask(self, thread_id):
+        """Adds the thread to the waiting list; the worker sends its last question once the console is idle. The
+        caller sets the thread's console_state first."""
+        with self.cond:
+            self.waiting.append(thread_id)
+            if self.worker is None:
+                self.worker = threading.Thread(target=self._work, daemon=True)
+                self.worker.start()
+            self.cond.notify_all()
+
+    def cancel(self, thread_id):
+        """Drops the thread's question, one not sent yet or one whose answer prv waits for. False when it has none."""
+        with self.cond:
+            if thread_id in self.waiting:
+                self.waiting.remove(thread_id)
+                msg = console_answer(error="cancelled before it was sent to the AI console")
+            elif self.current and self.current["id"] == thread_id:
+                # A turn the transcript never ends, as after an API error, would hold back every later question.
+                msg = console_answer(self.current["turn"].answer(),
+                                     "prv stopped waiting; the answer may still come in the AI console")
+                self.current = None
+            else:
+                return False
+        self._end(thread_id, msg)
+        return True
+
+    def _set_console_state(self, thread_id, state):
+        # cond, then store.lock: after a cancel(), the thread's console_state may be a later question's.
+        with self.cond, self.store.lock:
+            if not self.current or self.current["id"] != thread_id:
+                return
+            thread = self.store.threads.get(thread_id)
+            if thread is not None and thread.get("console_state"):
+                thread["console_state"] = state
+                self.store.save_locked()
+
+    def _end(self, thread_id, msg):
+        with self.store.lock:
+            thread = self.store.threads.get(thread_id)  # None: deleted meanwhile
+            if thread is not None and thread.pop("console_state", None):
+                thread["messages"].append(msg)
+                self.store.save_locked()
+
+    def _paste_text(self, thread_id):
+        """What prv pastes for the thread's last question, or None when the thread was deleted or its question
+        cancelled."""
+        with self.store.lock:
+            thread = self.store.threads.get(thread_id)
+            if thread is None or not thread.get("console_state"):
+                return None
+            question = thread["messages"][-1].get("text") or ""
+            anchor = thread["anchor"]
+            heading = _question_heading(anchor)
+            earlier = [msg.get("text") or "" for msg in thread["messages"][:-1] if msg["role"] == "user"]
+            # The heading alone reads as a new question about the lines: "it" in "where is it used?" then means
+            # the code there, not the subject of the thread's earlier question.
+            if earlier:
+                heading += f', follow-up to "{_one_line(earlier[-1], FOLLOW_UP_QUOTE)}"'
+            text = f"{heading}: {question}{PAGE_QUESTION_NOTE if anchor.get('path') else PAGE_VIEW_NOTE}"
+            # The note a thread starts from, such as an explanation or a call path, is in no digest. The session has
+            # it once it answered one of the thread's console questions; a separate or cancelled one never took it.
+            if not any(msg.get("console") and msg["role"] == "assistant" and msg.get("text")
+                       for msg in thread["messages"][:-1]):
+                text += "".join("\n\n" + part for part in note_context(anchor))
+        # A line's heading starts with a path of the reviewed PR. Claude Code reads a first "!" as a shell command,
+        # and "#" or "@" as other modes; "./" keeps such a path a path.
+        return text if text[:1].isalnum() or text[:1] in "._" else "./" + text
+
+    def _work(self):
+        while True:
+            with self.cond:
+                if self.current is None and not self.waiting:
+                    self.worker = None
+                    return
+                current = self.current
+            try:
+                if current is None:
+                    self._send_next()
+                else:
+                    self._watch(current)
+            except Exception as error:  # tmux or the transcript failed: fail this question, keep the worker for the next ones
+                print(f"prv: AI console question failed: {error!r}", file=sys.stderr, flush=True)
+                with self.cond:
+                    current, self.current = self.current, None
+                if current:
+                    self._end(current["id"], console_answer(error=f"prv could not use the AI console: {error}"))
+            with self.cond:
+                self.cond.wait(self.POLL)
+
+    def _send_next(self):
+        pane = self.console.review_pane()
+        if pane is None or review_input_blocker(*self.console.pane_screen(pane)):
+            return  # wait; the list keeps its order
+        with self.cond:
+            if not self.waiting:
+                return
+            thread_id = self.waiting.pop(0)
+        text = self._paste_text(thread_id)
+        if text is None:
+            return
+        try:
+            path = self.console.review_transcript()
+            offset = os.path.getsize(path) if os.path.exists(path) else 0  # the question comes after what is there
+        except Exception as error:  # off the waiting list and not current yet: _work cannot end it
+            self._end(thread_id, console_answer(error=f"prv could not use the AI console: {error}"))
+            raise
+        with self.cond:
+            self.current = {"id": thread_id, "sent_at": time.monotonic(), "turn": ConsoleTurn(text),
+                            "tail": TranscriptTail(path, offset)}
+        self._set_console_state(thread_id, "sent")
+        self.console.paste_and_enter(pane, text)
+
+    def _watch(self, current):
+        turn = current["turn"]
+        was_started = turn.started
+        path = self.console.review_transcript()
+        if path != current["tail"].path:  # a /clear or a compaction continued the session in a new transcript
+            current["tail"] = TranscriptTail(path, 0)
+        for entry in current["tail"].read():
+            turn.feed(entry)
+        if turn.end == "done":
+            answer = turn.answer()
+            msg = console_answer(answer, None if answer else "the AI console answered with no text")
+        elif turn.end == "interrupted":
+            msg = console_answer(turn.answer(), "interrupted in the AI console")
+        elif self.console.review_pane() is None:
+            msg = console_answer(turn.answer(), "the review session ended before it answered")
+        elif not (turn.started or turn.in_claude_queue) and time.monotonic() - current["sent_at"] > self.TAKE_TIMEOUT:
+            msg = console_answer(error="the review session's transcript does not show the question; "
+                                  "it may still be in the AI console")
+        else:
+            if turn.started and not was_started:
+                self._set_console_state(current["id"], "answering")
+            return
+        with self.cond:
+            if self.current is not current:  # cancel() ended the question while this read the transcript
+                return
+            self.current = None
+        self._end(current["id"], msg)
+
 
 def prv_command():
     """How a shell runs this prv: `prv` when PATH finds this file, else python and its path."""
@@ -3542,6 +3883,8 @@ def _question_items(store):
         heading = _question_heading(thread["anchor"])
         last = len(thread["messages"]) - 1
         for i, msg in enumerate(thread["messages"]):
+            if msg.get("console"):  # asked in the review session itself, which has it already
+                continue
             if msg["role"] == "user":
                 text = "Question: " + (msg.get("text") or "")
             elif msg.get("error"):
@@ -4122,28 +4465,8 @@ class Console:
         """(session id, whether it has a transcript to resume). The id is kept in console.json; a /clear or a
         compaction continues the conversation in a new session, which the transcript names."""
         path = os.path.join(self.git_dir, "prv", "console.json")
-        try:
-            with open(path) as fh:
-                sid = json.load(fh).get("session_id")
-        except (OSError, ValueError, AttributeError):
-            sid = None
-        first = sid
-        sid = sid if isinstance(sid, str) and SESSION_ID_RE.match(sid) else str(uuid.uuid4())
-
-        def transcript(s):
-            for d in claude_projects_dirs(self.root):
-                p = os.path.join(d, s + ".jsonl")
-                with contextlib.suppress(OSError):
-                    if os.path.getsize(p):
-                        return p
-            return None
-        found, seen = transcript(sid), set()
-        while found and len(seen) < 100:
-            seen.add(sid)
-            nxt = read_transcript(found, os.path.getsize(found)).get("continued_in")
-            if not (isinstance(nxt, str) and SESSION_ID_RE.match(nxt)) or nxt in seen or not transcript(nxt):
-                break
-            sid, found = nxt, transcript(nxt)
+        first = self._saved_review_sid()
+        sid, found = self._latest_session(first or str(uuid.uuid4()))
         # claude refuses --session-id for an id whose transcript exists even when empty, and console.json keeps it.
         if not found and any(os.path.exists(os.path.join(d, sid + ".jsonl")) for d in claude_projects_dirs(self.root)):
             sid = str(uuid.uuid4())
@@ -4153,6 +4476,49 @@ class Console:
                 json.dump({"session_id": sid}, fh)
             os.replace(path + ".tmp", path)
         return sid, bool(found)
+
+    def _saved_review_sid(self):
+        """The session id console.json keeps, or None for a missing file or a bad id."""
+        try:
+            with open(os.path.join(self.git_dir, "prv", "console.json")) as fh:
+                sid = json.load(fh).get("session_id")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return sid if isinstance(sid, str) and SESSION_ID_RE.match(sid) else None
+
+    def _transcript_path(self, sid):
+        """The path of session sid's transcript, or None while it has none or an empty one."""
+        for folder in claude_projects_dirs(self.root):
+            path = os.path.join(folder, sid + ".jsonl")
+            with contextlib.suppress(OSError):
+                if os.path.getsize(path):
+                    return path
+        return None
+
+    def _latest_session(self, sid):
+        """(session id, its transcript or None): sid, or the session a /clear or a compaction continued it in."""
+        found, seen = self._transcript_path(sid), set()
+        while found and len(seen) < 100:
+            seen.add(sid)
+            nxt = read_transcript(found, os.path.getsize(found)).get("continued_in")
+            if not (isinstance(nxt, str) and SESSION_ID_RE.match(nxt)) or nxt in seen or not self._transcript_path(nxt):
+                break
+            sid, found = nxt, self._transcript_path(nxt)
+        return sid, found
+
+    def review_transcript(self):
+        """Where the review session writes its transcript: the file of its latest session id, which may not exist
+        yet. Raises ValueError without a session id or a transcript folder for the checkout."""
+        sid = self._saved_review_sid()
+        if sid is None:
+            raise ValueError("cannot find the review session's id in .git/prv/console.json")
+        sid, found = self._latest_session(sid)
+        if found:
+            return found
+        folders = claude_projects_dirs(self.root)
+        if not folders:
+            raise ValueError("cannot find Claude Code's transcript folder for this checkout")
+        return os.path.join(folders[0], sid + ".jsonl")
 
     def _write_context(self):
         """Rewrites the context file, as the range, the commits and the PR change; returns its path. Call with
@@ -4213,6 +4579,27 @@ class Console:
             with contextlib.suppress(ValueError):
                 self._run(sock, "delete-buffer", "-b", buf)
             raise
+
+    def pane_screen(self, pane):
+        """(screen with its colors, whether the pane is in copy mode) of a pane on prv's own tmux server."""
+        screen = self._run(self.own, "capture-pane", "-p", "-e", "-t", pane)
+        return screen, self._run(self.own, "display-message", "-p", "-t", pane, "#{pane_in_mode}").strip() == "1"
+
+    def paste_and_enter(self, pane, text):
+        """Pastes text into the review session's pane and presses Enter, which sends it to claude. Raises
+        ValueError, with no Enter, unless claude shows text in its input box within 3 s of the paste."""
+        self.paste(self.own, pane, text)
+        # A permission prompt that came up since the caller's look would take the Enter as its selected option.
+        for _ in range(10):
+            time.sleep(0.3)
+            why = review_input_blocker(*self.pane_screen(pane))
+            if why == UNSENT_INPUT:
+                break
+            if why is not None:
+                raise ValueError(f"prv did not press Enter: {why}; the question may be in the console")
+        else:
+            raise ValueError("prv did not press Enter: claude did not show the pasted text")
+        self._run(self.own, "send-keys", "-t", pane, "Enter")
 
     def attach(self, sock, pane, cols, rows):
         """(name, Popen, PTY master fd) of a new tmux client in a grouped session showing pane. Raises ValueError."""
@@ -4353,6 +4740,7 @@ FORBIDDEN = "wrong token: prv was restarted or the URL is incomplete; open the U
 def make_handler(repo, store, runner, explainer, token, page, github=None, reviewers=None, changes=None,
                  sessions=None, callpaths=None, nav=None, console=None):
     digests = SessionDigests(repo.git_dir)
+    asker = ConsoleAsk(store, console) if console else None
 
     def busy():
         """The running job a pull would move the tree under, or None."""
@@ -4577,6 +4965,8 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 return self._ask(body)
             if u.path == "/api/stop":
                 return self._json({"stopped": runner.stop(str(body.get("id", "")))})
+            if u.path == "/api/console/cancel":  # cancel a console question not sent yet, or stop waiting for its answer
+                return self._json({"cancelled": bool(asker) and asker.cancel(str(body.get("id", "")))})
             if u.path == "/api/goto":
                 if nav is None:
                     return self._json({"error": "goto is off"}, 400)
@@ -4598,13 +4988,10 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 except Exception as e:  # the hook drops a failed digest; the log is where the reviewer sees why
                     print(f"prv: review state digest failed: {e!r}", file=sys.stderr, flush=True)
                     return self._json({"error": f"review state digest failed: {e!r}"}, 500)
-            if u.path in ("/api/console/review", "/api/console/paste"):
+            if u.path == "/api/console/review":
                 if console is None:
                     return self._json({"error": "the AI console is off; start prv with --with-ai-console"}, 404)
                 try:
-                    if u.path == "/api/console/paste":
-                        console.paste(body.get("socket"), body.get("pane"), body.get("text"))
-                        return self._json({"ok": True})
                     return self._json(console.review_session())
                 except (ValueError, OSError, GitError) as e:  # GitError: the context file's range
                     return self._json({"error": str(e)}, 400)
@@ -4723,6 +5110,10 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                         return self._json({"error": "thread is running"}, 409)
                     store.threads.pop(tid, None)
                     store.save_locked()
+                # Outside store.lock: cancel() takes its cond, then store.lock. A deleted thread's question would
+                # otherwise hold the console with no "stop waiting" left on the page.
+                if t and asker:
+                    asker.cancel(tid)
                 if t and t.get("tree"):
                     runner.prune_snapshots()
                 return self._json({"deleted": bool(t)})
@@ -4733,9 +5124,17 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
             model = str(body.get("model", MODELS[0]))
             edits = bool(body.get("edits"))
             queue = bool(body.get("queue"))  # for the batch: saved, answered by /api/batch/run
+            # The AI console's review session answers. "now": only if it can take the question now; "wait": prv
+            # sends the question once it can.
+            console_when = body.get("console_when")
             if not question:
                 return self._json({"error": "empty question"}, 400)
-            if model not in MODELS:
+            if console_when is not None:
+                if asker is None:
+                    return self._json({"error": "the AI console is off; start prv with --with-ai-console"}, 404)
+                if console_when not in ("now", "wait") or queue:
+                    return self._json({"error": 'console_when must be "now" or "wait", and queue must be off'}, 400)
+            elif model not in MODELS:
                 return self._json({"error": "unknown model"}, 400)
             tid = body.get("id")
             if not tid:
@@ -4767,12 +5166,17 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                     tree = None if view == "wt" else view if SHA_RE.match(view) and not anchor["scope"] else repo.head_sha()
                 except GitError as e:
                     return self._json({"error": str(e)}, 400)
+            if console_when == "now":  # "wait" skips the check: the reviewer already chose to wait for the console
+                why = asker.not_ready()
+                if why:
+                    return self._json({"error": f"the AI console cannot take the question now: {why}",
+                                       "console_not_ready": why}, 409)
             with store.lock:
                 if tid:
                     t = store.threads.get(str(tid))
                     if t is None:
                         return self._json({"error": "no such thread"}, 404)
-                    if t["running"]:
+                    if t["running"] or t.get("console_state"):
                         return self._json({"error": "thread is busy"}, 409)
                     if t.get("queued"):
                         return self._json({"error": "the thread has a queued question; process the batch first"}, 409)
@@ -4783,14 +5187,22 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                     t = {"id": uuid.uuid4().hex[:12], "created": time.time(), "anchor": anchor,
                          "session_id": None, "messages": [], "running": False, "tree": tree}
                     store.threads[t["id"]] = t
-                t["messages"].append({"role": "user", "text": question, "model": model, "edits": edits})
-                if queue:
-                    t["queued"] = time.time()  # the batch asks in this order
-                    store.save_locked()
+                if console_when:
+                    t["messages"].append({"role": "user", "text": question, "console": True})
+                    t["console_state"] = "waiting"  # ConsoleAsk sends it and brings the answer
                 else:
-                    t["running"] = True
+                    t["messages"].append({"role": "user", "text": question, "model": model, "edits": edits})
+                    if queue:
+                        t["queued"] = time.time()  # the batch asks in this order
+                    else:
+                        t["running"] = True
+                answered_later = queue or bool(console_when)  # by the batch or by ConsoleAsk: no stream
+                if answered_later:
+                    store.save_locked()
                 snapshot = json.loads(json.dumps(t))
-            if queue:  # written after store.lock: a slow client must not stall the running turns
+            if console_when:
+                asker.ask(t["id"])
+            if answered_later:  # written after store.lock: a slow client must not stall the running turns
                 return self._json({"thread": snapshot})
 
             alive = [True]
@@ -7332,6 +7744,8 @@ tr.trow>td{padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",san
 .thread.folded .thead .tq{display:block}
 span.queued{color:var(--accent)}
 .thead .trun{display:none}.thread.folded.running .thead .trun{display:inline}
+.connotready{color:var(--warn);font-size:13px;margin:6px 0}.connotready button{margin-left:4px}
+.layout.con .tocon{display:none}
 .m{padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg)}
 .m.user{white-space:pre-wrap;background:var(--thread)}
 .m .who{font-size:11px;color:var(--muted);margin-bottom:4px}
@@ -7595,7 +8009,7 @@ function renderSide(){
   for (const t of ts) {
     const a = t.anchor, q = firstQuestion(t);
     const where = a.path ? `${a.path.split('/').pop()}:${a.end?.line ?? ''}` : viewLabel(a.view);
-    h += `<a class="item" data-thread="${t.id}" title="${esc(viewLabel(a.view))}\n${esc(q)}">${t.running?'<span class="spin"></span> ':t.queued?'<span class="queued" title="Queued for the batch">⏸</span> ':''}<span class="sha">${esc(where)}</span> ${esc(q.slice(0,80))}</a>`;
+    h += `<a class="item" data-thread="${t.id}" title="${esc(viewLabel(a.view))}\n${esc(q)}">${threadAnswering(t)?'<span class="spin"></span> ':t.queued?'<span class="queued" title="Queued for the batch">⏸</span> ':''}<span class="sha">${esc(where)}</span> ${esc(q.slice(0,80))}</a>`;
   }
   h += '<h3>Claude sessions</h3>';
   h += `<a class="item" data-sessions title="Claude Code sessions to resume: prv's own runs, and the other sessions started in this checkout">${S.sess ? 'Hide sessions' : 'Show sessions…'}</a>`;
@@ -8132,17 +8546,17 @@ function modelSelect(){
   const cur = ls.get('prv:model') || S.meta.models[0];
   return `<select class="model">${S.meta.models.map(m => `<option ${m===cur?'selected':''}>${m}</option>`).join('')}</select>`;
 }
-function composerHtml(running, gh, queued, scope){
+function composerHtml(running, gh, waiting, scope){
   // gh: lines of "All changes" or of a commit in a PR, where the text can also become a pending GitHub comment;
   // 'stale' when the reviewed head is not the PR's head on GitHub, whose line numbers then differ.
-  // queued: the thread waits for the batch; it takes no question, and has nothing to stop.
+  // waiting: the thread waits for the batch, or its question is in the AI console; it takes no question and has no Stop.
   // scope: a new thread of a commit view, which can ask about the whole range instead of the commit.
-  const busy = running || queued;
+  const busy = running || waiting;
   const off = gh === 'stale' ? ' disabled title="The reviewed head is not the PR\'s head on GitHub, so the line numbers differ; pull first"' : '';
   const modes = gh ? `<div class="modes"><button class="mode" data-mode="claude">Ask Claude</button><button class="mode" data-mode="gh"${off}>GitHub comment</button></div>` : '';
   return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea>
     <div class="row">${modelSelect()}<label title="Let Claude edit files in the working tree (no commits)"><input type="checkbox" class="edits"> Allow edits</label>${scope ? scopeBox() : ''}
-    <span class="sp"></span><button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.console ? '<button class="tocon" title="Paste the place of these lines and the text into the AI console, without Enter">To console</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
+    <span class="sp"></span><button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.console ? '<button class="tocon" title="Open the AI console; while it shows the review session, Ask sends the question to that claude">To console</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
 }
 
 function scopeBox(){
@@ -8368,33 +8782,41 @@ document.addEventListener('click', e => {
   else placeJump(e, parseGoto(a.getAttribute('href')), from);
 });
 function msgHtml(m, running){
-  if (m.role === 'user') return `<div class="m user"><div class="who">You${m.edits ? ' · edits allowed' : ''}${m.queued ? ' · <span class="queued">queued for the batch</span>' : ''}</div>${esc(m.text)}</div>`;
+  if (m.role === 'user') return `<div class="m user"><div class="who">You${m.console ? ' · to the AI console' : ''}${m.edits ? ' · edits allowed' : ''}${m.queued ? ' · <span class="queued">queued for the batch</span>' : ''}</div>${esc(m.text)}</div>`;
   let h = '<div class="m asst">';
-  h += `<div class="who">Claude · ${esc(m.model || '')}${running ? ' <span class="spin"></span>' : ''}</div>`;
+  h += `<div class="who">Claude · ${m.console ? 'AI console' : esc(m.model || '')}${running ? ' <span class="spin"></span>' : ''}</div>`;
   if (m.tools?.length) h += `<div class="tools">${m.tools.map(t => '→ ' + esc(t.name) + (t.detail ? ' ' + esc(t.detail) : '')).join('<br>')}</div>`;
   h += renderMd(m.text || '');
   if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
   if (!running && m.cost != null) h += `<div class="foot">$${Number(m.cost).toFixed(4)}</div>`;
   return h + '</div>';
 }
+const CONSOLE_STATES = {waiting: 'Waiting until claude in the AI console is idle', sent: 'Sent to the AI console', answering: 'claude in the AI console is answering'};
 function msgsHtml(t){
   const last = t.messages.length - 1;
-  return t.messages.map((m, i) => msgHtml(i === last && t.queued ? {...m, queued: true} : m, t.running && i === last)).join('');
+  const h = t.messages.map((m, i) => msgHtml(i === last && t.queued ? {...m, queued: true} : m, t.running && i === last)).join('');
+  if (!t.console_state) return h;
+  const cancel = t.console_state === 'waiting' ? ' <a data-concancel title="Do not send the question">cancel</a>'
+    : ' <a data-concancel title="Stop waiting for the answer here; claude in the console goes on">stop waiting</a>';
+  return h + `<div class="m asst"><div class="who">Claude · AI console <span class="spin"></span></div><div class="muted">${esc(CONSOLE_STATES[t.console_state] || t.console_state)}${cancel}</div></div>`;
 }
+// Running, or a console question not answered yet (also while it waits to be sent).
+function threadAnswering(t){ return !!(t.running || t.console_state); }
+function threadBusy(t){ return threadAnswering(t) || !!t.queued; }
 function firstQuestion(t){ return t.messages.find(x => x.role === 'user')?.text || ''; }
 function threadHtml(t, detached){
   const folded = S.fold.has(t.id), q = firstQuestion(t);
-  return `<div class="thread${folded ? ' folded' : ''}${t.running ? ' running' : ''}${t.queued ? ' queued' : ''}" id="t-${t.id}" data-id="${t.id}">
+  return `<div class="thread${folded ? ' folded' : ''}${threadAnswering(t) ? ' running' : ''}${t.queued ? ' queued' : ''}" id="t-${t.id}" data-id="${t.id}">
     <div class="thead"><span>${anchorLabel(t.anchor, detached)}</span><span class="tq" title="${esc(q)}">${esc(q.slice(0, 200))}</span><span class="trun spin" title="Claude is answering"></span><span class="sp"></span><a class="fold" title="${folded ? FOLD_SHOW : FOLD_HIDE}">${folded ? 'show' : 'hide'}</a><a class="del" title="Delete thread">delete</a></div>
-    <div class="msgs">${msgsHtml(t)}</div>${composerHtml(t.running, false, t.queued).replace('<button class="cancel">Cancel</button>', '')}</div>`;
+    <div class="msgs">${msgsHtml(t)}</div>${composerHtml(t.running, false, t.queued || t.console_state).replace('<button class="cancel">Cancel</button>', '')}</div>`;
 }
 function rerenderThread(t){
   // Leaves the composer in place, so its draft, focus and options survive streaming.
   const el = document.getElementById('t-' + t.id); if (!el) return;
   $('.msgs', el).innerHTML = msgsHtml(t);
-  $('.ask', el).disabled = $('.queue', el).disabled = !!(t.running || t.queued);
+  $('.ask', el).disabled = $('.queue', el).disabled = threadBusy(t);
   $('.stop', el).hidden = !t.running;
-  el.classList.toggle('running', !!t.running);
+  el.classList.toggle('running', threadAnswering(t));
   el.classList.toggle('queued', !!t.queued);
 }
 // Hidden threads, by id, kept per browser and repository: --port can serve two repositories on one origin.
@@ -8485,6 +8907,9 @@ $('#main').addEventListener('click', e => {
   if (e.target.closest('.stop')) return oncePerSecond('stop:' + th.dataset.id) && api('/api/stop', {method:'POST', body:JSON.stringify({id:th.dataset.id})}).catch(err => alert(err.message));
   if (e.target.closest('.cancel')) { clearSel(); return; }
   if (e.target.closest('.ask')) return submit(th);
+  const conAsk = e.target.closest('[data-conask]');
+  if (conAsk) { conAsk.closest('.connotready').remove(); return conAsk.dataset.conask === 'wait' ? askConsole(th, 'wait') : submit(th, true); }
+  if (e.target.closest('[data-concancel]')) return cancelConsoleQuestion(th).catch(err => alert(err.message));
   if (e.target.closest('.queue')) return queueQuestion(th);
   if (e.target.closest('.ghadd')) return addGhDraft(th);
   if (e.target.closest('.tocon')) return toConsole(th);
@@ -9892,17 +10317,10 @@ $('#defpop').addEventListener('click', e => {
   const link = e.target.closest('[data-conplace]');
   if (link) { $('#defpop').hidden = true; conPlaceJump(e, S.conPlaces[+link.dataset.conplace]); }
 });
-async function toConsole(th){
-  const p = CON.ws && CON.pane;
-  if (!p) { toggleConsole(true); return alert('The console is not connected to a pane yet.'); }
-  const a = th._anchor || {}, text = $('textarea', th).value.trim();
-  let where = a.path ? `${a.path}:${a.start.line === a.end.line ? a.end.line : a.start.line + '-' + a.end.line}` : viewLabel(a.view);
-  if (a.path && a.end.side === 'old') where += ' (old side)';
-  if (a.path && isCommit(a.view)) where += ` in commit ${a.view.slice(0, 10)}`;
-  // Pasted by tmux into the chosen pane itself, as a bracketed paste, so claude takes it as typed text, without Enter.
-  try { await api('/api/console/paste', {method:'POST', body:JSON.stringify({socket: p.socket, pane: p.pane, text: where + (text ? ' ' + text : '')})}); }
-  catch(e){ return alert(e.message); }
-  CON.term.focus();
+// Shown only while the panel is closed: with the panel open on the review session, Ask sends the question there.
+function toConsole(th){
+  toggleConsole(true);
+  $('textarea', th).focus();
 }
 $('#console').addEventListener('click', () => toggleConsole());
 $('#conconnect').addEventListener('click', conConnect);
@@ -9968,10 +10386,49 @@ $('#batch').addEventListener('click', async () => {
   loadBatch();
 });
 
-async function submit(th){
-  if (!th) return;
+// The panel shows the review session: Ask then sends the question to that claude.
+function reviewSessionShown(){ return !$('#con').hidden && CON.ws?.readyState === 1 && !!CON.pane?.review; }
+// when: "now" only if the console can take the question now, "wait" to send it once it can.
+async function askConsole(th, when){
   const ta = $('textarea', th), question = ta.value.trim();
   if (!question || $('.ask', th).disabled) return;
+  $('.connotready', th)?.remove();  // the warning survives a rerender with the composer; its buttons would act on this new question
+  const body = {question, console_when: when};
+  const isNew = th.classList.contains('new');
+  if (isNew) withScope(th, Object.assign(body, {anchor: th._anchor})); else body.id = th.dataset.id;
+  $('.ask', th).disabled = true;
+  let reply;
+  try {
+    // fetch, not api(): api() throws on the 409 that carries console_not_ready.
+    const response = await fetch('/api/ask', {method:'POST', headers:{'X-Prv-Token':TOKEN,'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    reply = await response.json().catch(() => ({}));
+    if (!response.ok && !reply.console_not_ready) throw new Error(reply.error || response.statusText);
+  } catch(e){ return alert(e.message); }
+  finally { $('.ask', th).disabled = false; }
+  if (reply.console_not_ready) {
+    $('.composer .row', th).insertAdjacentHTML('beforebegin', `<div class="connotready">The AI console cannot take the question now: ${esc(reply.console_not_ready)}. <button data-conask="wait" title="prv sends the question once claude in the console is idle">Send when it is ready</button> <button data-conask="separate" title="Ask a claude of its own, as without the console">Ask in a separate session</button></div>`);
+    return;
+  }
+  const t = reply.thread;
+  S.threads[t.id] = t;
+  if (isNew) adoptNewThread(th, t);
+  else { if (ta.value.trim() === question) ta.value = ''; rerenderThread(t); }
+  renderSide();
+}
+async function cancelConsoleQuestion(th){
+  await api('/api/console/cancel', {method:'POST', body:JSON.stringify({id: th.dataset.id})});
+  await loadThreads();
+  const t = S.threads[th.dataset.id];
+  if (t) rerenderThread(t);
+  renderSide();  // its spinner; the poller skips a page with no thread answering
+}
+// separate: ask a claude of its own even while the panel shows the review session.
+async function submit(th, separate){
+  if (!th) return;
+  if (!separate && reviewSessionShown()) return askConsole(th, 'now');
+  const ta = $('textarea', th), question = ta.value.trim();
+  if (!question || $('.ask', th).disabled) return;
+  $('.connotready', th)?.remove();  // a console warning from before the panel closed
   const model = $('.model', th).value, edits = $('.edits', th).checked;
   const body = {question, model, edits};
   const isNew = th.classList.contains('new');
@@ -10078,7 +10535,7 @@ setInterval(async () => {
   // A batch moves from one queued question to the next between two polls; keep polling until it ends.
   const batch = S.batch?.running;
   if (batch) await loadBatch();
-  if (!batch && !Object.values(S.threads).some(t => t.running && !S.live[t.id])) return;
+  if (!batch && !Object.values(S.threads).some(t => threadAnswering(t) && !S.live[t.id])) return;
   const before = {};
   for (const t of Object.values(S.threads)) if (!S.live[t.id]) before[t.id] = JSON.stringify(t);
   await loadThreads().catch(() => {});

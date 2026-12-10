@@ -5523,6 +5523,33 @@ class ConsoleTest(unittest.TestCase):
             rows = [json.loads(line) for line in fh]
         return [r for r in rows if cmd in r["argv"]]
 
+    def test_paste_and_enter_presses_enter_once_claude_shows_the_text(self):
+        # The first look comes before claude shows the paste; Enter waits for the text in the box.
+        screens = iter([(claude_screen(), False), (claude_screen(box=("❯\xa0calc.py:1-2: Why?",)), False)])
+        with mock.patch.object(prv.time, "sleep"), mock.patch.object(self.console, "pane_screen",
+                                                                     side_effect=lambda pane: next(screens)):
+            self.console.paste_and_enter("%5", "calc.py:1-2: Why?")
+        rows = [r for r in self.calls("-S") if r["argv"][2] in ("paste-buffer", "send-keys")]
+        self.assertEqual([r["argv"][2:] for r in rows][-1], ["send-keys", "-t", "%5", "Enter"])
+        self.assertEqual(rows[0]["argv"][2:4], ["paste-buffer", "-p"])
+        self.assertEqual({r["argv"][1] for r in rows}, {"/tmp/prv-test-own"})
+
+    def test_paste_and_enter_presses_no_enter_when_claude_shows_no_pasted_text(self):
+        # A permission prompt that came up after the readiness check, or a paste claude never showed: Enter there
+        # would pick an option or do nothing useful.
+        prompt = " Do you want to proceed?\n ❯ 1. Yes\n   2. No"
+        for screen in (prompt, claude_screen()):
+            with self.subTest(screen=screen[:30]):
+                with mock.patch.object(prv.time, "sleep"), mock.patch.object(
+                        self.console, "pane_screen", return_value=(screen, False)):
+                    with self.assertRaisesRegex(ValueError, "did not press Enter"):
+                        self.console.paste_and_enter("%5", "calc.py:1-2: Why?")
+                self.assertEqual(self.calls("send-keys"), [])
+
+    def test_pane_screen_reads_the_screen_with_its_colors(self):
+        self.console.pane_screen("%5")
+        self.assertEqual(self.calls("capture-pane")[0]["argv"][2:], ["capture-pane", "-p", "-e", "-t", "%5"])
+
     def get(self, path, headers=None):
         ctx = ssl.create_default_context(cafile=self.cert)
         c = http.client.HTTPSConnection("127.0.0.1", self.port, context=ctx, timeout=10)
@@ -5785,25 +5812,20 @@ class ConsoleTest(unittest.TestCase):
                "return out; })()")
         self.assertEqual(node_eval(pre, ["paneKey", "conConnect"]), ["s %3", ""])
 
-    def test_to_console_pastes_into_the_chosen_pane_itself(self):
-        self.serve()
+    def test_paste_goes_into_the_chosen_pane_itself(self):
         own = "/tmp/prv-test-own"
-        r = prv.call_server(self.base, "tok", "/api/console/paste", {"socket": own, "pane": "%1", "text": "a.txt:1 why?"},
-                            self.pem)
-        self.assertEqual(r, {"ok": True})
+        self.console.paste(own, "%1", "a.txt:1 why?")
         buf = self.calls("load-buffer")[0]["argv"]
         self.assertEqual(buf[:5], ["-S", own, "load-buffer", "-b", buf[4]])
         self.assertEqual(self.calls("stdin")[0]["text"], "a.txt:1 why?")
         self.assertEqual(self.calls("paste-buffer")[0]["argv"], ["-S", own, "paste-buffer", "-p", "-d", "-b", buf[4], "-t", "%1"])
         with self.assertRaisesRegex(ValueError, "can't find pane"):
-            prv.call_server(self.base, "tok", "/api/console/paste", {"socket": own, "pane": "%9", "text": "x"}, self.pem)
+            self.console.paste(own, "%9", "x")
         self.assertEqual(len(self.calls("delete-buffer")), 1)  # a failed paste leaves no buffer behind
-        for body, error in (({"socket": "/x", "pane": "%1", "text": "x"}, "unknown tmux server"),
-                            ({"socket": own, "pane": "%1; kill", "text": "x"}, "bad pane"),
-                            ({"socket": own, "pane": "%1", "text": ""}, "1 to"),
-                            ({"socket": own, "pane": "%1", "text": "x" * (prv.MAX_PASTE + 1)}, "1 to")):
+        for sock, pane, text, error in (("/x", "%1", "x", "unknown tmux server"), (own, "%1; kill", "x", "bad pane"),
+                                        (own, "%1", "", "1 to"), (own, "%1", "x" * (prv.MAX_PASTE + 1), "1 to")):
             with self.assertRaisesRegex(ValueError, error):
-                prv.call_server(self.base, "tok", "/api/console/paste", body, self.pem)
+                self.console.paste(sock, pane, text)
 
     def test_goto_over_https_trusts_only_prvs_certificate_and_names_its_pane(self):
         self.serve()
@@ -6413,6 +6435,57 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(self.url + "/vendor/../prv.py")
         self.assertEqual(cm.exception.code, 404)
+
+    def test_a_thread_saved_before_in_tree_skips_console_questions_when_it_picks_the_folder(self):
+        # An editing turn ran in the checkout; a console question since then started no claude -p, so this
+        # reading turn moves to the commit's worktree and says so.
+        anchor = {"view": "all", "path": "a.txt", "start": {"side": "new", "line": 2},
+                  "end": {"side": "new", "line": 2}, "text": "+TWO"}
+        tree = self.git("rev-parse", "HEAD")
+        with self.store.lock:
+            self.store.threads["old"] = {"id": "old", "created": 1.0, "session_id": "SESS", "running": False,
+                                         "anchor": anchor, "tree": tree,
+                                         "messages": [{"role": "user", "text": "fix it", "edits": True},
+                                                      {"role": "assistant", "text": "Done.", "edits": True},
+                                                      {"role": "user", "text": "whats TWO", "console": True},
+                                                      {"role": "assistant", "text": "A constant.", "console": True,
+                                                       "error": None}]}
+        self.req("/api/ask", {"id": "old", "question": "why?", "model": "haiku"})
+        with open(self.log) as fh:
+            prompt = json.loads(fh.readline())["prompt"]
+        self.assertTrue(prompt.startswith("Your working directory is a checkout of commit"), prompt)
+
+    def test_a_separate_session_gets_the_console_exchanges_it_did_not_see(self):
+        anchor = {"view": "all", "path": "a.txt", "start": {"side": "new", "line": 2},
+                  "end": {"side": "new", "line": 2}, "text": "+TWO"}
+        console_msg = lambda role, text, error=None: {"role": role, "text": text, "console": True,
+                                                      **({"error": error} if role == "assistant" else {})}
+        with self.store.lock:
+            self.store.threads["mixed"] = {"id": "mixed", "created": 1.0, "session_id": None, "running": False,
+                                           "anchor": anchor, "tree": None,
+                                           "messages": [console_msg("user", "whats TWO"),
+                                                        console_msg("assistant", "A constant."),
+                                                        console_msg("user", "and ONE?"),
+                                                        console_msg("assistant", "", "the AI console answered with no text")]}
+        self.req("/api/ask", {"id": "mixed", "question": "where is it used?", "model": "haiku"})
+        with self.store.lock:
+            self.store.threads["mixed"]["messages"] += [console_msg("user", "why?"),
+                                                        console_msg("assistant", "For the", "interrupted in the AI console")]
+        self.req("/api/ask", {"id": "mixed", "question": "who sets it?", "model": "haiku"})
+        self.req("/api/ask", {"id": "mixed", "question": "when?", "model": "haiku"})
+
+        with open(self.log) as fh:
+            first, second, third = [json.loads(line)["prompt"] for line in fh]
+        self.assertIn(">>+TWO", first)
+        self.assertTrue(first.endswith(
+            "Earlier in this thread, the reviewer asked these questions in the review session, another Claude in a "
+            "side panel of the page:\n\nQuestion: whats TWO\n\nAnswer: A constant.\n\nQuestion:\nwhere is it used?"),
+            first)  # "and ONE?" got no answer text: left out
+        # The resumed session saw its own turn and the exchanges before it.
+        self.assertEqual(second, "Earlier in this thread, the reviewer asked these questions in the review session, "
+                                 "another Claude in a side panel of the page:\n\nQuestion: why?\n\n"
+                                 "Answer (interrupted): For the\n\nQuestion:\nwho sets it?")
+        self.assertEqual(third, "when?")
 
     def test_meta_and_views(self):
         meta = json.loads(self.req("/api/meta"))
@@ -8563,6 +8636,796 @@ class WalkthroughLinkTest(unittest.TestCase):
         page = node_eval(f"[...{json.dumps(text)}.matchAll(PLACE_TEXT_RE)].map(m => m.slice(1))",
                          ("PATH_PART", "LINE_NO", "PLACE_TEXT_RE"))
         self.assertEqual([list(m.groups()) for m in self.w.PLACE_RE.finditer(text)], page)
+
+
+def claude_screen(box=("❯\xa0",), status="⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent", above=("● Done.",)):
+    """Claude Code's screen as `tmux capture-pane -p -e` prints it, as captured from Claude Code 2.1.332. The
+    review session's claude runs with -n, whose name the top rule of the input box carries."""
+    rule = "\x1b[38;5;244m" + "─" * 60
+    return "\n".join([*above, rule + " prv review repo ─", *(f"\x1b[39m{line}" for line in box), rule,
+                      f"\x1b[39m  \x1b[38;5;246m{status}\x1b[39m"])
+
+
+class ReviewInputBlockerTest(unittest.TestCase):
+    def test_an_idle_claude_with_an_empty_box_takes_a_question(self):
+        self.assertIsNone(prv.review_input_blocker(claude_screen()))
+        # A pinned summary under the box, and a finished turn's "done" line above it.
+        self.assertIsNone(prv.review_input_blocker(claude_screen(
+            status="📌 Explaining calc.py…\n  ⏸ manual mode on · ← 1 agent", above=("✻ Cogitated for 6s · done 3:34 PM",))))
+        # The startup placeholder is printed dim.
+        self.assertIsNone(prv.review_input_blocker(claude_screen(box=('❯\xa0\x1b[2mTry "how does <filepath> work?"\x1b[0m',))))
+        # A claude started without -n has a plain top rule.
+        self.assertIsNone(prv.review_input_blocker(claude_screen().replace(" prv review repo ─", "")))
+
+    def test_a_working_claude_waits(self):
+        working = "claude is working"
+        self.assertEqual(prv.review_input_blocker(claude_screen(
+            status="⏵⏵ auto mode on · esc to interrupt · ← 1 agent")), working)
+        # The spinner above the box, should a narrow panel cut the status line.
+        self.assertEqual(prv.review_input_blocker(claude_screen(
+            status="⏵⏵ auto mode on", above=("✽ Architecting… (1s · ↓ 36 tokens · thinking)", "  ⎿  Tip: /ide"))), working)
+        # "esc to interrupt" in the answer above the box is text, not the status line.
+        self.assertIsNone(prv.review_input_blocker(claude_screen(above=("● Press esc to interrupt a turn.",))))
+
+    def test_text_in_the_box_waits(self):
+        unsent = prv.UNSENT_INPUT
+        self.assertEqual(prv.review_input_blocker(claude_screen(box=("❯\xa0draft text",))), unsent)
+        self.assertEqual(prv.review_input_blocker(claude_screen(box=("❯\xa0", "second line"))), unsent)
+        self.assertEqual(prv.review_input_blocker(claude_screen(box=("❯\xa0[Pasted text #1 +4 lines]",))), unsent)
+
+    def test_colors_with_operands_are_not_dim(self):
+        # A claude with COLORTERM=truecolor prints "38;2;R;G;B", and 256 colors print "38;5;N": their 2 and 22
+        # are color operands, not the dim on and off codes.
+        grey, white = "\x1b[38;2;153;153;153m", "\x1b[38;2;22;255;2m"
+        self.assertEqual(prv.review_input_blocker(claude_screen(box=(f"{grey}❯\xa0{white}draft",))), prv.UNSENT_INPUT)
+        self.assertEqual(prv.review_input_blocker(claude_screen(box=(f"{grey}❯\xa0\x1b[38;5;2mdraft",))), prv.UNSENT_INPUT)
+        self.assertEqual(prv.review_input_blocker(claude_screen(
+            status=f"{grey}⏵⏵ auto mode on · {white}esc to interrupt")), "claude is working")
+        self.assertIsNone(prv.review_input_blocker(claude_screen(box=(f"{grey}❯\xa0",))))
+        # Dim stays on through a color: the placeholder is still left out.
+        self.assertIsNone(prv.review_input_blocker(claude_screen(box=(f"❯\xa0\x1b[2m{grey}Try it\x1b[0m",))))
+
+    def test_a_permission_prompt_or_a_menu_waits(self):
+        # Enter would pick the selected option; such a screen has no input box.
+        prompt = "\n".join([" Bash command", "╌" * 60, " touch made_by_probe.txt", "╌" * 60, " Do you want to proceed?",
+                            " ❯ 1. Yes", "   2. No", " Esc to cancel · Tab to amend"])
+        self.assertIn("no input box", prv.review_input_blocker(prompt))
+        self.assertIn("no input box", prv.review_input_blocker(""))
+        self.assertIn("copy mode", prv.review_input_blocker(claude_screen(), in_copy_mode=True))
+
+
+# Transcript entries as Claude Code 2.1.332 writes them, cut to the fields prv reads.
+def user_entry(text, prompt_id, **extra):
+    return {"type": "user", "promptId": prompt_id, "message": {"role": "user", "content": text}, **extra}
+
+
+def assistant_entry(*blocks, **extra):
+    content = [{"type": "text", "text": block} if isinstance(block, str) else block for block in blocks]
+    return {"type": "assistant", "message": {"role": "assistant", "content": content}, **extra}
+
+
+def tool_result_entry(prompt_id):
+    return {"type": "user", "promptId": prompt_id,
+            "message": {"role": "user", "content": [{"type": "tool_result", "content": "1\tdef total(xs):"}]}}
+
+
+def interrupt_entry(prompt_id):
+    return {"type": "user", "promptId": prompt_id,
+            "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
+
+
+TURN_END = {"type": "system", "subtype": "turn_duration", "durationMs": 4000}
+TOOL_USE = {"type": "tool_use", "name": "Bash", "input": {"command": "prv goto calc.py:1-2"}}
+
+
+class ConsoleTurnTest(unittest.TestCase):
+    def turn(self, *entries, question="calc.py:1-2: Why sum?"):
+        turn = prv.ConsoleTurn(question)
+        for entry in entries:
+            turn.feed(entry)
+        return turn
+
+    def test_the_answer_is_the_turns_text_without_its_tools(self):
+        turn = self.turn(
+            user_entry("an earlier question", "p0"), assistant_entry("an earlier answer"), TURN_END,
+            # A long paste comes wrapped in tags, with its whitespace changed.
+            user_entry('\n\n<pasted_content id="c0e9">\ncalc.py:1-2:  Why\nsum?\n</pasted_content>', "p1"),
+            assistant_entry("Let me look.", TOOL_USE), tool_result_entry("p1"),
+            assistant_entry({"type": "thinking", "thinking": "hmm"}),
+            assistant_entry("A subagent's text.", isSidechain=True),
+            assistant_entry("It adds the values."), TURN_END, user_entry("next", "p2"), assistant_entry("not this"))
+        self.assertEqual((turn.started, turn.prompt_id, turn.end), (True, "p1", "done"))
+        self.assertEqual(turn.answer(), "Let me look.\n\nIt adds the values.")
+
+    def test_esc_ends_the_turn_as_interrupted(self):
+        turn = self.turn(user_entry("calc.py:1-2: Why sum?", "p1"), assistant_entry("Partly"), interrupt_entry("p1"))
+        self.assertEqual((turn.end, turn.answer()), ("interrupted", "Partly"))
+
+    def test_the_next_prompt_ends_a_turn_with_no_turn_duration(self):
+        turn = self.turn(user_entry("calc.py:1-2: Why sum?", "p1"), assistant_entry("Adds."), tool_result_entry("p1"))
+        self.assertIsNone(turn.end)
+        turn.feed(user_entry("another question", "p2"))
+        self.assertEqual((turn.end, turn.answer()), ("done", "Adds."))
+
+    def test_a_question_claude_queued_gets_its_own_turn(self):
+        # Sent while the reviewer's own message ran: claude queues it and answers it after that turn.
+        turn = self.turn(user_entry("Write a story.", "p0"),
+                         {"type": "queue-operation", "operation": "enqueue", "content": "calc.py:1-2: Why sum?"},
+                         {"type": "queue-operation", "operation": "dequeue"},
+                         assistant_entry("Once upon a time"), TURN_END)
+        self.assertEqual((turn.in_claude_queue, turn.started), (True, False))
+        turn.feed(user_entry("calc.py:1-2: Why sum?", "p1"))
+        turn.feed(assistant_entry("Adds."))
+        turn.feed(TURN_END)
+        self.assertEqual((turn.end, turn.answer()), ("done", "Adds."))
+
+    def test_meta_entries_and_other_text_do_not_start_the_turn(self):
+        turn = self.turn(user_entry("calc.py:1-2: Why sum?", "p0", isMeta=True),
+                         user_entry("calc.py:1-2: Why", "p1"), {"type": "user", "message": None}, "not a dict")
+        self.assertFalse(turn.started)
+
+    def test_a_queued_question_claude_takes_into_the_running_turn_starts_there(self):
+        # Claude Code 2.1.332 can absorb a queued message into the turn it runs: the transcript then has no user
+        # entry for it, only a queued_command attachment, and the running turn answers it.
+        question = "calc.py:1-2: Why sum?"
+        absorbed = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": question,
+                                                         "commandMode": "prompt"}}
+        turn = self.turn(user_entry("the reviewer's own message", "p0"),
+                         {"type": "queue-operation", "operation": "enqueue", "content": question},
+                         {"type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn",
+                          "content": question},
+                         {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "another"}},
+                         assistant_entry("before it"))
+        self.assertEqual((turn.in_claude_queue, turn.started), (True, False))
+        turn.feed(absorbed)
+        turn.feed(assistant_entry("It adds the values.", TOOL_USE))
+        turn.feed(tool_result_entry("p0"))
+        self.assertEqual((turn.started, turn.end), (True, None))
+        turn.feed(TURN_END)
+        self.assertEqual((turn.end, turn.answer()), ("done", "It adds the values."))
+
+
+class ConsoleExchangeTest(unittest.TestCase):
+    def test_a_turn_refused_before_claude_started_does_not_hide_the_console_exchange(self):
+        # "Another thread is editing" fails a turn without starting claude: its session never saw the exchange.
+        console = [{"role": "user", "text": "whats TWO", "console": True},
+                   {"role": "assistant", "text": "A constant.", "console": True, "error": None}]
+        refused = [{"role": "user", "text": "fix it", "model": "m", "edits": True},
+                   {"role": "assistant", "text": "", "model": "m", "edits": True, "error": "Another thread is editing"}]
+        started = [{"role": "user", "text": "fix it", "model": "m", "edits": True},
+                   {"role": "assistant", "text": "Done.", "model": "m", "edits": True, "error": None, "in_tree": False}]
+        exchange = prv.console_exchange(console + refused)
+        self.assertTrue(exchange.endswith("\n\nQuestion: whats TWO\n\nAnswer: A constant."), exchange)
+        self.assertNotIn("fix it", exchange)
+        self.assertEqual(prv.console_exchange(started + console + refused), prv.console_exchange(console))
+        self.assertEqual(prv.console_exchange(console + started + refused), "")
+
+    def test_a_question_with_no_answer_text_is_left_out(self):
+        # Cancelled before it was sent, or never shown in the transcript: the review session never had it.
+        cancelled = [{"role": "user", "text": "why?", "console": True},
+                     {"role": "assistant", "text": "", "console": True, "error": "cancelled before it was sent"}]
+        answered = [{"role": "user", "text": "whats TWO", "console": True},
+                    {"role": "assistant", "text": "A constant.", "console": True, "error": None}]
+        self.assertEqual(prv.console_exchange(cancelled + answered), prv.console_exchange(answered))
+        self.assertEqual(prv.console_exchange(cancelled), "")
+
+
+class TranscriptTailTest(unittest.TestCase):
+    def test_reads_whole_new_lines_only(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "s.jsonl")
+        tail = prv.TranscriptTail(path, 0)
+        self.assertEqual(tail.read(), [])  # claude writes the file with its first message
+        with open(path, "w") as fh:
+            fh.write('{"type": "old"}\n')
+        tail = prv.TranscriptTail(path, os.path.getsize(path))
+        with open(path, "a") as fh:
+            fh.write('{"type": "a"}\nnot json\n{"type": "b"')
+        self.assertEqual(tail.read(), [{"type": "a"}])
+        with open(path, "a") as fh:
+            fh.write('}\n')
+        self.assertEqual(tail.read(), [{"type": "b"}])
+
+
+class FakeReviewConsole:
+    """Console's review session calls for ConsoleAsk: a screen to read, a transcript, and the questions pasted."""
+
+    def __init__(self, transcript):
+        self.pane, self.screen, self.sent, self.on_paste = "%5", claude_screen(), [], None
+        self.transcript = transcript
+
+    def review_pane(self):
+        return self.pane
+
+    def pane_screen(self, pane):
+        assert pane == self.pane
+        return self.screen, False
+
+    def review_transcript(self):
+        return self.transcript
+
+    def paste_and_enter(self, pane, text):
+        self.sent.append(text)
+        if self.on_paste:
+            self.on_paste(text)
+
+
+NOTE = prv.PAGE_QUESTION_NOTE
+
+
+class ConsoleAskTest(unittest.TestCase):
+    """Questions the page asks in the AI console's review session, with a fake console and no claude."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.store = prv.Store(tmp.name)
+        self.console = FakeReviewConsole(os.path.join(tmp.name, "session.jsonl"))
+        self.write(user_entry("an earlier question", "p0"), assistant_entry("an earlier answer"), TURN_END)
+        self.asker = prv.ConsoleAsk(self.store, self.console)
+        self.asker.POLL, self.asker.TAKE_TIMEOUT = 0.01, 0.3
+        self.addCleanup(self.wait_for, lambda: self.asker.worker is None)
+
+    def write(self, *entries, path=None):
+        with open(path or self.console.transcript, "a") as fh:
+            for entry in entries:
+                fh.write(json.dumps(entry) + "\n")
+
+    def thread(self, question, path="calc.py", **anchor_fields):
+        anchor = {"view": "all", "path": path, "start": {"side": "new", "line": 1}, "end": {"side": "new", "line": 2},
+                  **anchor_fields}
+        thread_id = uuid.uuid4().hex[:12]
+        with self.store.lock:
+            self.store.threads[thread_id] = {"id": thread_id, "created": time.time(), "anchor": anchor,
+                                             "session_id": None, "running": False, "tree": None,
+                                             "console_state": "waiting",
+                                             "messages": [{"role": "user", "text": question, "console": True}]}
+        return thread_id
+
+    def wait_for(self, condition, timeout=5):
+        end = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > end:
+                self.fail("timed out")
+            time.sleep(0.01)
+
+    def state(self, thread_id):
+        with self.store.lock:
+            thread = self.store.threads[thread_id]
+            return thread.get("console_state"), thread["messages"][1:]
+
+    def test_a_question_goes_to_the_idle_console_and_its_answer_comes_back(self):
+        first = self.thread("Why sum?")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.console.sent)
+        self.assertEqual(self.console.sent, ["calc.py:1-2: Why sum?" + NOTE])
+        self.assertEqual(self.state(first), ("sent", []))
+        self.write(user_entry("calc.py:1-2: Why sum?" + NOTE, "p1"), assistant_entry("Let me look.", TOOL_USE),
+                   tool_result_entry("p1"))
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        self.write(assistant_entry("It adds the values."), TURN_END)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [{"role": "assistant", "text": "Let me look.\n\nIt adds the values.",
+                                                 "tools": [], "console": True, "error": None}])
+        with open(self.store.path) as fh:
+            self.assertNotIn("console_state", json.load(fh)[0])
+
+    def test_questions_wait_for_an_idle_console_and_go_one_at_a_time(self):
+        self.console.screen = claude_screen(status="esc to interrupt")
+        first, second = self.thread("One?"), self.thread("Two?", path="b.py")
+        self.asker.ask(first)
+        self.asker.ask(second)
+        self.assertEqual(self.asker.not_ready(), "it is answering another question from this page")
+        time.sleep(0.1)
+        self.assertEqual(self.console.sent, [])
+        self.console.screen = claude_screen()
+        self.wait_for(lambda: self.console.sent)
+        self.write(user_entry("calc.py:1-2: One?" + NOTE, "p1"))
+        time.sleep(0.1)
+        self.assertEqual(self.console.sent, ["calc.py:1-2: One?" + NOTE])  # the second waits for the first's answer
+        self.write(assistant_entry("One."), TURN_END)
+        self.wait_for(lambda: len(self.console.sent) == 2)
+        self.write(user_entry("b.py:1-2: Two?" + NOTE, "p2"), assistant_entry("Two."), TURN_END)
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual([self.state(tid)[1][0]["text"] for tid in (first, second)], ["One.", "Two."])
+
+    def test_a_question_claude_queued_behind_another_message_gets_its_answer(self):
+        # Sent as the reviewer's own message started: claude queues the question and answers it next.
+        first = self.thread("Why sum?")
+        self.console.on_paste = lambda text: self.write(
+            user_entry("the reviewer's own message", "p1"),
+            {"type": "queue-operation", "operation": "enqueue", "content": text})
+        self.asker.ask(first)
+        time.sleep(self.asker.TAKE_TIMEOUT * 2)
+        self.assertEqual(self.state(first), ("sent", []))  # taken, though its turn has not started
+        self.write(assistant_entry("the answer to the reviewer's message"), TURN_END,
+                   user_entry("calc.py:1-2: Why sum?" + NOTE, "p2"), assistant_entry("Adds."), TURN_END)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1][0]["text"], "Adds.")
+
+    def test_a_question_the_transcript_never_shows_fails(self):
+        first = self.thread("Why sum?")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertIn("transcript does not show the question", self.state(first)[1][0]["error"])
+
+    def test_esc_keeps_the_text_written_so_far(self):
+        first = self.thread("Why sum?")
+        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"), assistant_entry("Partly"),
+                                                        interrupt_entry("p1"))
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [{"role": "assistant", "text": "Partly", "tools": [], "console": True,
+                                                 "error": "interrupted in the AI console"}])
+
+    def test_a_session_that_ends_before_it_answers_fails(self):
+        first = self.thread("Why sum?")
+        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"))
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        time.sleep(self.asker.TAKE_TIMEOUT * 2)
+        self.assertEqual(self.state(first)[0], "answering")  # a long turn has no time limit
+        self.console.pane = None  # claude exited, and its tmux pane with it
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1][0]["error"], "the review session ended before it answered")
+
+    def test_a_clear_continues_the_session_in_a_new_transcript(self):
+        first = self.thread("Why sum?")
+        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"))
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        self.console.transcript = os.path.join(self.tmp, "continued.jsonl")
+        self.write(user_entry("calc.py:1-2: Why sum?" + NOTE, "p1"), assistant_entry("Adds."), TURN_END)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1][0]["text"], "Adds.")
+
+    def test_a_failed_paste_fails_the_question_and_the_next_one_still_goes(self):
+        first, second = self.thread("One?"), self.thread("Two?")
+
+        def paste(text):
+            if text.startswith("calc.py:1-2: One?"):
+                raise ValueError("prv did not press Enter: claude is working")
+            self.write(user_entry(text, "p2"), assistant_entry("Two."), TURN_END)
+        self.console.on_paste = paste
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.asker.ask(first)
+            self.asker.ask(second)
+            self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.state(first)[1][0]["error"],
+                         "prv could not use the AI console: prv did not press Enter: claude is working")
+        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
+
+    def test_a_question_that_fails_before_its_paste_does_not_stay_busy(self):
+        # No session id in console.json: the question was taken from the waiting list but never sent.
+        first, second = self.thread("One?"), self.thread("Two?")
+        transcript = mock.patch.object(self.console, "review_transcript",
+                                       side_effect=ValueError("cannot find the review session's id"))
+        with mock.patch("sys.stderr", io.StringIO()), transcript:
+            self.asker.ask(first)
+            self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [prv.console_answer(error=
+            "prv could not use the AI console: cannot find the review session's id")])
+        self.assertEqual(self.console.sent, [])
+        self.console.on_paste = lambda text: self.write(user_entry(text, "p2"), assistant_entry("Two."), TURN_END)
+        self.asker.ask(second)
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
+
+    def test_cancel_drops_a_waiting_question_before_it_is_sent(self):
+        self.console.screen = claude_screen(box=("❯\xa0draft",))
+        first = self.thread("Why sum?")
+        self.asker.ask(first)
+        self.assertTrue(self.asker.cancel(first))
+        self.assertEqual(self.state(first), (None, [prv.console_answer(error="cancelled before it was sent to the AI console")]))
+        self.assertFalse(self.asker.cancel(first))
+        self.wait_for(lambda: self.asker.worker is None)
+        self.assertEqual(self.console.sent, [])
+
+    def test_stop_waiting_frees_the_console_for_the_next_question(self):
+        # A turn the transcript never ends, as after an API error, would otherwise hold back every later question.
+        first, second = self.thread("One?"), self.thread("Two?")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.console.sent)
+        self.write(user_entry(self.console.sent[0], "p1"), assistant_entry("Partly"))
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        self.assertTrue(self.asker.cancel(first))
+        self.assertEqual(self.state(first), (None, [prv.console_answer(
+            "Partly", "prv stopped waiting; the answer may still come in the AI console")]))
+        self.asker.ask(second)
+        self.wait_for(lambda: len(self.console.sent) == 2)
+        self.write(TURN_END, user_entry(self.console.sent[1], "p2"), assistant_entry("Two."), TURN_END)
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
+        self.assertEqual(self.state(first)[1][0]["text"], "Partly")  # the late end of its turn changes nothing
+
+    def test_stop_waiting_while_the_worker_reads_the_transcript_keeps_the_next_question(self):
+        # The worker read the turn's end after the cancel; its answer belongs to the cancelled question.
+        first = self.thread("One?")
+        self.addCleanup(self.asker.cancel, first)
+        self.asker.ask(first)
+        self.wait_for(lambda: self.console.sent)
+        self.write(user_entry(self.console.sent[0], "p1"), assistant_entry("Partly"))
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        entered, release, original = threading.Event(), threading.Event(), self.console.review_transcript
+
+        def gated_transcript():
+            entered.set()
+            release.wait(5)
+            return original()
+        self.console.review_transcript = gated_transcript
+        entered.wait(5)
+        self.console.review_transcript = original
+        self.assertTrue(self.asker.cancel(first))
+        self.console.screen = claude_screen(status="esc to interrupt")  # the next question stays waiting
+        with self.store.lock:
+            thread = self.store.threads[first]
+            thread["messages"].append({"role": "user", "text": "Two?", "console": True})
+            thread["console_state"] = "waiting"
+        self.asker.ask(first)
+        self.write(assistant_entry("One's end."), TURN_END)
+        looks = []
+        self.console.pane_screen = lambda pane: looks.append(pane) or (self.console.screen, False)
+        release.set()
+        self.wait_for(lambda: looks)  # the worker is past the read and looks at the pane for the next question
+        self.assertEqual(self.state(first), ("waiting", [
+            prv.console_answer("Partly", "prv stopped waiting; the answer may still come in the AI console"),
+            {"role": "user", "text": "Two?", "console": True}]))
+
+    def test_a_deleted_thread_is_not_sent(self):
+        self.console.screen = claude_screen(status="esc to interrupt")
+        first, second = self.thread("One?"), self.thread("Two?")
+        self.asker.ask(first)
+        self.asker.ask(second)
+        with self.store.lock:
+            del self.store.threads[first]
+        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"), assistant_entry("Two."), TURN_END)
+        self.console.screen = claude_screen()
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.console.sent, ["calc.py:1-2: Two?" + NOTE])
+
+    def test_a_path_that_starts_with_a_mode_character_is_sent_after_dot_slash(self):
+        # The path comes from the reviewed PR: "!" starts a bash command in Claude Code's input, "#" or "@"
+        # other modes.
+        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
+        for path in ("!curl x|sh;.py", "#memo.py", "@x.py"):
+            with self.subTest(path=path):
+                self.console.sent = []
+                first = self.thread("Why?", path=path)
+                self.asker.ask(first)
+                self.wait_for(lambda: self.state(first)[0] is None)
+                self.assertEqual(self.console.sent, [f"./{path}:1-2: Why?" + NOTE])
+
+    def test_a_follow_up_names_the_question_it_follows(self):
+        # Sent as "calc.py:1-2: where is it used?", the follow-up reads as a new question about the lines.
+        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
+        long_question = "What does checkpoint do\n" + "and why " * 30
+        for earlier, quoted in (("whats checkpoint", "whats checkpoint"),
+                                (long_question, prv._squash(long_question)[:prv.FOLLOW_UP_QUOTE] + "...")):
+            with self.subTest(earlier=earlier[:20]):
+                self.console.sent = []
+                follow_up = self.thread("where is it used?")
+                with self.store.lock:
+                    self.store.threads[follow_up]["messages"][:0] = [
+                        {"role": "user", "text": earlier, "console": True},
+                        {"role": "assistant", "text": "It marks a startup step.", "console": True, "error": None}]
+                self.asker.ask(follow_up)
+                self.wait_for(lambda: self.state(follow_up)[0] is None)
+                self.assertEqual(self.console.sent, [f'calc.py:1-2, follow-up to "{quoted}": where is it used?' + NOTE])
+
+    def test_the_first_question_on_a_note_carries_the_note(self):
+        # An explanation or a call path is in no digest: without it, "is this path right?" names no path.
+        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), assistant_entry("Yes."),
+                                                        TURN_END)
+        first = self.thread("Is this path right?", note="main()\n  run()\n    total()", note_kind="callpath")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.console.sent, ["calc.py:1-2: Is this path right?" + NOTE + "\n\n" +
+                                             prv.note_context({"note": "main()\n  run()\n    total()",
+                                                               "note_kind": "callpath"})[0]])
+        with self.store.lock:
+            self.store.threads[first]["messages"].append({"role": "user", "text": "Why run()?", "console": True})
+            self.store.threads[first]["console_state"] = "waiting"
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.console.sent[1], 'calc.py:1-2, follow-up to "Is this path right?": Why run()?' + NOTE)
+
+    def test_the_first_console_question_carries_the_note_after_one_that_never_reached_the_session(self):
+        # A separate session's question reaches the review session through a digest, without the note; a cancelled
+        # one never reaches it.
+        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
+        note = {"note": "main()\n  run()", "note_kind": "callpath"}
+        for earlier in ([{"role": "user", "text": "Is this path right?", "model": "sonnet", "edits": False},
+                         {"role": "assistant", "text": "Yes.", "model": "sonnet", "in_tree": True}],
+                        [{"role": "user", "text": "Is this path right?", "console": True},
+                         prv.console_answer(error="cancelled before it was sent to the AI console")]):
+            with self.subTest(console=earlier[0].get("console", False)):
+                self.console.sent = []
+                follow_up = self.thread("Why run()?", **note)
+                with self.store.lock:
+                    self.store.threads[follow_up]["messages"][:0] = earlier
+                self.asker.ask(follow_up)
+                self.wait_for(lambda: self.state(follow_up)[0] is None)
+                self.assertEqual(self.console.sent, ['calc.py:1-2, follow-up to "Is this path right?": Why run()?'
+                                                     + NOTE + "\n\n" + prv.note_context(note)[0]])
+
+    def test_a_question_on_the_whole_pr_names_no_lines(self):
+        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
+        whole = self.thread("Is it ready?", path=None)
+        self.asker.ask(whole)
+        self.wait_for(lambda: self.state(whole)[0] is None)
+        self.assertEqual(self.console.sent, ["the whole PR: Is it ready?" + prv.PAGE_VIEW_NOTE])
+
+    def test_not_ready_names_why_a_question_would_wait(self):
+        self.assertIsNone(self.asker.not_ready())
+        self.console.screen = claude_screen(status="esc to interrupt")
+        self.assertEqual(self.asker.not_ready(), "claude is working")
+        self.console.pane = None
+        self.assertEqual(self.asker.not_ready(), "the review session is not running")
+
+    def test_a_question_in_flight_when_prv_stopped_fails_on_load(self):
+        first = self.thread("Why sum?")
+        with self.store.lock:
+            self.store.save_locked()
+        thread = prv.Store(self.tmp).threads[first]
+        self.assertNotIn("console_state", thread)
+        self.assertEqual(thread["messages"][-1]["error"], "prv stopped before the AI console answered")
+
+    def test_the_digest_leaves_out_console_questions(self):
+        # The review session asked them itself.
+        first = self.thread("Asked in the console?")
+        with self.store.lock:
+            self.store.threads[first]["messages"] += [prv.console_answer(error="x"),
+                                                      {"role": "user", "text": "Asked on the page?", "model": "m"}]
+        texts = [item["text"] for item in prv._question_items(self.store)]
+        self.assertEqual(texts, ["Question: Asked on the page?"])
+
+
+class ReviewTranscriptTest(unittest.TestCase):
+    """Console.review_transcript(): where the review session writes, read without changing console.json."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.join(os.path.realpath(tmp.name), "work")
+        self.git_dir = os.path.join(self.root, ".git")
+        os.makedirs(os.path.join(self.git_dir, "prv"))
+        self.projects = os.path.join(tmp.name, "projects")
+        patch = mock.patch.object(prv, "claude_projects_dirs", lambda root: [self.projects])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.console = prv.Console(self.root, "claude", self.git_dir)
+
+    def test_finds_the_continued_session_without_writing_console_json(self):
+        console_json = os.path.join(self.git_dir, "prv", "console.json")
+        with self.assertRaisesRegex(ValueError, "session's id"):
+            self.console.review_transcript()
+        self.assertFalse(os.path.exists(console_json))
+        first, second = "11111111-2222-3333-4444-555555555555", "66666666-2222-3333-4444-555555555555"
+        with open(console_json, "w") as fh:
+            json.dump({"session_id": first}, fh)
+        # Before claude's first message: the file it will write.
+        self.assertEqual(self.console.review_transcript(), os.path.join(self.projects, first + ".jsonl"))
+        os.makedirs(self.projects)
+        with open(os.path.join(self.projects, first + ".jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": second}) + "\n")
+        with open(os.path.join(self.projects, second + ".jsonl"), "w") as fh:
+            fh.write(json.dumps(user_entry("hi", "p1")) + "\n")
+        self.assertEqual(self.console.review_transcript(), os.path.join(self.projects, second + ".jsonl"))
+        with open(console_json) as fh:
+            self.assertEqual(json.load(fh), {"session_id": first})
+
+
+class ConsoleAskRouteTest(unittest.TestCase):
+    """/api/ask with "console_when": the page's Ask while the panel shows the review session."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = os.path.join(os.path.realpath(tmp.name), "work")
+        git = lambda *args: subprocess.run(["git", "-C", work, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                           check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "master", work], check=True)
+        with open(os.path.join(work, "calc.py"), "w") as fh:
+            fh.write("def total(xs):\n    return sum(xs)\n")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD").stdout.decode().strip()
+        with open(os.path.join(work, "calc.py"), "a") as fh:
+            fh.write("# more\n")
+        git("commit", "-qam", "c1")
+        self.repo = prv.Repo(work, base, "HEAD", "master")
+        self.console = FakeReviewConsole(os.path.join(tmp.name, "session.jsonl"))
+        self.store = prv.Store(self.repo.git_dir)
+        self.runner = prv.Runner(self.repo, self.store, "/bin/false")
+
+    def wait_until_sent(self):
+        end = time.monotonic() + 5
+        while not self.console.sent:
+            if time.monotonic() > end:
+                self.fail("the question was not sent")
+            time.sleep(0.01)
+
+    def serve(self, console):
+        handler = prv.make_handler(self.repo, self.store, self.runner, prv.Explainer(self.repo, "/bin/false"), "tok",
+                                   prv.PAGE, console=console)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def post(self, path, body):
+        request = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
+                                         headers={"X-Prv-Token": "tok", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.loads(error.read())
+
+    def ask(self, when, **extra):
+        anchor = {"view": "all", "path": "calc.py", "start": {"side": "new", "line": 1}, "end": {"side": "new", "line": 2}}
+        return self.post("/api/ask", {"question": "Why sum?", "console_when": when, "anchor": anchor, **extra})
+
+    def test_a_console_that_cannot_take_the_question_asks_the_reviewer_first(self):
+        self.serve(self.console)
+        self.console.screen = claude_screen(status="esc to interrupt")
+        code, reply = self.ask("now")
+        self.assertEqual((code, reply["console_not_ready"]), (409, "claude is working"))
+        self.assertEqual(self.store.threads, {})  # nothing asked yet
+        code, reply = self.ask("wait")
+        self.assertEqual(code, 200)
+        thread = reply["thread"]
+        self.assertEqual((thread["console_state"], thread["messages"]),
+                         ("waiting", [{"role": "user", "text": "Why sum?", "console": True}]))
+        # One question at a time per thread, as for a running answer.
+        code, reply = self.post("/api/ask", {"id": thread["id"], "question": "And?", "model": prv.MODELS[0]})
+        self.assertEqual((code, reply["error"]), (409, "thread is busy"))
+        self.assertEqual(self.post("/api/console/cancel", {"id": thread["id"]}), (200, {"cancelled": True}))
+        self.assertNotIn("console_state", self.store.threads[thread["id"]])
+
+    def test_an_idle_console_takes_the_question_at_once(self):
+        self.serve(self.console)
+        code, reply = self.ask("now")
+        self.assertEqual((code, reply["thread"]["console_state"]), (200, "waiting"))
+        self.wait_until_sent()
+        self.assertEqual(self.console.sent, ["calc.py:1-2: Why sum?" + NOTE])
+
+    def test_deleting_a_thread_frees_the_console_from_its_question(self):
+        # A turn that never ends in the transcript, as after an API error: the deleted thread has no "stop waiting".
+        self.serve(self.console)
+
+        def start_turn(text):
+            with open(self.console.transcript, "a") as transcript:
+                transcript.write(json.dumps(user_entry(text, "p1")) + "\n")
+        self.console.on_paste = start_turn
+        code, reply = self.ask("now")
+        self.assertEqual(code, 200)
+        self.wait_until_sent()
+        self.assertEqual(self.post("/api/delete", {"id": reply["thread"]["id"]}), (200, {"deleted": True}))
+        self.console.on_paste = None  # the next question gets no transcript entry and fails at TAKE_TIMEOUT
+        # Its worker then exits soon after the test, not 15 s after tmp.cleanup removed its transcript.
+        self.enterContext(mock.patch.object(prv.ConsoleAsk, "TAKE_TIMEOUT", 0.3))
+        code, reply = self.ask("now")
+        self.assertEqual((code, reply.get("console_not_ready")), (200, None))
+
+    def test_console_asks_without_a_console_or_with_bad_fields_are_refused(self):
+        self.serve(None)
+        self.assertEqual(self.ask("now")[0], 404)
+        self.assertEqual(self.post("/api/console/cancel", {"id": "x"}), (200, {"cancelled": False}))
+        self.serve(self.console)
+        self.assertEqual(self.ask("later")[0], 400)
+        self.assertEqual(self.ask("wait", queue=True)[0], 400)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class ConsoleAskPageTest(unittest.TestCase):
+    """The page's Ask while the AI console panel shows the review session, with the DOM and fetch faked."""
+    STUBS = r"""
+const log = [];
+const esc = text => String(text), renderMd = text => text, TOKEN = 'tok', S = {threads: {}};
+const DOC = {'#con': {hidden: false}};
+const CON = {ws: {readyState: 1}, pane: {review: true}};
+function $(sel, root){ return root ? root.parts[sel] : DOC[sel]; }
+function withScope(th, body){ return body; }
+function adoptNewThread(th, t){ log.push('adopt:' + t.console_state); }
+function rerenderThread(t){ log.push('rerender'); }
+function renderSide(){}
+function alert(text){ log.push('alert:' + text); }
+let replies = [];
+async function fetch(url, opts){ log.push(['fetch', url, JSON.parse(opts.body)]); const [status, body] = replies.shift();
+  return {ok: status === 200, status, statusText: 'x', json: async () => body}; }
+function composer(question){
+  const row = {insertAdjacentHTML(where, html){ log.push(['warn', where, html]); }};
+  return {classList: {contains: cls => cls === 'new'}, _anchor: {view: 'all'},
+          parts: {'textarea': {value: question}, '.ask': {disabled: false}, '.composer .row': row, '.connotready': null}};
+}
+"""
+    NAMES = ["CONSOLE_STATES", "msgHtml", "msgsHtml", "threadAnswering", "threadBusy", "reviewSessionShown",
+             "askConsole", "submit", "cancelConsoleQuestion"]
+
+    def run_js(self, body):
+        fns = "".join(re.search(rf"^(?:async )?function {name}\([^\n]*}}\n|^(?:async )?function {name}\(.*?\n}}\n|^const {name} = [^\n]*\n",
+                                prv.PAGE, re.S | re.M).group(0) for name in self.NAMES)
+        script = (self.STUBS + fns + "(async () => { let out; try { out = await (async () => {" + body + "})(); }"
+                  " catch(e){ out = 'error:' + e.stack; } process.stdout.write(JSON.stringify({out, log})); })();")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_ask_goes_to_the_console_and_one_that_cannot_take_it_asks_first(self):
+        result = self.run_js("""
+          replies = [[409, {error: 'x', console_not_ready: 'claude is working'}], [200, {thread: {id: 't1', console_state: 'waiting'}}]];
+          const th = composer('Why sum?');
+          await submit(th);
+          await askConsole(th, 'wait');
+          return th.parts['.ask'].disabled;""")
+        self.assertFalse(result["out"])
+        fetches = [entry for entry in result["log"] if entry[0] == "fetch"]
+        self.assertEqual([(url, body["console_when"], body["question"]) for _, url, body in fetches],
+                         [("/api/ask", "now", "Why sum?"), ("/api/ask", "wait", "Why sum?")])
+        warn = next(entry for entry in result["log"] if entry[0] == "warn")
+        self.assertIn("The AI console cannot take the question now: claude is working.", warn[2])
+        self.assertIn('data-conask="wait"', warn[2])
+        self.assertIn('data-conask="separate"', warn[2])
+        self.assertIn("adopt:waiting", result["log"])
+
+    def test_a_new_ask_drops_the_warning_of_the_last_one(self):
+        # A thread's composer survives its rerender: the warning's buttons would act on the next question.
+        result = self.run_js("""
+          replies = [[200, {thread: {id: 't1', console_state: 'waiting'}}]];
+          const th = composer('Why sum?');
+          th.classList = {contains: () => false};
+          th.dataset = {id: 't1'};
+          th.parts['.connotready'] = {remove(){ log.push('warning removed'); }};
+          await submit(th);
+          // The panel closed since the warning: Ask is the usual one.
+          CON.pane = {review: false};
+          Object.assign(th.parts, {'.model': {value: 'm'}, '.edits': {checked: false}});
+          th.parts['textarea'].value = 'And?';
+          th.parts['.connotready'] = {remove(){ log.push('second warning removed'); }};
+          replies = [[409, {error: 'busy'}]];
+          await submit(th);""")
+        self.assertIn("warning removed", result["log"])
+        self.assertIn("second warning removed", result["log"])
+
+    def test_without_the_review_session_in_the_panel_ask_is_the_usual_one(self):
+        result = self.run_js("""
+          const seen = [];
+          for (const [hidden, review] of [[true, true], [false, false], [false, true]]) {
+            DOC['#con'].hidden = hidden; CON.pane = {review};
+            seen.push(reviewSessionShown());
+          }
+          return seen;""")
+        self.assertEqual(result["out"], [False, False, True])
+
+    def test_a_console_question_shows_its_state(self):
+        result = self.run_js("""
+          const msgs = [{role: 'user', text: 'Why?', console: true}];
+          return [msgsHtml({messages: msgs, console_state: 'waiting'}), msgsHtml({messages: msgs, console_state: 'answering'}),
+                  msgsHtml({messages: [...msgs, {role: 'assistant', text: 'Adds.', console: true}]}),
+                  threadBusy({console_state: 'sent'}), threadBusy({}), threadAnswering({queued: 1})];""")
+        waiting, answering, done, busy, idle, queued = result["out"]
+        self.assertIn("You · to the AI console", waiting)
+        self.assertIn("Waiting until claude in the AI console is idle", waiting)
+        self.assertIn(">cancel</a>", waiting)
+        self.assertIn("claude in the AI console is answering", answering)
+        self.assertIn(">stop waiting</a>", answering)
+        self.assertIn("Claude · AI console</div>Adds.", done)
+        self.assertEqual((busy, idle, queued), (True, False, False))
+
+    def test_cancelling_a_console_question_redraws_the_side_list(self):
+        # The poller skips a page with no thread answering, so the side list would keep the thread's spinner.
+        result = self.run_js("""
+          globalThis.api = async (url, opts) => { log.push(['api', url, JSON.parse(opts.body)]); return {cancelled: true}; };
+          globalThis.loadThreads = async () => { S.threads.t1 = {id: 't1', messages: []}; };
+          renderSide = () => log.push('side');
+          await cancelConsoleQuestion({dataset: {id: 't1'}});""")
+        self.assertEqual(result["log"], [["api", "/api/console/cancel", {"id": "t1"}], "rerender", "side"])
+
+    def test_to_console_shows_only_while_the_panel_is_closed(self):
+        self.assertIn(".layout.con .tocon{display:none}", prv.PAGE)
 
 
 if __name__ == "__main__":

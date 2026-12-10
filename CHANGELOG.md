@@ -8,6 +8,14 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
   `path:line`, instead of pasting code or diffs into the panel.
 - AI console: `path:line` places, and function and type names the view's files define, are links in the
   panel, as in Claude's answers on the page.
+- AI console: while the panel shows the review session, **Ask** sends the question to that session, and
+  the answer also shows in the thread. When the console cannot take the question now, prv offers to send
+  it once claude is idle, or to ask a separate session. **To console** now only opens the panel, and
+  shows only while the panel is closed. A follow-up names the thread's earlier question, and a separate
+  claude that continues the thread gets the thread's console questions and answers. A note's text goes
+  with the thread's console questions until claude answers one. A question asked on the page moves the
+  page only when it asks to show a place. **stop waiting** frees the console from a question whose turn
+  never ends.
 
 ## 2026-12-09
 

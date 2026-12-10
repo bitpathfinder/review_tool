@@ -365,6 +365,24 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   most 9,000 characters; items that do not fit come with the next messages. Each text is cut at 600
   characters; `prv context --full` prints it whole. With no prv running, messages go through without a
   digest.
+- **Ask in the console:** while the panel shows the review session, **Ask** in a line's box sends the
+  question to that claude as `place: question` (`calc.py:9-10: why sum?`), and the answer also shows in
+  the thread on the page. The question tells claude that the page already shows those lines, so claude
+  runs `prv goto` only when the question asks to show a place. prv sends only when claude is idle, its
+  input box is empty, the pane is not in tmux copy mode, and no other question from the page is in the
+  console. Otherwise the line's box says why and offers two buttons: **Send when it is ready** waits,
+  then sends; **Ask in a separate session** asks a claude of its own, as without the console. A waiting
+  question has a **cancel** link. A sent one has **stop waiting**, for a turn that never ends in the
+  transcript, as after an API error: prv keeps the text so far and takes the next question.
+- **Console answers and follow-ups:** prv reads the answer from the session's transcript: all text
+  claude wrote in the turn, without its tool calls. A turn you end with Esc gives the text written up
+  to then, marked as interrupted. The review state digest leaves out console questions, because the
+  session has them already. A follow-up in the same thread names the question it follows
+  (`calc.py:9-10, follow-up to "why sum?": where is it used?`), so "it" means the thread's subject, not
+  the code on the lines. On a note (a GitHub comment, an AI finding, an explanation or a call path), the
+  note's text goes with the thread's console questions until claude answers one. A separate claude that
+  continues a thread gets the thread's console questions and answers it has not seen. **Add to batch**
+  always asks a separate claude.
 - **Links in the panel:** a place such as `calc.py:9-10` in the panel opens as `prv goto` opens it,
   with the line numbers the session sees. **Back** returns when the page did not have to switch or
   reload the view. A function or type name defined in the view's files opens its definition, or a list
@@ -375,11 +393,8 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
 - **Other sessions:** pick any tmux pane in the list and press **Connect**; the panel then opens on that
   pane until you pick another one or press **Review session**. The pane that last ran `prv goto` or
   `prv draft` is marked "last prv goto".
-- **To console** in a line's composer pastes the place (`src/foo.cc:120-135`) and the text into the
-  session's prompt, without Enter. tmux pastes it into the chosen pane itself; typing in the panel goes
-  to the window's active pane, as in your terminal. Connecting makes the chosen pane the active one.
-  Claude Code and current shells take a multi-line text as one paste; a program that does not ask
-  for bracketed pastes gets each line as if Enter were pressed.
+- **To console** in a line's box opens the panel. The button shows only while the panel is closed; with
+  the panel on the review session, **Ask** sends the question there.
 - The panel gets its own grouped tmux session, `prv-console-*`, so choosing a window there does not move
   your own tmux client. The window takes the size of the client used last, as tmux does by default, so
   typing in the panel resizes it in your terminal too, until you type there again.
