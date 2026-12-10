@@ -4995,12 +4995,15 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                     return self._json(console.review_session())
                 except (ValueError, OSError, GitError) as e:  # GitError: the context file's range
                     return self._json({"error": str(e)}, 400)
-            if u.path in ("/api/gh/draft", "/api/gh/submit"):
+            if u.path in ("/api/gh/draft", "/api/gh/submit", "/api/gh/post_reply"):
                 if github is None:
                     return self._json({"error": "GitHub is off: no gh, or --no-github"}, 400)
                 try:
                     if u.path == "/api/gh/submit":
                         return self._json(github.submit(str(body.get("event", "")), str(body.get("body") or "")))
+                    if u.path == "/api/gh/post_reply":
+                        github.post_reply(str(body.get("id", "")))
+                        return self._json({"posted": True})
                     if body.get("delete"):
                         return self._json({"deleted": github.delete_draft(str(body.get("id", "")))})
                     return self._json({"draft": github.save_draft(str(body.get("body") or ""), body.get("anchor"),
@@ -5835,12 +5838,7 @@ class GitHub:
         if not self.submitting.acquire(blocking=False):
             raise ChangeError("a review is being posted", 409)
         try:
-            with self.lock:
-                pr = self.data.get("pr") if self.fresh else None
-            target = gh_remote(self.repo.root, "upstream") or gh_remote(self.repo.root, "origin")
-            if not pr or not target:
-                raise ChangeError("no pull request read from GitHub in this run; press Refresh in the GitHub card")
-            path = f"repos/{target[0]}/{target[1]}/pulls/{pr['number']}"
+            path = self._pr_path()
             local, base = self.repo.head_sha(), self.repo.base
             drafts = self.drafts_at_head(local, base)
             lines = [d for d in drafts if "path" in d]
@@ -5928,6 +5926,33 @@ class GitHub:
         finally:
             self.submitting.release()
             self.start()  # show what GitHub has now
+
+    def _pr_path(self):
+        """The REST path of the PR this run read from GitHub. Raises ChangeError."""
+        with self.lock:
+            pr = self.data.get("pr") if self.fresh else None
+        target = gh_remote(self.repo.root, "upstream") or gh_remote(self.repo.root, "origin")
+        if not pr or not target:
+            raise ChangeError("no pull request read from GitHub in this run; press Refresh in the GitHub card")
+        return f"repos/{target[0]}/{target[1]}/pulls/{pr['number']}"
+
+    def post_reply(self, did):
+        """Posts one pending reply to its thread now; the other drafts stay pending. Raises ChangeError."""
+        if not self.submitting.acquire(blocking=False):
+            raise ChangeError("a review is being posted", 409)
+        try:
+            path = self._pr_path()
+            draft = next((d for d in self.drafts() if d["id"] == did and "reply_to" in d), None)
+            if draft is None:
+                raise ChangeError("no such pending reply", 404)
+            try:
+                gh_post(self.gh, f"{path}/comments/{draft['reply_to']}/replies", self.repo.root, {"body": draft["body"]})
+            except OSError as e:  # GhTimeout too: its message says to check the PR before posting again
+                raise ChangeError(str(e), 502)
+            self._forget({did})
+        finally:
+            self.submitting.release()
+        self.start()  # show the reply in its thread
 
     def _forget(self, ids):
         with self.dlock:
@@ -7677,7 +7702,7 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 .thread.gh.folded>:not(.thead){display:none}
 .thread.gh.folded>.m.gh.draft{display:block}.thread.gh.folded>.ghcomposer{display:flex}
 .m.gh.draft{background:var(--bg2)}
-.m.gh a[data-ghedit],.m.gh a[data-ghdel],.ghact a,#reviewcard a[data-ghdel]{cursor:pointer;color:var(--accent)}
+.m.gh a[data-ghedit],.m.gh a[data-ghdel],.m.gh a[data-ghpost],.ghact a,#reviewcard a[data-ghdel]{cursor:pointer;color:var(--accent)}
 .ghact{padding:4px 10px;font-size:12px}
 .ghcomposer{padding:6px 10px;display:flex;flex-direction:column;gap:6px}
 .ghcomposer .row{display:flex;gap:8px}.ghcomposer .sp{flex:1}
@@ -9172,7 +9197,8 @@ $('#ghfold').addEventListener('click', () => {
   if (a) keepAnchor(a);
 });
 function ghDraftHtml(d){
-  return `<div class="m gh draft" data-draft="${esc(d.id)}"><div class="who">Pending ${d.reply_to != null ? 'reply' : 'comment'}, posted with your review · <a data-ghedit="${esc(d.id)}">edit</a> · <a data-ghdel="${esc(d.id)}">delete</a></div><div class="dbody">${renderMd(d.body)}</div></div>`;
+  const post = d.reply_to != null ? ` · <a data-ghpost="${esc(d.id)}" title="Post this reply to its GitHub thread now; your other pending comments wait for the review">post now</a>` : '';
+  return `<div class="m gh draft" data-draft="${esc(d.id)}"><div class="who">Pending ${d.reply_to != null ? 'reply' : 'comment'}, posted with your review · <a data-ghedit="${esc(d.id)}">edit</a> · <a data-ghdel="${esc(d.id)}">delete</a>${post}</div><div class="dbody">${renderMd(d.body)}</div></div>`;
 }
 function ghReplies(t){
   // Threads read before prv kept their first comment's id cannot take a reply until GitHub is read again.
@@ -9258,6 +9284,17 @@ document.addEventListener('click', async e => {
   if (del) {
     if (!confirm('Delete this pending GitHub comment?')) return;
     try { await api('/api/gh/draft', {method:'POST', body:JSON.stringify({id: del.dataset.ghdel, delete: true})}); } catch(err){ return alert(err.message); }
+    await loadGitHub();
+    if (!$('#reviewcard').hidden) openReview(true);
+    return;
+  }
+  const post = e.target.closest('[data-ghpost]');
+  if (post) {
+    if (post.dataset.posting || !confirm('Post this reply to GitHub now?')) return;
+    post.dataset.posting = '1';  // a second click while the first posts would post the reply twice
+    post.textContent = 'posting…';
+    try { await api('/api/gh/post_reply', {method:'POST', body:JSON.stringify({id: post.dataset.ghpost})}); }
+    catch(err){ alert(err.message); }
     await loadGitHub();
     if (!$('#reviewcard').hidden) openReview(true);
     return;

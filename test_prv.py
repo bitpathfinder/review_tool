@@ -935,6 +935,34 @@ class GitHubTest(unittest.TestCase):
         self.assertEqual(reply, {"path": "repos/scylla/db/pulls/55/comments/1/replies", "body": {"body": "a reply"}})
         self.assertEqual(gh.drafts(), [])
 
+    def test_post_now_posts_one_reply_and_keeps_the_other_drafts(self):
+        gh = self.review_pr("b" * 40, **{"POST repos/scylla/db/pulls/55/comments/1/replies": {"id": 9}})
+        line = {"view": "all", "path": "a.txt", "start": {"side": "new", "line": 6}, "end": {"side": "new", "line": 6},
+                "head": self.git_head()}
+        comment = gh.save_draft("a line comment", line)
+        reply = gh.save_draft("a reply", reply_to=1)
+        later = gh.save_draft("a later reply", reply_to=1)
+        # HEAD is not the PR head: a reply has no line numbers, so it posts all the same.
+        gh.post_reply(reply["id"])
+        self.assertEqual(self.posts(), [{"path": "repos/scylla/db/pulls/55/comments/1/replies",
+                                         "body": {"body": "a reply"}}])
+        self.assertEqual([d["id"] for d in gh.drafts()], [comment["id"], later["id"]])
+        for did in (comment["id"], reply["id"], "nope"):  # a line comment waits for the review; a posted reply is no longer pending
+            with self.subTest(did=did), self.assertRaises(prv.ChangeError) as cm:
+                gh.post_reply(did)
+            self.assertEqual(cm.exception.status, 404)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_post_now_keeps_a_reply_github_refuses(self):
+        gh = self.review_pr(self.git_head(), **{"POST repos/scylla/db/pulls/55/comments/1/replies": "!"})
+        reply = gh.save_draft("a reply", reply_to=1)
+        with self.assertRaises(prv.ChangeError) as cm:
+            gh.post_reply(reply["id"])
+        self.assertEqual(cm.exception.status, 502)
+        self.assertEqual([d["body"] for d in gh.drafts()], ["a reply"])
+        self.assertTrue(gh.submitting.acquire(blocking=False))  # released for the next post or review
+        gh.submitting.release()
+
     def test_comment_written_in_a_commit_goes_on_that_commit(self):
         g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=self.root,
                                       check=True, capture_output=True)
@@ -9429,10 +9457,11 @@ function composer(question){
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
-class NavPlaceJumpPageTest(unittest.TestCase):
-    """Back after a place from /api/nav, with the page's code in node."""
+class NavAndDraftPageTest(unittest.TestCase):
+    """Back after a place from /api/nav, and the post now link of a pending reply, with the page's code in node."""
     STUBS = r"""
 const log = [];
+const esc = text => String(text), renderMd = text => text;
 const S = {seq: 1};
 let moved = true, switchesView = false;
 function backFrom(){ return {seq: S.seq, path: 'a.txt', line: 3}; }
@@ -9442,7 +9471,7 @@ function pushBack(from){ log.push('back:' + from.path + ':' + from.line); }
 
     def run_js(self, body):
         fns = "".join(re.search(rf"^(?:async )?function {name}\(.*?\n}}\n", prv.PAGE, re.S | re.M).group(0)
-                      for name in ("navPlaceJump",))
+                      for name in ("navPlaceJump", "ghDraftHtml"))
         script = self.STUBS + fns + "(async () => { const out = await (async () => {" + body + "})();" \
                  " process.stdout.write(JSON.stringify({out, log})); })();"
         return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
@@ -9453,6 +9482,13 @@ function pushBack(from){ log.push('back:' + from.path + ':' + from.line); }
           moved = false; await navPlaceJump({path: 'c.txt', line: 1});  // the view does not have the place
           moved = true; switchesView = true; await navPlaceJump({path: 'd.txt', line: 1});""")
         self.assertEqual(result["log"], ["back:a.txt:3"])
+
+    def test_only_a_pending_reply_has_post_now(self):
+        result = self.run_js("""return [ghDraftHtml({id: 'r1', reply_to: 7, body: 'x'}),
+                                        ghDraftHtml({id: 'c1', path: 'a.txt', body: 'y'})];""")
+        reply, comment = result["out"]
+        self.assertIn('data-ghpost="r1"', reply)
+        self.assertNotIn("data-ghpost", comment)
 
 
 if __name__ == "__main__":

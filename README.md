@@ -261,8 +261,10 @@ saves the text as a pending comment in `<git-dir>/prv/github-drafts.json` and sh
 with edit and delete. **Review** in the header lists the pending comments and posts them, with an
 optional summary, as a GitHub review:
 Comment, Approve or Request changes. Replies go to their threads in the same step. prv asks before it
-posts. A comment or reply that GitHub refuses stays pending. A comment goes on lines of one hunk of the
-PR's diff, as GitHub requires, so lines that only "Whole file" or the unfold buttons show take none.
+posts. A comment or reply that GitHub refuses stays pending. **post now** on a pending reply posts just
+that reply to its thread; the other pending comments wait for the review. A comment goes on lines of one
+hunk of the PR's diff, as GitHub requires, so lines that only "Whole file" or the unfold buttons show
+take none.
 
 A comment written in a commit's view goes on that commit, as in GitHub's commit-by-commit review. It
 shows in that commit's view, and in "All changes" unless a later commit changes its lines; GitHub then marks

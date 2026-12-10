@@ -17,6 +17,7 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
   page only when it asks to show a place. **stop waiting** frees the console from a question whose turn
   never ends.
 - **← Back** also returns from a place Claude showed with `prv goto`, when the view stayed the same.
+- GitHub: **post now** on a pending reply posts just that reply, without a review.
 
 ## 2026-12-09
 
