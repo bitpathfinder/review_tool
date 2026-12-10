@@ -7867,7 +7867,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <button id="ghfold" hidden title="Hide or show the GitHub review threads beside the diff; your pending comments stay">Hide GitHub</button>
 <button id="ghresolved" hidden title="Shrink the resolved GitHub threads to one line, or show them whole">Hide resolved</button>
 <button id="xtoggle" hidden title="Show or hide the explanations next to the diff">Notes</button>
-<button id="back" hidden title="Back to where you jumped to a definition from (b)">← Back</button>
+<button id="back" hidden title="Back to where you were before the last jump: a link, a definition or a place Claude showed (b)">← Back</button>
 <button id="chprev" title="Previous change (p)" aria-label="Previous change">↑</button><button id="chnext" title="Next change (n)" aria-label="Next change">↓</button>
 <button id="split" title="Switch between unified and side-by-side diff">Split</button>
 <select id="theme" title="Color theme"></select>
@@ -10559,13 +10559,19 @@ async function navLoop(){
       // The timeout ends a poll stuck on a connection that died, as after a laptop's sleep.
       const r = await api('/api/nav' + (after === null ? '' : `?after=${after}&wait=25`), {signal: AbortSignal.timeout(35000)});
       if (r.disabled) return;
-      if (after !== null && r.place) goPlace(r.place);
+      if (after !== null && r.place) navPlaceJump(r.place);
       after = r.seq;
     } catch(e){
       if (/^wrong token/.test(e.message)) return;  // another prv now: its places are not for this page
       await new Promise(res => setTimeout(res, 5000));  // prv stopped or restarting
     }
   }
+}
+// A place from /api/nav (prv goto, or a prv link opened elsewhere). Back returns to where the reviewer was;
+// a jump to another view drops Back, as setView() does.
+async function navPlaceJump(place){
+  const from = backFrom();
+  if (await goPlace(place) && from && S.seq === from.seq) pushBack(from);
 }
 function navLabel(p){ return `${p.path}:${p.line}${p.end > p.line ? '-' + p.end : ''}`; }
 function navAsk(p){ return p.link ? 'The link asks to show' : 'Claude asked to show'; }

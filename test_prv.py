@@ -9428,5 +9428,32 @@ function composer(question){
         self.assertIn(".layout.con .tocon{display:none}", prv.PAGE)
 
 
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class NavPlaceJumpPageTest(unittest.TestCase):
+    """Back after a place from /api/nav, with the page's code in node."""
+    STUBS = r"""
+const log = [];
+const S = {seq: 1};
+let moved = true, switchesView = false;
+function backFrom(){ return {seq: S.seq, path: 'a.txt', line: 3}; }
+async function goPlace(place){ if (switchesView) S.seq++; return moved; }
+function pushBack(from){ log.push('back:' + from.path + ':' + from.line); }
+"""
+
+    def run_js(self, body):
+        fns = "".join(re.search(rf"^(?:async )?function {name}\(.*?\n}}\n", prv.PAGE, re.S | re.M).group(0)
+                      for name in ("navPlaceJump",))
+        script = self.STUBS + fns + "(async () => { const out = await (async () => {" + body + "})();" \
+                 " process.stdout.write(JSON.stringify({out, log})); })();"
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_back_returns_from_a_place_claude_showed_in_the_same_view(self):
+        result = self.run_js("""
+          await navPlaceJump({path: 'b.txt', line: 9});
+          moved = false; await navPlaceJump({path: 'c.txt', line: 1});  // the view does not have the place
+          moved = true; switchesView = true; await navPlaceJump({path: 'd.txt', line: 1});""")
+        self.assertEqual(result["log"], ["back:a.txt:3"])
+
+
 if __name__ == "__main__":
     unittest.main()

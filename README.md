@@ -316,7 +316,8 @@ numbers. Lines outside the diff open with **Whole file**. A file the view does n
 source popup. Without `--view`, a file with uncommitted changes opens in "Uncommitted changes", since
 the session reads those line numbers, and any other file in "All changes". When a composer on the page
 holds unsent text, the page does not leave or reload the view; it shows a notice with a **Go** link
-instead. A tab in the background gets a ● in its title.
+instead. A tab in the background gets a ● in its title. When the view stays the same, **← Back** (or
+`b`) returns to where you were before the jump.
 
 `prv draft` adds a pending comment to the Review card, as if written on the page, and shows its lines.
 Nothing is posted until you post the review. The lines must be in one hunk of the PR's diff, numbered as
