@@ -2,6 +2,11 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-10
+
+- AI console: the review session shows code in the page with `prv goto` and cites other places as
+  `path:line`, instead of pasting code or diffs into the panel.
+
 ## 2026-12-09
 
 - **Review state in the AI console:** each message to the review session carries what changed in prv's

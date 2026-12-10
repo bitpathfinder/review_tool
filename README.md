@@ -345,7 +345,11 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
 - **Review session:** the panel opens on a claude that prv starts for the checkout, in a tmux session
   `prv-review-*` on prv's tmux server, with the checkout as its folder. Its system prompt tells it about
   prv: `.git/prv/review-context.md` (the range, its commits and the PR, rewritten whenever the panel opens)
-  and `prv goto` / `prv draft` to show you code and propose review comments. Its id is kept in
+  and `prv goto` / `prv draft` to show you code and propose review comments. The prompt also tells claude
+  to run `prv goto` for the place an answer is mostly about and to cite the rest as `path:line`. Claude
+  pastes code only for a change it suggests or for code `prv goto` cannot open. A resumed conversation
+  keeps the system prompt it started with. After a prv upgrade, exit claude, press **Review session**,
+  then run `/clear` to start a conversation with the new prompt. The claude session id is kept in
   `.git/prv/console.json`: once claude ends, opening the panel or **Review session** resumes the same
   conversation, also after a reboot, and after a `/clear` the newest one. It is listed under prv's
   sessions too.
