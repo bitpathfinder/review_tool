@@ -4524,6 +4524,174 @@ function toggleTips(){ log.push('tips'); S.tips = {list: []}; }
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
+class ConsoleLinksTest(unittest.TestCase):
+    """The AI console's links, with xterm.js's buffer faked. Claude Code prints plain text in color 231 and
+    inline code, without its backticks, in color 153."""
+    STUBS = r"""
+const log = [], tick = ms => new Promise(res => setTimeout(res, ms));
+// A line is a list of [text, color] runs; a run's color '' is the terminal's default, and a '中' takes two columns.
+function bufferOf(lines){
+  const rows = lines.map(runs => { const cells = [];
+    for (const [text, color] of runs) for (const char of text) {
+      const wide = char === '中';
+      cells.push({char, color, width: wide ? 2 : 1});
+      if (wide) cells.push({char: '', color, width: 0});
+    }
+    return {length: cells.length, getCell(col, cell){ cell.data = cells[col]; return cell; }}; });
+  return {length: rows.length, getLine: row => rows[row], getNullCell: () => ({
+    getWidth(){ return this.data.width; }, getChars(){ return this.data.char; }, isFgDefault(){ return this.data.color === ''; },
+    isFgRGB(){ return false; }, getFgColor(){ return +this.data.color; }})};
+}
+const S = {view: 'all', diff: {}, seq: 1};
+const DEFS = {total: [{path: 'calc.py', line: 6, scope: ''}],
+              apply: [{path: 'db.cc', line: 10, scope: 'database'}, {path: 'mt.cc', line: 20, scope: 'memtable'}],
+              parse_text: [{path: 'calc.py', line: 1, scope: ''}], Read: [{path: 'r.py', line: 1, scope: ''}]};
+let symCache = new Map();
+const SLOW = {};  // name -> ms its lookup takes
+async function symDefs(view, name){ log.push('defs:' + name); if (SLOW[name]) await tick(SLOW[name]); return DEFS[name] || []; }
+function backFrom(){ return 'from'; }
+function symJump(e, defs, name, from){ log.push(`sym:${name}:${defs.map(def => def.path).join(',')}:${from}`); }
+function conPlaceJump(e, place){ log.push(`place:${place.path}:${place.line}-${place.end}`); }
+const CON = {};
+async function links(lines, row){
+  CON.term = {buffer: {active: bufferOf(lines)}, hasSelection: () => !!CON.selected};
+  const got = await new Promise(done => conLinks(row, done));
+  return (got || []).map(link => ({text: link.text, range: link.range, link}));
+}
+"""
+    NAMES = ["PATH_PART", "LINE_NO", "PLACE_TEXT_RE", "PRE_SKIP", "CON_NAMES", "CON_NAME_RE", "CON_AROUND", "CON_HOVER_MS",
+             "conCellColor", "conLine", "conTextColor", "conCandidates", "conLinks", "conSymJump", "scopedDefs"]
+
+    def run_js(self, body):
+        fns = "".join(re.search(rf"^(?:async )?function {name}\([^\n]*}}\n|^(?:async )?function {name}\(.*?\n}}\n|^const {name} = [^\n]*\n",
+                                prv.PAGE, re.S | re.M).group(0) for name in self.NAMES)
+        fns += re.search(r"^const SYM_SKIP = new Set\(\[.*?\]\);\n", prv.PAGE, re.S | re.M).group(0)
+        script = (self.STUBS + fns + "(async () => { let out; try { out = await (async () => {" + body + "})(); }"
+              " catch(e){ out = 'error:' + e.stack; } await tick(10); process.stdout.write(JSON.stringify({out, log})); })();")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_places_and_defined_names_become_links(self):
+        # "● The bug is in total() at calc.py:9-10, see apply and parse()."
+        result = self.run_js("""
+          const got = await links([[['● ', '231'], ['The bug is in ', '231'], ['total()', '153'], [' at ', '231'],
+                                    ['calc.py:9-10', '153'], [', see apply and parse().', '231']]], 1);
+          return got.map(link => [link.text, link.range.start.x, link.range.end.x, link.range.start.y]);""")
+        self.assertEqual(result["out"], [["calc.py:9-10", 28, 39, 1], ["total()", 17, 23, 1]])  # 1-based, end included
+        # Plain "apply" is a word, not code; "parse()" looks like code but nothing defines it.
+        self.assertEqual(sorted(result["log"]), ["defs:parse", "defs:total"])
+
+    def test_inline_code_by_color_and_names_shaped_like_code(self):
+        line = [["Calls ", "231"], ["apply", "153"], [" from ", "231"], ["database::apply", "231"],
+                [" and ", "231"], ["parse_text", "231"], [", not total or Read.", "231"]]
+        result = self.run_js(f"return (await links([{json.dumps(line)}], 1)).map(link => link.text);")
+        # "total" and "Read" are defined, but plain words in the text's color are not links.
+        self.assertEqual(result["out"], ["apply", "database::apply", "parse_text"])
+        self.assertNotIn("defs:total", result["log"])
+
+    def test_the_text_color_comes_from_the_lines_around(self):
+        # A line that is all inline code: its own letters would make 153 the text color.
+        lines = [[["Most of the answer is plain text here.", "231"]], [["  ", ""], ["total", "153"]],
+                 [["and more plain text below it.", "231"]]]
+        result = self.run_js(f"return (await links({json.dumps(lines)}, 2)).map(link => link.text);")
+        self.assertEqual(result["out"], ["total"])
+
+    def test_a_wide_character_takes_two_columns(self):
+        result = self.run_js("""const got = await links([[['中 see ', '231'], ['calc.py:3', '231']]], 1);
+          return got.map(link => [link.range.start.x, link.range.end.x]);""")
+        self.assertEqual(result["out"], [[8, 16]])  # 1-based: the place starts after the two-column character
+
+    def test_a_click_jumps_after_the_click_event(self):
+        # The page's capture handler closes a definition list on click: opened during mouseup, it would close at once.
+        result = self.run_js("""
+          const got = await links([[['see ', '231'], ['database::apply', '153'], [' at db.cc:10', '231']]], 1);
+          for (const link of got) link.link.activate({});
+          log.push('after activate');
+          await tick(5);
+          return got.map(link => link.text);""")
+        self.assertEqual(result["out"], ["db.cc:10", "database::apply"])
+        self.assertEqual(result["log"][-3:], ["after activate", "place:db.cc:10-10", "sym:apply:db.cc:from"])  # database::apply: the definition in database only
+
+    def test_an_answer_for_a_line_the_mouse_left_is_dropped(self):
+        # xterm.js would take a late answer for line 1 as the links of line 2, where the mouse is now.
+        result = self.run_js("""
+          CON.term = {buffer: {active: bufferOf([[['total', '153']], [['see calc.py:3', '231']]])}, hasSelection: () => false};
+          const answers = [], ask = (y, round) => conLinks(y, got => answers.push([round, (got || []).map(link => link.text)]));
+          ask(1, 'waiting'); ask(2, 'after the wait');
+          await tick(150);
+          symCache.set('all\\ntotal', null); SLOW.total = 50;  // a name looked up before: no wait, but a slow answer
+          ask(1, 'looking up'); ask(2, 'after the lookup');
+          await tick(100);
+          return answers;""")
+        self.assertEqual(result["out"], [["after the wait", ["calc.py:3"]], ["after the lookup", ["calc.py:3"]]])
+        self.assertEqual(result["log"], ["defs:total"])
+        # round 1: line 1 waits and is superseded before any lookup; round 2: its lookup runs, and the late answer is dropped
+
+    def test_only_a_plain_click_on_a_link_jumps(self):
+        result = self.run_js("""
+          const [place] = await links([[['see calc.py:3', '231']]], 1);
+          place.link.activate({button: 2});  // the context menu
+          CON.selected = true; place.link.activate({button: 0});  // the end of a drag that selected text
+          CON.selected = false; place.link.activate({button: 0});
+          await tick(5);""")
+        self.assertEqual(result["log"], ["place:calc.py:3-3"])
+
+    def test_a_name_clicked_after_the_view_changed_is_looked_up_again(self):
+        result = self.run_js("""
+          const [name] = await links([[['see ', '231'], ['total', '153'], [' here', '231']]], 1);
+          S.seq = 2; S.view = 'wt'; DEFS.total = [{path: 'new.py', line: 3, scope: ''}];
+          name.link.activate({});
+          await tick(5);""")
+        self.assertEqual(result["log"], ["defs:total", "defs:total", "sym:total:new.py:from"])
+
+    def test_a_name_looked_up_while_the_view_changed_is_no_link(self):
+        # Its definitions are the old view's, which the new view may not have.
+        result = self.run_js("""
+          const pending = links([[['see ', '231'], ['total', '153'], [' at calc.py:3', '231']]], 1);
+          S.seq = 2;
+          return (await pending).map(link => link.text);""")
+        self.assertEqual(result["out"], ["calc.py:3"])
+        self.assertEqual(result["log"], ["defs:total"])
+
+    def test_a_line_with_nothing_to_link(self):
+        result = self.run_js("return await links([[['Just words, 12:30, e.g. calc.py and _ or x()', '231']]], 1);")
+        self.assertEqual((result["out"], result["log"]), ([], []))
+        result = self.run_js("return await links([[['x', '231']]], 5);")  # a line past the buffer
+        self.assertEqual(result["out"], [])
+
+    def test_a_clicked_place_opens_as_prv_goto_opens_it(self):
+        conplace = re.search(r"^async function conPlaceJump\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = r"""
+const log = [], S = {seq: 1};
+const replies = {'calc.py': {place: {path: 'src/calc.py', line: 9, end: 10, view: 'wt'}},
+                 'b.txt': {paths: ['a/b.txt', 'c/b.txt']}, 'none.txt': {paths: []}};
+async function api(url){ const query = new URLSearchParams(url.split('?')[1]); log.push('api:' + [...query.keys()].join(','));
+  return replies[query.get('path')]; }
+async function goPlace(place){ log.push('go:' + JSON.stringify(place)); return true; }
+function backFrom(){ return {seq: 1}; } function pushBack(){ log.push('back'); }
+function navNote(text){ log.push('note:' + text); } function navLabel(place){ return place.path + ':' + place.line; }
+function esc(text){ return text; } function defPop(e, html){ log.push('pop:' + html); }
+""" + conplace + r"""
+(async () => {
+  for (const path of ['calc.py', 'b.txt', 'none.txt']) await conPlaceJump({}, {path, line: 9, end: 10});
+  log.push('conPlaces:' + S.conPlaces.map(place => place.path + ':' + place.line + '-' + place.end).join(','));
+  process.stdout.write(JSON.stringify(log));
+})();"""
+        log = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(log, [
+            "api:path,line,end",  # no view: the server picks it, as for `prv goto`
+            'go:{"path":"src/calc.py","line":9,"end":10,"view":"wt","link":true,"fromSession":true}', "back",
+            # fromSession: a stale view reloads as for `prv goto`; link: the reviewer clicked, so no "Claude:" note
+            "api:path,line,end", 'pop:<div><a data-conplace="0">a/b.txt:9</a></div><div><a data-conplace="1">c/b.txt:9</a></div>',
+            "api:path,line,end", "note:No file none.txt in this checkout",
+            "conPlaces:a/b.txt:9-10,c/b.txt:9-10"])
+
+    def test_names_looked_up_per_line_are_capped(self):
+        text = " ".join(f"name_{i}()" for i in range(50))
+        result = self.run_js(f"await links([[[{json.dumps(text)}, '231']]], 1); return null;")
+        self.assertEqual(len(result["log"]), 30)  # CON_NAMES
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
 class GoPlaceTest(unittest.TestCase):
     """The page's goPlace() in node, with setView(), showLine() and the DOM stubbed."""
     STUBS = r"""
@@ -4648,6 +4816,11 @@ const place = (line, more) => ({path: 'a.txt', line, end: line, view: 'all', sid
                         "S.view = 'all'; log.push('shown:' + !!await goPlace(place(3, {head: 'd'.repeat(40), link: true})));")
         self.assertEqual(r["log"], ["show:2", "shown:true", "note hidden:true", "show:3", "shown:true"])
 
+    def test_a_place_clicked_in_the_console_reloads_a_stale_view_without_a_note(self):
+        # Its lines are the session's, the files as they are now; the reviewer clicked, so no "Claude:" note.
+        result = self.run_js("S.view = 'wt'; log.push('shown:' + !!await goPlace(place(2, {view: 'wt', link: true, fromSession: true})));")
+        self.assertEqual(result["log"], ["view:w", "show:2", "shown:true"])
+
     def test_only_a_session_place_marks_a_background_tab(self):
         # The ● tells that `prv goto` moved a tab out of sight; a link the reviewer opened in a new tab did not.
         r = self.run_js("document.hidden = true; await goPlace(place(2, {link: true})); log.push('link:' + !!S.navUnseen);"
@@ -4707,8 +4880,8 @@ const links = cs => cs.map(c => c.link ? c.link._defs.map(d => d.path).join(',')
 
     def run_js(self, body):
         src = re.search(r"^const SYM_RE = .*\n", prv.PAGE, re.M).group(0) + re.search(r"^let symCache = .*\n", prv.PAGE, re.M).group(0)
-        src += "".join(re.search(rf"^(?:async )?function {n}\(.*?\n}}\n", prv.PAGE, re.S | re.M).group(0)
-                       for n in ("symDefs", "symFetch", "linkSym"))
+        src += "".join(re.search(rf"^(?:async )?function {name}\(.*?\n}}\n", prv.PAGE, re.S | re.M).group(0)
+                       for name in ("symDefs", "symFetch", "scopedDefs", "linkSym"))
         js = (self.STUBS + src + "(async () => { try {" + body + "} catch(e){ log.push('error:' + e.message); }"
               "process.stdout.write(JSON.stringify(log)); })();")
         return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
@@ -4961,6 +5134,18 @@ class GotoTest(unittest.TestCase):
         self.assertEqual(get("path=a.txt&line=x&view=all"), (400, {"error": "bad line"}))
         self.assertEqual(get("path=a.txt&line=3&end=2&view=all"), (400, {"error": "bad line"}))
         self.assertEqual(get("path=../a.txt&view=all"), (400, {"error": "bad path"}))
+
+    def test_a_console_place_names_the_files_the_session_reads(self):
+        # A path:line clicked in the AI console comes with no view: prv picks it as for `prv goto`.
+        self.serve()
+        os.makedirs(os.path.join(self.work, "other"))
+        self.write("other/new.txt", "x\n")  # untracked: the session reads it, the head's tree lacks it
+        self.assertEqual(prv.place_paths(self.repo, "new.txt", None), ["other/new.txt"])
+        self.assertEqual(prv.goto_place(self.repo, {"path": "other/new.txt"})["view"], "wt")
+        self.assertEqual(prv.goto_place(self.repo, {"path": "sub/b.txt", "line": 2})["view"], "all")
+        self.repo.head = self.c2  # a fixed range has no working tree: the head's files only
+        self.assertEqual(prv.place_paths(self.repo, "new.txt", None), [])
+        self.assertEqual(prv.place_paths(self.repo, "b.txt", None), ["sub/b.txt"])
 
     def test_goto_warns_when_prv_shows_another_head(self):
         self.serve()

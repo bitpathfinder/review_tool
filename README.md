@@ -365,6 +365,13 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   most 9,000 characters; items that do not fit come with the next messages. Each text is cut at 600
   characters; `prv context --full` prints it whole. With no prv running, messages go through without a
   digest.
+- **Links in the panel:** a place such as `calc.py:9-10` in the panel opens as `prv goto` opens it,
+  with the line numbers the session sees. **Back** returns when the page did not have to switch or
+  reload the view. A function or type name defined in the view's files opens its definition, or a list
+  when there are several. A name counts as code when Claude Code prints it in its inline-code color, or
+  when it is written like code: `parse()`, `db::table`, `snake_case` or `camelCase`. Each terminal line
+  is read on its own: a place longer than the panel is wide, split over two lines, links only the part on
+  one line, a shorter path or the wrong line number.
 - **Other sessions:** pick any tmux pane in the list and press **Connect**; the panel then opens on that
   pane until you pick another one or press **Review session**. The pane that last ran `prv goto` or
   `prv draft` is marked "last prv goto".

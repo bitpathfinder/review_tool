@@ -6,6 +6,8 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 - AI console: the review session shows code in the page with `prv goto` and cites other places as
   `path:line`, instead of pasting code or diffs into the panel.
+- AI console: `path:line` places, and function and type names the view's files define, are links in the
+  panel, as in Claude's answers on the page.
 
 ## 2026-12-09
 

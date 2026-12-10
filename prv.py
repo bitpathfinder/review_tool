@@ -3336,7 +3336,9 @@ def goto_place(repo, body):
 
 def place_paths(repo, path, view):
     """The files a link's PATH names in the view's tree: PATH itself, else every file whose path ends in
-    /PATH. Notes and answers often name a file by its base name. Raises ChangeError."""
+    /PATH. Notes and answers often name a file by its base name. With no view (a place clicked in the AI
+    console): the working tree's files, as the session sees them; the head's tree on a fixed range.
+    Raises ChangeError."""
     path = path.removeprefix("./") if isinstance(path, str) else path
     if not (isinstance(path, str) and rel_path_ok(path)):
         raise ChangeError("bad path")
@@ -3348,9 +3350,9 @@ def place_paths(repo, path, view):
         if rev.startswith(SINCE):  # not a tree-ish: ls-tree would fail with git's own message
             raise ChangeError("goto takes \"all\", \"wt\" or a commit of the range")
         out = git(repo.root, "ls-tree", "-r", "--name-only", "-z", rev)
-    elif view == "wt":  # "All changes" is the head's tree: an untracked file there has nothing to show
+    elif view == "wt" or (not view and repo.head_is_worktree()):  # the working tree, untracked files included
         out = git(repo.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    else:
+    else:  # "all", or no view on a fixed range: the head's tree, where an untracked file has nothing to show
         out = git(repo.root, "ls-tree", "-r", "--name-only", "-z", repo.head_sha())
     files = set(out.split("\0")) - {""}
     return [path] if path in files else sorted(f for f in files if f.endswith("/" + path))
@@ -4452,7 +4454,7 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                         return self._json({"error": "range-diff needs a since view"}, 400)
                     return self._json({"range": repo.range_diff(v[len(SINCE):])})
                 if u.path == "/api/place":
-                    # A place link clicked in a note or an answer: checked as `prv goto` places are, for this page only.
+                    # A place clicked in a note, an answer or the AI console (no view): checked as `prv goto` places are, for this page only.
                     body = {k: v[0] for k, v in q.items() if k in ("path", "view")}
                     try:
                         for k in ("line", "end"):
@@ -8289,18 +8291,23 @@ async function symFetch(w){
   }
   for (const [n, res] of w.names) res(Object.hasOwn(defs, n) ? defs[n] : []);  // not defs.constructor of a failed batch's {}
 }
+function scopedDefs(all, qual){
+  // The definitions inside the scope that qual names (for table::query, those in table); all of them when qual is empty or matches none.
+  qual = qual.replace(/(::|\.|->)$/, '');
+  const scoped = qual ? all.filter(def => def.scope && (def.scope === qual || def.scope.endsWith('::' + qual) || def.scope.endsWith('.' + qual))) : [];
+  return scoped.length ? scoped : all;
+}
 async function linkSym(code){
   // A link only when the view's files define the name: a link to "No definition" would be noise.
   code.removeAttribute('data-sym');
   const m = SYM_RE.exec(code.textContent.trim()), view = S.view;
   if (!m || !view) return;
-  const all = await symDefs(view, m[2]), qual = m[1].replace(/(::|\.|->)$/, '');
+  const all = await symDefs(view, m[2]);
   if (S.view !== view || !code.isConnected || !all.length) return;
-  const scoped = qual ? all.filter(d => d.scope && (d.scope === qual || d.scope.endsWith('::' + qual) || d.scope.endsWith('.' + qual))) : [];
   const a = document.createElement('a');
   a.setAttribute('data-symlink', '');
   a.title = 'Go to the definition';
-  a._defs = scoped.length ? scoped : all;
+  a._defs = scopedDefs(all, m[1]);
   a._name = m[2];
   code.replaceWith(a);
   a.append(code);
@@ -9690,6 +9697,7 @@ async function toggleConsole(open){
     CON.fit = new FitAddon.FitAddon();
     CON.term.loadAddon(CON.fit);
     CON.term.open($('#con .cterm'));
+    CON.term.registerLinkProvider({provideLinks: conLinks});
     const enc = new TextEncoder();
     CON.term.onData(d => conSend(enc.encode(d)));
     CON.term.onBinary(d => conSend(Uint8Array.from(d, c => c.charCodeAt(0))));
@@ -9776,6 +9784,114 @@ async function conReview(){
   catch(e){ return conStatus(e.message); }
   await conPanes(true, paneKey(r));
 }
+// Links in the console: a place such as calc.py:12 opens as `prv goto` opens it, and a name defined in the
+// view's files opens its definition. Claude Code prints inline code in its own color, without the backticks.
+const CON_NAMES = 30;  // names looked up per terminal line; each new name costs a lookup in the view's index
+// A whole name with its qualifier and "()": not the tail of a path, a qualified name or a member, nor the head of a longer one.
+const CON_NAME_RE = /(?<![\w:.>$\/-])((?:[A-Za-z_]\w*(?:::|\.|->))*)([A-Za-z_]\w{0,199})(\(\))?(?!\w|::|->|\.\w)/g;
+const CON_AROUND = 5;  // lines above and below whose letters set the color of plain text
+const CON_HOVER_MS = 100;  // the mouse rests this long on a line before its new names are looked up
+// A key that tells palette indexes from RGB values, not a CSS color.
+function conCellColor(cell){ return cell.isFgDefault() ? '' : (cell.isFgRGB() ? 'rgb' : '') + cell.getFgColor(); }
+function conLine(line, cell){
+  // The line's text, and for each UTF-16 unit its column and color. A wide character takes two columns.
+  let text = '';
+  const cols = [], colors = [];
+  for (let col = 0; col < line.length; col++) {
+    line.getCell(col, cell);
+    if (!cell.getWidth()) continue;  // the second column of a wide character
+    const chars = cell.getChars() || ' ', color = conCellColor(cell);
+    for (let i = 0; i < chars.length; i++) { cols.push(col); colors.push(color); }
+    text += chars;
+  }
+  return {text, cols, colors};
+}
+function conTextColor(buf, row, cell){
+  // The color of most letters around the row: Claude Code's plain text. Inline code has another color.
+  const letters = new Map();
+  for (let near = Math.max(0, row - CON_AROUND); near <= Math.min(buf.length - 1, row + CON_AROUND); near++) {
+    const line = buf.getLine(near);
+    for (let col = 0; line && col < line.length; col++) {
+      line.getCell(col, cell);
+      if (!/^[A-Za-z]$/.test(cell.getChars())) continue;
+      const color = conCellColor(cell);
+      letters.set(color, (letters.get(color) || 0) + 1);
+    }
+  }
+  let best = null, most = 0;
+  for (const [color, count] of letters) if (count > most) { best = color; most = count; }
+  return best;
+}
+function conCandidates(text, colors, textColor){
+  // Places, and names that may be code: inline code, or a name shaped like code (a call, a name qualified
+  // with :: or ->, snake_case, camelCase). A name becomes a link only when the view's index defines it.
+  const found = [];
+  for (const m of text.matchAll(PLACE_TEXT_RE))
+    found.push({start: m.index, stop: m.index + m[0].length, place: {path: m[1], line: +m[2], end: +(m[3] || m[2])}});
+  const placeCount = found.length;
+  for (const m of text.matchAll(CON_NAME_RE)) {
+    const start = m.index, stop = start + m[0].length, [, qual, name, call] = m;
+    if (found.length - placeCount >= CON_NAMES) break;
+    const inPlace = found.slice(0, placeCount).some(place => start < place.stop && stop > place.start);
+    if (name.length < 2 || SYM_SKIP.has(name) || PRE_SKIP.has(name) || inPlace) continue;
+    const inlineCode = colors[start] !== textColor && colors.slice(start, stop).every(color => color === colors[start]);
+    if (inlineCode || call || /::|->/.test(qual) || /[A-Za-z0-9]_|_[A-Za-z0-9]/.test(name) || /[a-z][A-Z]/.test(name))
+      found.push({start, stop, qual, name});
+  }
+  return found;
+}
+async function conLinks(row, done){
+  // xterm.js asks for the links of buffer row `row` (1-based) when the mouse moves onto it.
+  const buf = CON.term.buffer.active, line = buf.getLine(row - 1), cell = buf.getNullCell(), view = S.view, seq = S.seq;
+  // xterm.js stores a late answer as the answer for the row the mouse is on now: a superseded ask never answers.
+  const ask = CON.linkAsk = (CON.linkAsk || 0) + 1;
+  if (!line) return done(undefined);
+  const {text, cols, colors} = conLine(line, cell);
+  const found = conCandidates(text, colors, conTextColor(buf, row - 1, cell));
+  const names = view ? found.filter(cand => cand.name) : [];
+  // A mouse passing over the panel would look up every row's names, and each lookup may build the view's index.
+  if (names.some(cand => !symCache.has(view + '\n' + cand.name))) await new Promise(res => setTimeout(res, CON_HOVER_MS));
+  if (CON.linkAsk !== ask) return;
+  const defs = await Promise.all(found.map(cand => names.includes(cand) ? symDefs(view, cand.name) : null));
+  if (CON.linkAsk !== ask) return;
+  // In a timeout: xterm.js activates on mouseup, and the click that follows reaches the page's capture handler,
+  // which would close a definition list opened then. A drag that selects text, or another button, is no click.
+  const click = run => e => { if (!e.button && !CON.term.hasSelection()) setTimeout(() => run(e)); };
+  const links = [];
+  found.forEach((cand, i) => {
+    const range = {start: {x: cols[cand.start] + 1, y: row}, end: {x: cols[cand.stop - 1] + 1, y: row}}, label = text.slice(cand.start, cand.stop);
+    if (cand.place) links.push({range, text: label, activate: click(e => conPlaceJump(e, cand.place))});
+    else if (defs[i]?.length && S.seq === seq)
+      links.push({range, text: label, activate: click(e => conSymJump(e, cand, S.seq === seq ? defs[i] : null))});
+  });
+  done(links.length ? links : undefined);
+}
+async function conSymJump(e, cand, defs){
+  // Definitions found before the view changed or reloaded name old lines: the name is looked up again.
+  const from = backFrom(), seq = S.seq;
+  if (!S.diff) return;
+  const all = defs || await symDefs(S.view, cand.name);
+  if (S.seq === seq && S.diff) symJump(e, scopedDefs(all, cand.qual), cand.name, from);
+}
+async function conPlaceJump(e, place){
+  // The session numbers lines as its files are now, so the request has no view: the server picks one as for
+  // `prv goto`. fromSession reloads a stale view; link drops the "Claude:" note, since the reviewer clicked.
+  const from = backFrom();
+  let reply;
+  try { reply = await api('/api/place?' + new URLSearchParams({path: place.path, line: place.line, end: place.end})); }
+  catch(err){ return navNote(`${navLabel(place)}: ${err.message}`); }
+  if (reply.paths) {
+    if (!reply.paths.length) return navNote(`No file ${place.path} in this checkout`);
+    // Not #goto= hrefs: the mousedown handler would add the page's view, and these lines are the session's.
+    S.conPlaces = reply.paths.map(path => ({...place, path}));
+    return defPop(e, S.conPlaces.map((one, i) => `<div><a data-conplace="${i}">${esc(one.path)}:${one.line}</a></div>`).join(''));
+  }
+  if (await goPlace({...reply.place, link: true, fromSession: true}) && from && S.seq === from.seq) pushBack(from);
+}
+$('#defpop').addEventListener('click', e => {
+  const link = e.target.closest('[data-conplace]');
+  if (link) { $('#defpop').hidden = true; conPlaceJump(e, S.conPlaces[+link.dataset.conplace]); }
+});
 async function toConsole(th){
   const p = CON.ws && CON.pane;
   if (!p) { toggleConsole(true); return alert('The console is not connected to a pane yet.'); }
@@ -10013,8 +10129,9 @@ async function navJump(p, force, n){
   // The session numbers lines as its files are now: "Uncommitted changes" may have changed since the page
   // drew it, and "All changes" has when HEAD moved. Reload either, or the jump lands on old line numbers.
   // S.diffHead, not S.meta: loadMeta() runs without a reload too, here and when a batch or an edit ends.
-  // A clicked link names lines of the text on the page, as Ctrl-click does; a reload would also drop Back.
-  const stale = !p.link && S.diff && p.view === S.view && (p.view === 'wt' || p.view === 'all' && p.head !== S.diffHead);
+  // A clicked link names lines of the text on the page, as Ctrl-click does, and a reload would drop Back; a
+  // console place (fromSession) names the session's lines.
+  const stale = (!p.link || p.fromSession) && S.diff && p.view === S.view && (p.view === 'wt' || p.view === 'all' && p.head !== S.diffHead);
   if (p.view !== S.view || !S.diff || stale) {  // no S.diff: the view is still loading, or its diff failed
     // The session may have committed or edited files since the page loaded.
     if (!viewOk(p.view) || stale) { await loadMeta().catch(() => {}); renderSide(); }
