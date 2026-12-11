@@ -451,7 +451,9 @@ interfaces by default. Combine it with `--host 127.0.0.1` when you do not need r
 prv starts `claude -p` in the checkout with read-only tools: Read, Grep, Glob and git read commands
 through `prv.py git`, a wrapper that refuses options that write files or run programs. It uses
 `--setting-sources user`, so a reviewed branch's `.claude/settings.json` cannot change Claude's
-permissions. "Allow edits" in the question box lets Claude edit files (never commit).
+permissions. "Allow edits" in the question box lets Claude edit files (never commit). These runs
+also turn off your hooks (`disableAllHooks`), so a plugin hook cannot start a Claude session of its own
+after each one. The AI console keeps your hooks.
 
 A question about a commit, "All changes" or "Changes since" runs Claude in a worktree of that commit
 (the view's head), under `<git-dir>/prv/wt/`. Grep and Read then see the files as the commit has them,

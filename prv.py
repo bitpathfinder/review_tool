@@ -60,6 +60,9 @@ GIT_RO_SUBCMDS = {"log", "show", "diff", "blame", "grep", "status", "rev-parse",
                   "ls-tree", "cat-file", "merge-base", "shortlog", "describe", "name-rev", "range-diff"}
 GIT_RO_DENY_LONG = ("output", "output-directory", "open-files-in-pager", "ext-diff")
 EDIT_TOOLS = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+# For the `claude -p` runs prv starts on its own: a user's hooks, from settings or plugins, would act on
+# every one of them, and a plugin's Stop hook can start a session of its own after each run.
+NO_HOOKS = ["--settings", json.dumps({"disableAllHooks": True})]
 MAX_UNTRACKED = 100
 MAX_UNTRACKED_BYTES = 1 << 20
 MAX_COMMITS = 500
@@ -1390,7 +1393,7 @@ class Runner:
         # allow rules or hooks, and -p mode has no workspace-trust prompt.
         cmd = [self.claude, "-p", "--output-format", "stream-json", "--verbose",
                "--include-partial-messages", "--permission-prompts", "none",
-               "--setting-sources", "user",
+               "--setting-sources", "user", *NO_HOOKS,
                "--model", model, "--append-system-prompt", system_prompt(edits),
                "--permission-mode", "acceptEdits" if edits else "dontAsk",
                "--disallowedTools", *DENIED_TOOLS,
@@ -2312,7 +2315,7 @@ class Explainer:
 
     def command(self, model, budget, system=EXPLAIN_SYSTEM, schema=EXPLAIN_SCHEMA):
         return [self.claude, "-p", "--output-format", "stream-json", "--verbose",
-                "--permission-prompts", "none", "--setting-sources", "user",
+                "--permission-prompts", "none", "--setting-sources", "user", *NO_HOOKS,
                 "--model", model, "--append-system-prompt", system,
                 "--permission-mode", "dontAsk", "--json-schema", json.dumps(schema),
                 *(["--max-budget-usd", str(budget)] if budget is not None else []),
