@@ -7841,7 +7841,7 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 .ghcomposer .row{display:flex;gap:8px}.ghcomposer .sp{flex:1}
 .mdpreview{border:1px solid var(--border);border-radius:6px;padding:6px;min-height:64px;overflow-wrap:anywhere}
 .mdpreview .muted{color:var(--muted)}
-[data-previewtoggle]{cursor:pointer;color:var(--accent);align-self:center}
+[data-previewtoggle]{cursor:pointer;color:var(--accent);align-self:center;font-size:14px}
 .ghcomposer textarea,#reviewcard textarea{width:100%;min-height:64px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px}
 #reviewcard ul{margin:6px 0;padding-left:18px}#reviewcard .warn{color:var(--warn)}#reviewcard label{display:inline-flex;gap:4px;align-items:center}
 button{font:inherit;font-size:12px;font-weight:500;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer}
