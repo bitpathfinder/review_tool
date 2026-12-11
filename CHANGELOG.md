@@ -4,6 +4,12 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-11
 
+- Explanations start with why the pull request, or the commit, is needed. The PR summary written from the
+  page also reads the PR's GitHub description. When neither gives a reason, the explanation says so. The
+  AI review also looks for problems with the design: it follows the change through code outside the diff
+  and checks what a crash or restart, a retried request, concurrent operations, a partial failure or
+  resource exhaustion does to it. A design finding without a line is listed in the **Review findings**
+  card of "All changes".
 - AI console: the review session and the panel run on prv's own tmux server (`tmux -L prv`), so they no
   longer show among your tmux sessions or get your tmux config. The panel lists only the panes of that
   server. prv starts no review session while one that an earlier prv started in your tmux still runs:

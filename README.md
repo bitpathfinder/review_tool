@@ -20,11 +20,14 @@ to answer.
   Claude also gets the PR title, description and Jira keys. In a commit view the same button asks
   about that commit, or with **Whole PR** checked about the whole PR, with the same PR details.
 - **Explanations.** A summary of the PR, and notes next to each hunk or, per commit, next to the
-  lines they explain. Run from the page, or with `prv explain` (`prv explain --commits` for line notes).
+  lines they explain. The summaries start with why the PR and each commit are needed. Run from the
+  page, or with `prv explain` (`prv explain --commits` for line notes).
   In "Uncommitted changes", **Generate line notes** writes line notes on the uncommitted changes; a file's
   notes hide once its changes differ from the ones annotated.
-- **AI review.** A Claude review (Fable by default) that reports defects with a failure scenario.
-  Each finding shows next to its lines; **Discuss** opens a thread about it.
+- **AI review.** A Claude review (Fable by default) that reports defects with a failure scenario. It
+  also looks for problems with the design: what a crash or restart, a retry, concurrent operations or a
+  partial failure does to the change. Each finding shows next to its lines. A finding without a line is
+  listed in the **Review findings** card of "All changes". **Discuss** opens a thread about a finding.
 - **Call paths.** Claude walks the callers of the changed code and lists call stacks from an entry point
   (a request handler, a timer, main, a test) down to each change, plus a diagram of the components the
   change touches. Each stack shows next to its changed lines. Click a frame or a diagram box to open its

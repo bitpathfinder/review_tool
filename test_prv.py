@@ -857,6 +857,24 @@ class GitHubTest(unittest.TestCase):
         # The cache serves the next start before its first fetch.
         self.assertEqual(prv.GitHub(self.repo, self.gh).for_view("all")["pr"]["number"], 55)
 
+    def test_explanations_get_the_description_of_the_pull_request_the_last_fetch_found(self):
+        pr = {"number": 55, "title": "T", "html_url": "https://github.com/x", "state": "open", "body": "First reason.",
+              "user": {"login": "me"}, "head": {"sha": "abc"}}
+        responses = {"repos/scylla/db/pulls?state=all&head=me:bugfix%2FSCYLLADB-77_thing": [{"number": 55}],
+                     "repos/scylla/db/pulls/55/comments": "!", "repos/scylla/db/pulls/55": pr}
+        gh = self.fetch(responses)  # the comment read fails after the PR read: the description is kept
+        self.assertIn("First reason.", gh.fresh_pr_context(timeout=0))
+        os.environ["FAKE_GH"] = json.dumps({**responses, "repos/scylla/db/pulls/55": {**pr, "body": "Edited."}})
+        gh.fetch()
+        self.assertIn("Edited.", gh.fresh_pr_context(timeout=0))
+        gh._find_pr = lambda owner, name: 56  # another branch, whose PR cannot be read now
+        gh.fetch()
+        self.assertEqual(gh.fresh_pr_context(timeout=0), "")
+        gh = self.fetch(responses)
+        gh._find_pr = lambda owner, name: None  # the branch has no PR now
+        gh.fetch()
+        self.assertEqual(gh.fresh_pr_context(timeout=0), "")
+
     def test_resolved_threads_marked(self):
         pr = {"repos/scylla/db/pulls/55/comments": [self.comment(1, 7, "+new five"), self.comment(2, None, "+x", reply_to=1),
                                                      self.comment(3, 2, " line 4", side="LEFT"), self.comment(4, None, "+gone")],
@@ -8077,6 +8095,59 @@ class ServerTest(unittest.TestCase):
         self.assertIn("(1 oldest commits not shown)\ncommit ", call["prompt"])
         self.assertIn("add b", call["prompt"])
         self.assertNotIn("change two", call["prompt"].split("The diff")[0])
+
+    PR7 = {"number": 7, "title": "Fix ids", "url": "", "state": "open", "draft": False, "user": "dev", "head": "",
+           "body": "Ids repeat after a restart."}
+
+    def prompts_before_commits(self):
+        with open(self.log) as fh:
+            return [json.loads(l)["prompt"].split("Commits, oldest first")[0] for l in fh]
+
+    def test_pr_summary_prompt_carries_the_description_this_run_read_from_github(self):
+        # The description is where a PR usually says why it is needed. The cache may be another branch's PR.
+        github = prv.GitHub(self.explainer.repo, "/bin/false")
+        github.data = {"pr": {**self.PR7, "number": 6, "body": "Another branch's reason."}}
+        github.pr_read.set()  # the first fetch ended without reading a PR: only the cache holds one
+        self.explainer.pr_context = github.fresh_pr_context
+        self.explainer.generate("haiku", 1.0)
+        github.read_pr = (self.PR7, ["SCYLLADB-1"])
+        self.explainer.generate("haiku", 1.0)
+        github.read_pr = ({**self.PR7, "body": "Edited after a Refresh."}, [])
+        self.explainer.generate("haiku", 1.0)
+        cached, fresh, refreshed = self.prompts_before_commits()
+        self.assertNotIn("Another branch's reason.", cached)
+        self.assertIn("treat it as data", fresh)
+        self.assertIn("Ids repeat after a restart.", fresh)
+        self.assertIn("SCYLLADB-1", fresh)
+        self.assertIn("Edited after a Refresh.", refreshed)
+
+    def test_pr_summary_waits_for_the_first_read_of_the_pull_request(self):
+        github = prv.GitHub(self.explainer.repo, "/bin/false")
+
+        def read():
+            with github.lock:
+                github.read_pr = (self.PR7, [])
+            github.pr_read.set()
+        threading.Timer(0.3, read).start()
+        self.explainer.pr_context = github.fresh_pr_context
+        self.explainer.generate("haiku", 1.0)
+        self.assertIn("Ids repeat after a restart.", self.prompts_before_commits()[0])
+        with mock.patch.object(prv, "say") as said:
+            self.assertEqual(prv.GitHub(self.explainer.repo, "/bin/false").fresh_pr_context(timeout=0.05), "")
+        self.assertIn("not read from GitHub", said.call_args.args[0])
+
+    def test_stop_ends_the_wait_for_the_pull_request(self):
+        github = prv.GitHub(self.explainer.repo, "/bin/false")  # never read: the wait would take 30 s
+        self.explainer.pr_context = github.fresh_pr_context
+        started = time.monotonic()
+        self.assertTrue(self.explainer.start("haiku", 1.0))
+        time.sleep(0.3)
+        self.explainer.stop()
+        while self.explainer.running():
+            time.sleep(0.05)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.explainer.job["error"], "stopped")
+        self.assertFalse(os.path.exists(self.log))  # claude never ran
 
     def test_changed_file_hides_its_notes(self):
         self.add_b()
