@@ -9570,6 +9570,7 @@ function withScope(th, body){ return body; }
 function adoptNewThread(th, t){ log.push('adopt:' + t.console_state); }
 function rerenderThread(t){ log.push('rerender'); }
 function renderSide(){}
+function clearComposer(ta){ ta.value = ''; }
 function alert(text){ log.push('alert:' + text); }
 let replies = [];
 async function fetch(url, opts){ log.push(['fetch', url, JSON.parse(opts.body)]); const [status, body] = replies.shift();

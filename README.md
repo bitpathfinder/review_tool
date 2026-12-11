@@ -259,7 +259,8 @@ unresolved.
 
 In "All changes" or a commit's view of a PR, select lines, switch the question box to **GitHub comment**
 and press **Save to review**, or press **Reply** under a GitHub thread. The question box keeps the last
-mode per browser. prv
+mode per browser. The text is Markdown and goes to GitHub as written; **Preview** renders it close to
+how GitHub shows it, and the box grows with the text. prv
 saves the text as a pending comment in `<git-dir>/prv/github-drafts.json` and shows it under its line,
 with edit and delete. **Review** in the header lists the pending comments and posts them, with an
 optional summary, as a GitHub review:

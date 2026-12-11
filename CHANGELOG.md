@@ -4,6 +4,9 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-11
 
+- GitHub comments: **Preview** in a GitHub comment, a reply, an edit and the review summary renders the
+  Markdown close to how GitHub shows it. Comment and question boxes grow with their text. GitHub comments
+  and pending ones show a single newline as a line break, as GitHub does.
 - Explanations start with why the pull request, or the commit, is needed. The PR summary written from the
   page also reads the PR's GitHub description. When neither gives a reason, the explanation says so. The
   AI review also looks for problems with the design: it follows the change through code outside the diff

@@ -7837,6 +7837,9 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 .ghact{padding:4px 10px;font-size:12px}
 .ghcomposer{padding:6px 10px;display:flex;flex-direction:column;gap:6px}
 .ghcomposer .row{display:flex;gap:8px}.ghcomposer .sp{flex:1}
+.mdpreview{border:1px solid var(--border);border-radius:6px;padding:6px;min-height:64px;overflow-wrap:anywhere}
+.mdpreview .muted{color:var(--muted)}
+[data-previewtoggle]{cursor:pointer;color:var(--accent);align-self:center}
 .ghcomposer textarea,#reviewcard textarea{width:100%;min-height:64px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px}
 #reviewcard ul{margin:6px 0;padding-left:18px}#reviewcard .warn{color:var(--warn)}#reviewcard label{display:inline-flex;gap:4px;align-items:center}
 button{font:inherit;font-size:13px;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer}
@@ -7919,7 +7922,7 @@ span.queued{color:var(--accent)}
 .composer .modes button{border-radius:0}.composer .modes button:first-child{border-radius:6px 0 0 6px}
 .composer .modes button:last-child{border-radius:0 6px 6px 0;margin-left:-1px}
 .composer .modes button.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.thread:not(.ghmode) .ghadd,.thread.ghmode .composer .model,.thread.ghmode .composer label,
+.thread:not(.ghmode) .ghadd,.thread:not(.ghmode) .composer [data-previewtoggle],.thread.ghmode .composer .model,.thread.ghmode .composer label,
 .thread.ghmode .composer .queue,.thread.ghmode .composer .ask{display:none}
 body.ghhide tr.ghrow:not(.ghdraft){display:none}
 .conv{margin-bottom:16px}
@@ -8635,11 +8638,16 @@ function ensureTable(i){
 
 function saveDrafts(){
   const drafts = {};
-  document.querySelectorAll('.thread[data-id] textarea').forEach(ta => { if (ta.value) drafts[ta.closest('.thread').dataset.id] = ta.value; });
+  document.querySelectorAll('.thread[data-id] textarea').forEach(ta => {
+    if (ta.value) drafts[ta.closest('.thread').dataset.id] = {text: ta.value, height: ta.style.height};
+  });
   return drafts;
 }
 function restoreDrafts(drafts){
-  for (const [id, v] of Object.entries(drafts)) { const ta = $(`#t-${id} textarea`); if (ta) ta.value = v; }
+  for (const [id, {text, height}] of Object.entries(drafts)) {
+    const ta = $(`#t-${id} textarea`);
+    if (ta) { ta.value = text; ta.style.height = height; growTextarea(ta); }
+  }
 }
 function placeThreads(){
   // Re-placing rebuilds every thread; keep unsent drafts and an open "ask about this view" composer.
@@ -8712,7 +8720,7 @@ function composerHtml(running, gh, waiting, scope){
   const modes = gh ? `<div class="modes"><button class="mode" data-mode="claude">Ask Claude</button><button class="mode" data-mode="gh"${off}>GitHub comment</button></div>` : '';
   return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea>
     <div class="row">${modelSelect()}<label title="Let Claude edit files in the working tree (no commits)"><input type="checkbox" class="edits"> Allow edits</label>${scope ? scopeBox() : ''}
-    <span class="sp"></span><button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.console ? '<button class="tocon" title="Open the AI console; while it shows the review session, Ask sends the question to that claude">To console</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
+    <span class="sp"></span>${gh ? '<a data-previewtoggle>Preview</a>' : ''}<button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.console ? '<button class="tocon" title="Open the AI console; while it shows the review session, Ask sends the question to that claude">To console</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
 }
 
 function scopeBox(){
@@ -8720,6 +8728,48 @@ function scopeBox(){
   return `<label title="Answer for the whole ${what} at its last commit, not only for this commit"><input type="checkbox" class="scope" ${ls.get('prv:askscope') === 'commit' ? '' : 'checked'}> Whole ${what}</label>`;
 }
 function isCommit(v){ return /^[0-9a-f]{7,40}$/.test(v); }
+// Comment and question boxes grow with their text, up to most of the window (less in the review card, whose
+// buttons are below the box); past it they scroll. They do not shrink, so a box the user made taller stays so.
+function growTextarea(ta){
+  if (!ta?.offsetParent) return;  // hidden: no height to measure
+  const cap = Math.round(innerHeight * (ta.closest('#reviewcard') ? 0.4 : 0.7));
+  const borders = ta.offsetHeight - ta.clientHeight;  // scrollHeight leaves out the borders; style.height has them
+  const want = Math.min(ta.scrollHeight + borders, cap);
+  if (want > ta.offsetHeight) ta.style.height = want + 'px';
+}
+function clearComposer(ta){
+  ta.value = '';
+  ta.style.height = '';
+}
+document.addEventListener('input', e => {
+  if (e.target.matches('.composer textarea, .ghcomposer textarea, #reviewcard textarea')) growTextarea(e.target);
+});
+// Preview renders the text as Markdown, close to how GitHub shows a comment, without prv's own links to places
+// and symbols. Its links open in a new tab: following one here would lose the unsaved text.
+function setPreview(box, on){
+  if (!box) return;
+  const ta = $('textarea', box), toggle = $('[data-previewtoggle]', box);
+  if (!ta || !toggle) return;
+  let preview = $('.mdpreview', box);
+  if (!preview) {
+    if (!on) return;
+    ta.insertAdjacentHTML('afterend', '<div class="mdpreview" hidden></div>');
+    preview = ta.nextElementSibling;
+  }
+  if (on) {
+    preview.innerHTML = ta.value.trim() ? renderMd(ta.value, {github: true, links: false}) : '<div class="muted">Nothing to preview</div>';
+    preview.querySelectorAll('a[href]').forEach(link => { link.target = '_blank'; link.rel = 'noopener noreferrer'; });
+  }
+  preview.hidden = !on; ta.hidden = on; toggle.textContent = on ? 'Write' : 'Preview';
+}
+const previewOpen = box => !!box && !!$('.mdpreview:not([hidden])', box);
+document.addEventListener('click', e => {
+  const box = e.target.closest('[data-previewtoggle]')?.closest('.composer, .ghcomposer, #reviewcard');
+  if (!box) return;
+  const on = !previewOpen(box);
+  setPreview(box, on);
+  if (!on) { $('textarea', box).focus(); growTextarea($('textarea', box)); }
+});
 document.addEventListener('change', e => { if (e.target.classList.contains('scope')) ls.set('prv:askscope', e.target.checked ? 'pr' : 'commit'); });
 function withScope(th, body){
   // The box exists only in a new thread of a commit view; the server ignores scope elsewhere.
@@ -8734,6 +8784,7 @@ function setMode(th, mode, remember){
   th.classList.toggle('ghmode', mode === 'gh');
   th.querySelectorAll('.mode').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
   $('textarea', th).placeholder = mode === 'gh' ? GH_PH : ASK_PH;
+  if (mode !== 'gh') setPreview($('.composer', th), false);  // a question shows as plain text, not as Markdown
   if (remember) ls.set('prv:linemode', mode);
 }
 
@@ -8742,15 +8793,17 @@ function setMode(th, mode, remember){
 if (window.DOMPurify) DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
   if (node.nodeName === 'CODE' && data.attrName === 'class' && /^language-[\w+#-]{1,40}$/.test(data.attrValue)) data.forceKeepAttr = true;
 });
-function renderMd(text){
+// github: a single newline is a line break, as in a GitHub comment. links: false leaves out linkMd's links to
+// places and symbols.
+function renderMd(text, {github = false, links = true} = {}){
   if (window.marked && window.DOMPurify) {
     // Markdown comes from Claude or an imported file: data-*, id and class would reach the page's own click handlers and selectors,
     // a label's for= clicks a header button, a <style> element restyles the whole page, and a <textarea> is what submit() reads.
     let h;
-    try { h = DOMPurify.sanitize(marked.parse(text), {ALLOW_DATA_ATTR:false, FORBID_ATTR:['id', 'class', 'style', 'for'],
+    try { h = DOMPurify.sanitize(marked.parse(text, {breaks: github}), {ALLOW_DATA_ATTR:false, FORBID_ATTR:['id', 'class', 'style', 'for'],
       FORBID_TAGS:['style', 'form', 'input', 'textarea', 'select', 'button']}); } catch(e){}
     if (h !== undefined) {
-      try { h = linkMd(h); } catch(e){}  // no links rather than no markdown
+      if (links) try { h = linkMd(h); } catch(e){}  // no links rather than no markdown
       return `<div class="md">${h}</div>`;
     }
   }
@@ -8928,8 +8981,9 @@ document.addEventListener('mousedown', e => {
 }, true);
 document.addEventListener('click', e => {
   const a = e.target.closest('.md a[href^="#goto="], #defpop a[href^="#goto="], .md a[data-symlink]');
-  // A modified click keeps the browser's meaning, such as a new tab, which opens at the place.
-  if (!a || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  // A modified click keeps the browser's meaning, such as a new tab, which opens at the place. A link in a
+  // comment's preview opens in a new tab too, so the unsaved text stays.
+  if (!a || a.closest('.mdpreview') || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
   $('#defpop').hidden = true;
   if (!S.diff) return;
@@ -8990,6 +9044,7 @@ function setFold(ids, on){
 const FOLD_HIDE = 'Shrink the thread to one line', FOLD_SHOW = 'Show the whole thread';
 function foldThread(th, on){
   th.classList.toggle('folded', on);
+  if (!on) growTextarea($('.composer textarea', th));  // the window may have narrowed while the thread was folded
   $('.fold', th).textContent = on ? 'show' : 'hide';
   $('.fold', th).title = on ? FOLD_SHOW : FOLD_HIDE;
 }
@@ -9053,7 +9108,7 @@ $('#main').addEventListener('click', e => {
   const ld = e.target.closest('[data-load]');
   if (ld) { ensureTable(+ld.dataset.load); return; }
   const tg = e.target.closest('[data-toggle]');
-  if (tg) { const el = document.getElementById('f' + tg.dataset.toggle); el.classList.toggle('collapsed'); if (!el.classList.contains('collapsed')) ensureTable(+tg.dataset.toggle); return; }
+  if (tg) { const el = document.getElementById('f' + tg.dataset.toggle); el.classList.toggle('collapsed'); if (!el.classList.contains('collapsed')) { ensureTable(+tg.dataset.toggle); el.querySelectorAll('.composer textarea').forEach(growTextarea); } return; }
   const td = e.target.closest('td.no');
   if (td) { const tr = td.closest('tr.ln'); if (tr && td.dataset.k) selectLine(+tr.dataset.f, +td.dataset.k, e.shiftKey); return; }
   const th = e.target.closest('.thread');
@@ -9105,7 +9160,7 @@ function selectLine(fi, k, extend){
     <div class="thead"><span>${anchorLabel(anchor)}</span></div>${composerHtml(false, ghLines(), false, isCommit(S.view))}</div></td></tr>`);
   const th = $('.thread.new'); th._anchor = anchor;
   setMode(th, ls.get('prv:linemode') === 'gh' && ghLines() === true ? 'gh' : 'claude');
-  const ta = $('textarea', th); ta.value = draft; ta.focus();
+  const ta = $('textarea', th); ta.value = draft; ta.focus(); growTextarea(ta);
 }
 function ghLines(){
   // Lines that can take a GitHub comment: true, 'stale' when GitHub has another head, false outside a PR's lines.
@@ -9188,7 +9243,7 @@ async function loadGitHub(){
 }
 const ext = url => `href="${esc(url)}" target="_blank" rel="noopener noreferrer"`;
 function ghComments(cs){
-  return cs.map(c => `<div class="m gh"><div class="who">@${esc(c.user)} · ${esc(c.created.slice(0, 10))}${c.kind && c.kind !== 'comment' ? ' · ' + esc(c.kind.replace('_', ' ')) : ''}${c.url ? ` · <a ${ext(c.url)}>GitHub ↗</a>` : ''}</div>${renderMd(c.body)}</div>`).join('');
+  return cs.map(c => `<div class="m gh"><div class="who">@${esc(c.user)} · ${esc(c.created.slice(0, 10))}${c.kind && c.kind !== 'comment' ? ' · ' + esc(c.kind.replace('_', ' ')) : ''}${c.url ? ` · <a ${ext(c.url)}>GitHub ↗</a>` : ''}</div>${renderMd(c.body, {github: true})}</div>`).join('');
 }
 function lineK(a){
   // [file index, flat index] of a line; only files with a table on the page.
@@ -9205,13 +9260,14 @@ function renderGitHub(){
   const open = [...document.querySelectorAll('.ghcomposer')].map(c => {
     const ta = $('textarea', c);
     return [c.dataset.edit ? 'ghedit' : 'ghreply', c.dataset.edit || c.dataset.reply, ta.value,
-      ta === document.activeElement && [ta.selectionStart, ta.selectionEnd]];
+      ta === document.activeElement && [ta.selectionStart, ta.selectionEnd], previewOpen(c), ta.style.height];
   });
   drawGitHub();
-  for (const [k, id, text, caret] of open) {
-    const a = document.querySelector(`[data-${k}="${CSS.escape(id)}"]`);
-    const c = a && openGhComposer(a, text);
+  for (const [kind, id, text, caret, preview, height] of open) {
+    const a = document.querySelector(`[data-${kind}="${CSS.escape(id)}"]`);
+    const c = a && openGhComposer(a, text, height);
     if (c && caret) { const ta = $('textarea', c); ta.focus(); ta.setSelectionRange(...caret); }
+    if (c && preview) setPreview(c, true);
   }
 }
 function drawGitHub(){
@@ -9329,7 +9385,7 @@ $('#ghfold').addEventListener('click', () => {
 });
 function ghDraftHtml(d){
   const post = d.reply_to != null ? ` · <a data-ghpost="${esc(d.id)}" title="Post this reply to its GitHub thread now; your other pending comments wait for the review">post now</a>` : '';
-  return `<div class="m gh draft" data-draft="${esc(d.id)}"><div class="who">Pending ${d.reply_to != null ? 'reply' : 'comment'}, posted with your review · <a data-ghedit="${esc(d.id)}">edit</a> · <a data-ghdel="${esc(d.id)}">delete</a>${post}</div><div class="dbody">${renderMd(d.body)}</div></div>`;
+  return `<div class="m gh draft" data-draft="${esc(d.id)}"><div class="who">Pending ${d.reply_to != null ? 'reply' : 'comment'}, posted with your review · <a data-ghedit="${esc(d.id)}">edit</a> · <a data-ghdel="${esc(d.id)}">delete</a>${post}</div><div class="dbody">${renderMd(d.body, {github: true})}</div></div>`;
 }
 function ghReplies(t){
   // Threads read before prv kept their first comment's id cannot take a reply until GitHub is read again.
@@ -9339,9 +9395,9 @@ function ghReplies(t){
 }
 function ghComposer(attr, text){
   return `<div class="ghcomposer" ${attr}><textarea class="ghta" placeholder="Write on GitHub… (Ctrl+Enter to save; Review in the header posts it)">${esc(text || '')}</textarea>
-    <div class="row"><span class="sp"></span><button data-ghcancel>Cancel</button><button class="primary" data-ghsave>Save to review</button></div></div>`;
+    <div class="row"><span class="sp"></span><a data-previewtoggle>Preview</a><button data-ghcancel>Cancel</button><button class="primary" data-ghsave>Save to review</button></div></div>`;
 }
-function openGhComposer(a, text){
+function openGhComposer(a, text, height){
   // a: an edit link of a pending comment, or a Reply link of a GitHub thread.
   let at;
   if (a.dataset.ghedit) {
@@ -9356,6 +9412,8 @@ function openGhComposer(a, text){
   const c = at.nextElementSibling, card = at.closest('#ghcard');
   at.remove();
   if (card) card._html = null;  // the card now differs from its html: the next draw rewrites it
+  if (height) $('textarea', c).style.height = height;  // a redraw keeps the height the box had
+  growTextarea($('textarea', c));  // a pending comment opened for editing shows all its text
   if (text == null) $('textarea', c).focus();
   return c;
 }
@@ -9373,6 +9431,7 @@ function openReview(keep){
   const c = $('#reviewcard'), g = S.gh, ds = g?.drafts || [];
   if (!g?.pr) return;
   const body = keep ? $('.rbody', c)?.value || '' : '', ev = keep ? $('input[name=rev]:checked', c)?.value : 'COMMENT';
+  const preview = keep && previewOpen(c), height = keep && $('.rbody', c)?.style.height;
   const where = d => (d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`)
     + (d.move_error ? ` <span class="warn">cannot move: ${esc(d.move_error)}</span>` : '');
   $('#pushcard').hidden = $('#pullcard').hidden = true;
@@ -9382,8 +9441,11 @@ function openReview(keep){
     + `<textarea class="rbody" placeholder="Summary (optional when there are line comments)">${esc(body)}</textarea>`
     // GitHub refuses Approve and Request changes from the PR's author.
     + `<div class="row">${[['COMMENT', 'Comment'], ...(g.own ? [] : [['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']])].map(([v, l]) => `<label><input type="radio" name="rev" value="${v}" ${v === ev ? 'checked' : ''}> ${l}</label>`).join('')}`
-    + `<span class="sp"></span><button data-rclose>Close</button><button class="primary" data-rsubmit>Submit review</button></div><div class="rout"></div>`;
+    + `<span class="sp"></span><a data-previewtoggle>Preview</a><button data-rclose>Close</button><button class="primary" data-rsubmit>Submit review</button></div><div class="rout"></div>`;
   c.hidden = false;
+  if (height) $('.rbody', c).style.height = height;
+  growTextarea($('.rbody', c));  // after the card shows: a hidden box has no height to measure
+  if (preview) setPreview(c, true);
 }
 $('#ghreview').addEventListener('click', () => { const c = $('#reviewcard'); if (c.hidden) openReview(false); else c.hidden = true; });
 async function submitReview(b){
@@ -10526,7 +10588,7 @@ async function queueQuestion(th){
   catch(e){ $('.queue', th).disabled = false; return alert(e.message); }
   S.threads[t.id] = t;
   if (isNew) adoptNewThread(th, t);
-  else { ta.value = ''; rerenderThread(t); }
+  else { clearComposer(ta); rerenderThread(t); }
   renderSide();
   loadBatch();
 }
@@ -10580,7 +10642,7 @@ async function askConsole(th, when){
   const t = reply.thread;
   S.threads[t.id] = t;
   if (isNew) adoptNewThread(th, t);
-  else { if (ta.value.trim() === question) ta.value = ''; rerenderThread(t); }
+  else { if (ta.value.trim() === question) clearComposer(ta); rerenderThread(t); }
   renderSide();
 }
 async function cancelConsoleQuestion(th){
@@ -10626,7 +10688,7 @@ async function submit(th, separate){
           else {
             // The question is accepted; clear it unless a new draft replaced it already.
             const cur = $(`#t-${t.id} textarea`);
-            if (cur && cur.value.trim() === question) cur.value = '';
+            if (cur && cur.value.trim() === question) clearComposer(cur);
             rerenderThread(t);
           }
           renderSide();
