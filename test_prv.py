@@ -3406,6 +3406,19 @@ class DefinitionsTest(unittest.TestCase):
                 self.repo.definitions("all", name)
 
 
+class WritingRulesTest(unittest.TestCase):
+    def test_generated_text_follows_the_rules_and_thread_replies_do_not(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "writing-rules.md")) as fh:
+            rules = fh.read()
+        for edits in (False, True):
+            self.assertNotIn(rules, prv.system_prompt(edits))
+        prompts = {"explain": prv.EXPLAIN_SYSTEM, "commit": prv.COMMIT_SYSTEM, "review": prv.REVIEW_SYSTEM,
+                   "callpaths": prv.CALLPATHS_SYSTEM, "session": prv.review_session_prompt("/r", "/r/ctx.md")}
+        for name, p in prompts.items():
+            with self.subTest(name):
+                self.assertTrue(p.endswith(rules))
+
+
 class InstallTest(unittest.TestCase):
     """install.sh, run from a copy of the checkout with HOME in a temp dir."""
 
@@ -3417,7 +3430,7 @@ class InstallTest(unittest.TestCase):
         here = os.path.dirname(os.path.abspath(__file__))
         self.src = os.path.join(t, "src")
         os.makedirs(self.src)
-        for f in ("install.sh", "prv.py"):
+        for f in ("install.sh", "prv.py", "writing-rules.md"):
             subprocess.run(["cp", "-p", os.path.join(here, f), self.src], check=True)
         for d in ("vendor", "skills"):
             subprocess.run(["cp", "-R", os.path.join(here, d), self.src], check=True)
@@ -3446,6 +3459,7 @@ class InstallTest(unittest.TestCase):
         share = os.path.join(self.home, ".local", "share", "prv")
         self.assertEqual(os.readlink(self.link), os.path.join(share, "prv.py"))
         self.assertTrue(os.path.isdir(os.path.join(share, "vendor")))
+        self.assertTrue(os.path.isfile(os.path.join(share, "writing-rules.md")))
         r = self.install("--repo", "o/r")  # merged: the reference stays
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(self.config) as fh:
@@ -3776,7 +3790,7 @@ class InstallTest(unittest.TestCase):
             r = self.install(*args, env={"PRV_HOME": other})
             self.assertNotEqual(r.returncode, 0, args)
             self.assertIn("is a checkout", r.stderr)
-        self.assertEqual(sorted(os.listdir(other)), ["install.sh", "prv.py", "skills", "vendor"])
+        self.assertEqual(sorted(os.listdir(other)), ["install.sh", "prv.py", "skills", "vendor", "writing-rules.md"])
         with open(os.path.join(other, "prv.py")) as fh:
             self.assertTrue(fh.read().endswith("# local edit\n"))
 

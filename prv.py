@@ -87,6 +87,22 @@ VENDOR_FILES = {
 }
 
 
+def _writing_rules():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "writing-rules.md")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            rules = fh.read()
+    except OSError as e:
+        sys.exit(f"prv: cannot read {path}: {e.strerror}. Run ./install.sh from the prv checkout.")
+    return ("\n\nWrite all text the reviewer reads (notes, summaries, findings, answers, review comments) by "
+            "the writing rules below. They set the wording. The fields and lengths asked for above still apply. "
+            "The code comment rules apply to comments you write in code.\n\n" + rules)
+
+
+# Appended to the system prompts of the notes, findings, call paths and the review session.
+WRITING_RULES = _writing_rules()
+
+
 class GitError(Exception):
     pass
 
@@ -1702,8 +1718,8 @@ EXPLAIN_SYSTEM = (
     "Read surrounding code when a hunk is unclear. "
     f"Plain `git` is blocked; run git read commands as `{GIT_CMD} <subcommand> ...`. Your working directory "
     "is a checkout of the reviewed head: Read, Grep and Glob see the files as the head has them. Submodules "
-    "may be missing, and untracked files may be present. Do not modify files. Write plain English in short "
-    "sentences, no em dashes. Markdown is allowed; put identifiers in backticks."
+    "may be missing, and untracked files may be present. Do not modify files. Markdown is allowed; put "
+    "identifiers in backticks." + WRITING_RULES
 )
 
 
@@ -1736,8 +1752,7 @@ COMMIT_SYSTEM = (
     f"Plain `git` is blocked; run git read commands as `{GIT_CMD} <subcommand> ...`. Your working directory "
     "is a checkout of the commit: Read, Grep and Glob see the files as the commit has them, and "
     f"`{GIT_CMD} show HEAD^:<path>` shows a file before it. Submodules may be missing, and untracked files "
-    "may be present. Do not modify files. Write plain English in short sentences, no em dashes. Markdown is "
-    "allowed; put identifiers in backticks."
+    "may be present. Do not modify files. Markdown is allowed; put identifiers in backticks." + WRITING_RULES
 )
 
 
@@ -2726,9 +2741,8 @@ REVIEW_SYSTEM = (
     "the wrong outcome), and the fix. An empty list is a valid answer.\n"
     f"Plain `git` is blocked; run git read commands as `{GIT_CMD} <subcommand> ...`. Your working "
     "directory is a checkout of the reviewed head: Read, Grep and Glob see the files as the head has them. "
-    "Submodules may be missing, and untracked files may be present. Do not modify files. Write plain "
-    "English in short sentences, no em dashes. "
-    "Markdown is allowed; put identifiers in backticks."
+    "Submodules may be missing, and untracked files may be present. Do not modify files. "
+    "Markdown is allowed; put identifiers in backticks." + WRITING_RULES
 )
 # Qodo's action_level picks only the color; the card shows Qodo's own level and category.
 QODO_SEVERITY = {"informational": "low"}
@@ -3037,8 +3051,8 @@ CALLPATHS_SYSTEM = (
     "- summary: 2-4 sentences on where the change sits in the system and which paths matter most.\n"
     f"Plain `git` is blocked; run git read commands as `{GIT_CMD} <subcommand> ...`. Your working "
     "directory is a checkout of the head commit: Read, Grep and Glob see the files and line numbers as the "
-    "head has them. Submodules may be missing, and untracked files may be present. Do not modify files. "
-    "Write plain English in short sentences, no em dashes."
+    "head has them. Submodules may be missing, and untracked files may be present. Do not modify files."
+    + WRITING_RULES
 )
 
 
@@ -3834,7 +3848,8 @@ def review_session_prompt(root, context):
             f"the review. `{prv} goto -h` and `{prv} draft -h` explain the options. With each message of the reviewer, "
             "prv adds a [prv] digest of what changed in its review state: the reviewer's questions to Claude on "
             "lines of the diff and their answers, GitHub review threads and the PR conversation, pending GitHub "
-            f"comments and AI review findings. `{prv} context` prints the whole state when you need more.")
+            f"comments and AI review findings. `{prv} context` prints the whole state when you need more."
+            + WRITING_RULES)
 
 
 def review_context(repo, github=None):

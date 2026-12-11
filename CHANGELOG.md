@@ -4,6 +4,9 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-11
 
+- Claude writes by the rules in `writing-rules.md`: short sentences, common words, no em dashes,
+  effect before mechanism. They apply to explanations, the AI review, call paths and the review
+  session, not to answers in threads. Run `./install.sh --no-deps` to install the file.
 - GitHub comments: **Preview** in a GitHub comment, a reply, an edit and the review summary renders the
   Markdown close to how GitHub shows it. Comment and question boxes grow with their text. GitHub comments
   and pending ones show a single newline as a line break, as GitHub does.

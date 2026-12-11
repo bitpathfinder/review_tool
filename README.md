@@ -465,6 +465,12 @@ with no tracked changes, reads the checkout itself and so sees its submodules.
 There is no cost cap by default. Pass `--max-budget-usd` to `prv explain`, `prv callpaths` or `prv new_review`
 to set one. `prv new_review` applies it to the explanations. `prv callpaths --commits` applies it to each commit's run.
 
+The system prompts of the explanations, the AI review, the call paths and the review session end
+with `writing-rules.md`, next to `prv.py`: short sentences, common words, no em dashes, effect
+before mechanism. Answers in threads do not get the rules. Edit the file to change
+the rules, then run `./install.sh` again. A review session that already exists keeps the prompt
+it started with.
+
 ## Walkthroughs
 
 A walkthrough explains a code path, a review question or a PR to someone else: numbered marks on the
