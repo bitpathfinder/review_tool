@@ -4,6 +4,11 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-11
 
+- Typography matches GitHub's PR review: its sans and monospace font stacks, 14px/1.5 text, and
+  20px-high diff lines. Inline code in notes and threads is set smaller on a tinted background.
+- Buttons, the sidebar and the cards use GitHub's sizes: 12px buttons, 14px text. File names above
+  the diff are in regular weight.
+- **Preview** in comment boxes is 14px in every box, as on GitHub.
 - GitHub comments: **Preview** in a GitHub comment, a reply, an edit and the review summary renders the
   Markdown close to how GitHub shows it. Comment and question boxes grow with their text. GitHub comments
   and pending ones show a single newline as a line break, as GitHub does.
