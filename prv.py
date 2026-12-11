@@ -7812,6 +7812,7 @@ for (const [v, k] of Object.entries(PANELS)) {
 *{box-sizing:border-box}
 /* A class rule that sets display would otherwise show an element with the hidden attribute. */
 [hidden]{display:none!important}
+code,kbd,pre,samp{font-family:var(--font-mono)}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 var(--font-sans)}
 header{position:sticky;top:0;z-index:5;display:flex;gap:12px;align-items:center;padding:8px 16px;background:var(--bg2);border-bottom:1px solid var(--border)}
 header .title{font-weight:600}
@@ -7821,7 +7822,7 @@ header .sp{flex:1}
 /* Base width 0: the title only fills space left over, so it never makes other items wrap. */
 header .prtitle{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:max-content;flex:1000 1 0}
 header .ghlinks:empty,header .prtitle:empty{display:none}
-.ghcard{border:1px solid var(--border);border-left:3px solid var(--muted);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:13px}
+.ghcard{border:1px solid var(--border);border-left:3px solid var(--muted);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:14px}
 .ghcard .xmeta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:4px 0}
 .ghcard .xmeta .sp,.thread.gh .thead .sp{flex:1}
 .ghcard summary{cursor:pointer;margin:6px 0;color:var(--muted)}
@@ -7843,7 +7844,7 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 [data-previewtoggle]{cursor:pointer;color:var(--accent);align-self:center}
 .ghcomposer textarea,#reviewcard textarea{width:100%;min-height:64px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px}
 #reviewcard ul{margin:6px 0;padding-left:18px}#reviewcard .warn{color:var(--warn)}#reviewcard label{display:inline-flex;gap:4px;align-items:center}
-button{font:inherit;font-size:13px;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer}
+button{font:inherit;font-size:12px;font-weight:500;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer}
 button:hover{background:var(--bg2)}
 button.primary{background:#1f883d;border-color:#1f883d;color:#fff}
 button:disabled{opacity:.5;cursor:default}
@@ -7858,7 +7859,7 @@ select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px sol
 #con .cterm{flex:1;min-height:0;background:#000;padding:2px 0 0 4px}
 .vgrip:hover,.vgrip.drag{background:var(--accent);opacity:.35}
 body.resizing,body.resizing *{cursor:col-resize!important;user-select:none}
-aside{border-right:1px solid var(--border);padding:8px;overflow:auto;position:sticky;top:45px;height:calc(100vh - 45px);font-size:13px}
+aside{border-right:1px solid var(--border);padding:8px;overflow:auto;position:sticky;top:45px;height:calc(100vh - 45px);font-size:14px}
 aside h3{font-size:12px;text-transform:uppercase;color:var(--muted);margin:14px 6px 4px}
 .item{display:block;padding:4px 6px;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .item:hover{background:var(--bg2)}
@@ -7871,7 +7872,7 @@ main{padding:16px;min-width:0}
 .msg{white-space:pre-wrap;font-family:var(--font-mono);font-size:12px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;padding:10px 12px;margin-bottom:16px}
 .file{border:1px solid var(--border);border-radius:6px;margin-bottom:16px}
 .fhead{display:flex;gap:8px;align-items:center;padding:6px 10px;background:var(--bg2);border-bottom:1px solid var(--border);position:sticky;top:45px;z-index:2;border-radius:6px 6px 0 0}
-.fhead .path{font-family:var(--font-mono);font-size:12px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.fhead .path{font-family:var(--font-mono);font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
 .fhead label{font-size:12px;color:var(--muted)}
 .fhead .whole{font-size:11px;padding:1px 6px}
 .file.collapsed .hunk,.file.collapsed .note,.file.collapsed .fsum{display:none}
@@ -7889,9 +7890,9 @@ tr.hh .exp button{font-size:11px;padding:0 6px;margin-right:6px}
 td.sel{background:var(--sel)!important}
 tr.ln.flash>td{background:var(--sel)}
 tr.ln.navhl>td.no{box-shadow:inset 3px 0 0 var(--accent)}
-.navnote{position:fixed;bottom:16px;right:16px;z-index:6;max-width:min(560px,calc(100vw - 32px));background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:8px 12px;font-size:13px}
+.navnote{position:fixed;bottom:16px;right:16px;z-index:6;max-width:min(560px,calc(100vw - 32px));background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:8px 12px;font-size:14px}
 .navnote a{cursor:pointer;margin-left:8px}
-.note{padding:10px;color:var(--muted);font-size:13px}
+.note{padding:10px;color:var(--muted);font-size:14px}
 tr.trow>td{padding:0;font-family:var(--font-sans);font-size:14px;line-height:1.5}
 .thread{margin:8px 10px 8px 108px;border:1px solid var(--border);border-radius:6px;background:var(--thread);max-width:980px}
 .conv .thread{margin:0 0 12px 0}
@@ -7904,7 +7905,7 @@ tr.trow>td{padding:0;font-family:var(--font-sans);font-size:14px;line-height:1.5
 .thread.folded .thead .tq{display:block}
 span.queued{color:var(--accent)}
 .thead .trun{display:none}.thread.folded.running .thead .trun{display:inline}
-.connotready{color:var(--warn);font-size:13px;margin:6px 0}.connotready button{margin-left:4px}
+.connotready{color:var(--warn);font-size:14px;margin:6px 0}.connotready button{margin-left:4px}
 .layout.con .tocon{display:none}
 .m{padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg)}
 .m.user{white-space:pre-wrap;background:var(--thread)}
@@ -7927,7 +7928,7 @@ span.queued{color:var(--accent)}
 .thread.ghmode .composer .queue,.thread.ghmode .composer .ask{display:none}
 body.ghhide tr.ghrow:not(.ghdraft){display:none}
 .conv{margin-bottom:16px}
-.pushcard{position:fixed;top:52px;right:16px;z-index:6;width:min(560px,calc(100vw - 32px));max-height:70vh;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:10px 14px;font-size:13px}
+.pushcard{position:fixed;top:52px;right:16px;z-index:6;width:min(560px,calc(100vw - 32px));max-height:70vh;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:10px 14px;font-size:14px}
 .pushcard pre{white-space:pre-wrap;font-size:12px;margin:4px 0}
 .pushcard .muted{color:var(--muted);font-size:12px}
 .defpop{position:fixed;z-index:7;max-width:min(560px,calc(100vw - 32px));max-height:50vh;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:6px 10px;font-size:12px}
@@ -7936,14 +7937,14 @@ body.defkey td.code{cursor:pointer}
 .pushcard .warn,.commitcard .err{color:var(--err);white-space:pre-wrap}
 .pushcard .row,.commitcard .row{display:flex;gap:8px;align-items:center;margin-top:8px}
 .pushcard .sp,.commitcard .sp{flex:1}
-.commitcard{border:1px solid var(--border);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:13px}
+.commitcard{border:1px solid var(--border);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:14px}
 .item.tip{padding-left:18px;font-size:12px}.item.tip.off{cursor:default;color:var(--muted)}
 .sinceref{display:block;width:calc(100% - 24px);margin:2px 0 4px 18px;font:12px var(--font-mono);background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 6px}
 .item.sgroup{padding-left:18px;font-size:11px;text-transform:uppercase;color:var(--muted);cursor:default}
 .resume{display:flex;gap:4px;margin:2px 6px 4px 18px}
 .resume input{flex:1;min-width:0;font:12px var(--font-mono);background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:3px 6px}
 .resume button{font-size:12px;padding:2px 8px}
-.rdcard{border:1px solid var(--border);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:13px}
+.rdcard{border:1px solid var(--border);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:14px}
 .rdcard .rd{font-family:var(--font-mono);font-size:12px;padding:1px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rdcard summary{cursor:pointer}
 .rdcard .mk{display:inline-block;width:1.5em;text-align:center;font-weight:600}
@@ -7957,7 +7958,7 @@ body.defkey td.code{cursor:pointer}
 .hunk{display:grid;grid-template-columns:minmax(0,1fr);position:relative}
 body.xon .hunk{grid-template-columns:minmax(0,1fr) min(var(--notes-w,380px),70%)}
 .hunk>table{align-self:start}
-.xcell{display:none;border-left:1px solid var(--border);background:var(--bg2);font-size:13px}
+.xcell{display:none;border-left:1px solid var(--border);background:var(--bg2);font-size:14px}
 body.xon .xcell{display:block}
 .xcell{position:relative}
 /* The notes column's left edge resizes it; layoutCell() keeps the notes level with their lines.
@@ -7974,9 +7975,9 @@ td.xhl{background:var(--sel)!important}
 .xref{padding:6px 12px}
 .xcount{color:var(--warn)}
 .xnote.flash{background:var(--sel)}
-.fsum{padding:6px 12px;border-bottom:1px solid var(--border);background:var(--bg2);font-size:13px}
+.fsum{padding:6px 12px;border-bottom:1px solid var(--border);background:var(--bg2);font-size:14px}
 .xsum{border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:6px;padding:8px 12px;margin-bottom:16px}
-.rcard{border:1px solid var(--border);border-left:3px solid var(--err);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:13px}
+.rcard{border:1px solid var(--border);border-left:3px solid var(--err);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:14px}
 .rcard .xmeta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:4px 0}
 .rcard .xmeta .sp{flex:1}
 .rcard .err{color:var(--err);white-space:pre-wrap;font-size:12px;margin:4px 0}
@@ -8015,7 +8016,7 @@ td.xhl{background:var(--sel)!important}
 .sev.low,.sev-low .xh .sev{color:var(--muted)}
 .xsum .xmeta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:4px 0}
 .xsum .xmeta .sp{flex:1}
-.xsum .warn{color:var(--warn);font-size:13px;margin:4px 0}
+.xsum .warn{color:var(--warn);font-size:14px;margin:4px 0}
 .xsum .err{color:var(--err);white-space:pre-wrap;font-size:12px;margin:4px 0}
 @media (max-width:800px){.layout,.layout.con{grid-template-columns:1fr}#con{position:static;height:70vh}.vgrip{display:none}aside{position:static;height:auto;border-right:0}.thread{margin-left:10px}
 body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-top:1px solid var(--border)}.xstack{position:static}}
