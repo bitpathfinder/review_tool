@@ -7760,6 +7760,20 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
     return 0
 
 
+# prv's icon: diff lines on a blue tile, with a band over the changed line. The tile shows on
+# light and dark browser tabs. The page uses it as the tab icon and in the header.
+ICON_SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs>"
+            "<linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='#3b82f6'/>"
+            "<stop offset='1' stop-color='#1e3a8a'/></linearGradient></defs>"
+            "<rect x='4' y='4' width='56' height='56' rx='15' fill='url(#g)'/>"
+            "<rect x='4' y='27' width='56' height='11' fill='#fff' opacity='.2'/>"
+            "<rect x='13' y='16' width='26' height='6' rx='3' fill='#fff' opacity='.6'/>"
+            "<rect x='19' y='29.5' width='30' height='6' rx='3' fill='#fff'/>"
+            "<rect x='13' y='43' width='20' height='6' rx='3' fill='#fff' opacity='.6'/>"
+            "<circle cx='50' cy='19' r='3.5' fill='#fff'/></svg>")
+ICON_URL = "data:image/svg+xml," + ICON_SVG.replace("#", "%23")
+
+
 PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -7767,6 +7781,7 @@ PAGE = r"""<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="x-dns-prefetch-control" content="off">
 <title>prv review</title>
+<link rel="icon" type="image/svg+xml" href="__PRV_ICON__">
 <link rel="stylesheet" id="hl-light" media="(prefers-color-scheme: light)" href="/vendor/hl-light.css">
 <link rel="stylesheet" id="hl-dark" media="(prefers-color-scheme: dark)" href="/vendor/hl-dark.css">
 <script>
@@ -7813,6 +7828,7 @@ for (const [v, k] of Object.entries(PANELS)) {
 [hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
 header{position:sticky;top:0;z-index:5;display:flex;gap:12px;align-items:center;padding:8px 16px;background:var(--bg2);border-bottom:1px solid var(--border)}
+header .logo{width:16px;height:16px;flex:none;margin-right:-4px}
 header .title{font-weight:600}
 header .range{color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 header .sp{flex:1}
@@ -8021,7 +8037,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 </style>
 </head>
 <body>
-<header><span class="title" id="title">prv</span><span class="range" id="range"></span><span class="ghlinks" id="ghpr"></span><span class="prtitle" id="prtitle"></span><span class="ghlinks" id="ghlinks"></span><span class="sp"></span>
+<header><img class="logo" src="__PRV_ICON__" alt=""><span class="title" id="title">prv</span><span class="range" id="range"></span><span class="ghlinks" id="ghpr"></span><span class="prtitle" id="prtitle"></span><span class="ghlinks" id="ghlinks"></span><span class="sp"></span>
 <button id="tfold" hidden title="Hide or show the Claude threads in this view; a hidden thread keeps a one-line header">Hide threads</button>
 <button id="ghfold" hidden title="Hide or show the GitHub review threads beside the diff; your pending comments stay">Hide GitHub</button>
 <button id="ghresolved" hidden title="Shrink the resolved GitHub threads to one line, or show them whole">Hide resolved</button>
@@ -10909,6 +10925,7 @@ document.addEventListener('visibilitychange', () => {
 </body>
 </html>
 """
+PAGE = PAGE.replace("__PRV_ICON__", ICON_URL)
 
 if __name__ == "__main__":
     sys.exit(main())
