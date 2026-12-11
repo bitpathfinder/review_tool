@@ -22,6 +22,7 @@ import unittest
 import uuid
 from unittest import mock
 import http.client
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -6404,6 +6405,18 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(self.url + "/?t=%C3%A9")
         self.assertEqual(cm.exception.code, 403)
+
+    def test_page_has_the_icon(self):
+        html = urllib.request.urlopen(self.url + "/?t=tok").read().decode()
+        head = html[:html.index("</head>")]
+        link = re.search(r'<link rel="icon" type="image/svg\+xml" href="data:image/svg\+xml,([^"]*)">', head)
+        self.assertIsNotNone(link, "no icon link in <head>")
+        svg = urllib.parse.unquote(link.group(1))
+        self.assertTrue(svg.startswith("<svg ") and svg.endswith("</svg>"), svg)
+        self.assertNotIn("#", link.group(1))  # a raw # would end the data URL
+        # The header shows the same icon, before the repo title.
+        self.assertIn(f'<header><img class="logo" src="data:image/svg+xml,{link.group(1)}" alt="">', html)
+        self.assertNotIn("__PRV_ICON__", html)
 
     def test_truncated_only_past_max_commits(self):
         old = prv.MAX_COMMITS
