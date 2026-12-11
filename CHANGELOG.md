@@ -2,6 +2,14 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-11
+
+- AI console: the review session and the panel run on prv's own tmux server (`tmux -L prv`), so they no
+  longer show among your tmux sessions or get your tmux config. The panel lists only the panes of that
+  server. prv starts no review session while one that an earlier prv started in your tmux still runs:
+  type `/exit` in it, then press **Review session**. Close any `prv-*` session copies that
+  tmux-resurrect restored in your tmux.
+
 ## 2026-12-10
 
 - AI console: the review session shows code in the page with `prv goto` and cites other places as

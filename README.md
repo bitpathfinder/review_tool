@@ -346,7 +346,7 @@ checkout's review session, a Claude Code session in tmux. The panel attaches to 
 live session; closing the panel or the tab only detaches, and claude keeps running.
 
 - **Review session:** the panel opens on a claude that prv starts for the checkout, in a tmux session
-  `prv-review-*` on prv's tmux server, with the checkout as its folder. Its system prompt tells it about
+  `prv-review-*`, with the checkout as its folder. The review session's system prompt tells it about
   prv: `.git/prv/review-context.md` (the range, its commits and the PR, rewritten whenever the panel opens)
   and `prv goto` / `prv draft` to show you code and propose review comments. The prompt also tells claude
   to run `prv goto` for the place an answer is mostly about and to cite the rest as `path:line`. Claude
@@ -356,6 +356,15 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   `.git/prv/console.json`: once claude ends, opening the panel or **Review session** resumes the same
   conversation, also after a reboot, and after a `/clear` the newest one. It is listed under prv's
   sessions too.
+- **prv's own tmux server:** the review sessions and the panels run on prv's own tmux server, the one
+  `tmux -L prv` names, not on yours. They do not show among your tmux sessions, your `~/.tmux.conf`
+  (plugins such as tmux-resurrect) does not touch them, and the panel never adds a session to your tmux.
+  A review session stays there until you type `/exit` in it; its window is named after the checkout. To
+  see them in a terminal: `TMUX= tmux -f /dev/null -L prv ls`, then `attach -t prv-review-…` with the
+  same options; without `-f /dev/null`, `attach` while prv's server is down starts it with your config.
+  A review session that an earlier prv started in your own tmux keeps running there; prv starts no
+  second one until you type `/exit` in it. Copies of `prv-review-*` or `prv-console-*` sessions that
+  tmux-resurrect restored in your tmux are no longer prv's: close them.
 - **Review state with each message:** before each of your messages reaches the review session, prv adds
   what changed in its review state since your previous message: your questions to Claude on lines of the
   diff and their answers, GitHub review threads (with their state) and the PR conversation, your pending
@@ -393,14 +402,15 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   when it is written like code: `parse()`, `db::table`, `snake_case` or `camelCase`. Each terminal line
   is read on its own: a place longer than the panel is wide, split over two lines, links only the part on
   one line, a shorter path or the wrong line number.
-- **Other sessions:** pick any tmux pane in the list and press **Connect**; the panel then opens on that
-  pane until you pick another one or press **Review session**. The pane that last ran `prv goto` or
-  `prv draft` is marked "last prv goto".
+- **Other sessions:** the list holds the panes of prv's tmux server, such as the review sessions of
+  other checkouts. Pick one and press **Connect**; the panel then opens on that pane until you pick
+  another one or press **Review session**. The pane that last ran `prv goto` or `prv draft` is marked
+  "last prv goto". Panes of your own tmux are not in the list.
 - **To console** in a line's box opens the panel. The button shows only while the panel is closed; with
   the panel on the review session, **Ask** sends the question there.
-- The panel gets its own grouped tmux session, `prv-console-*`, so choosing a window there does not move
-  your own tmux client. The window takes the size of the client used last, as tmux does by default, so
-  typing in the panel resizes it in your terminal too, until you type there again.
+- Each panel gets its own grouped tmux session on prv's server, `prv-console-*`, so two panels can show
+  different windows. A window takes the size of the client used last, as tmux does by default: with a
+  terminal attached to the same review session, typing in the panel resizes it there too.
 
 The panel is a shell. With the flag prv serves https, so the token in the URL does not cross the
 network in clear text. The certificate is self-signed and kept in `~/.config/prv/tls/`, so the

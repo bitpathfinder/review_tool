@@ -3404,6 +3404,31 @@ MAX_PASTE = 64 << 10
 CONSOLE_PREFIX = "prv-console-"
 REVIEW_PREFIX = "prv-review-"  # the tmux session of a checkout's review session; not a panel's
 REVIEW_OPTION = "@prv_review"  # pane option marking that session's claude pane, with Console.review_key()
+# prv's own tmux server, as `tmux -L prv` names it. A server apart from the user's keeps prv's sessions out of the
+# user's session list, and out of what their config does, such as tmux-resurrect saving and restoring sessions.
+PRV_TMUX_NAME = "prv"
+# Variables Claude Code sets for the commands it runs, such as its session id and messaging token. Settings a user
+# exports, such as CLAUDE_CODE_USE_BEDROCK, do not match.
+PARENT_CLAUDE_RE = re.compile(r"CLAUDECODE\Z|CLAUDE_PID\Z|CLAUDE_EFFORT\Z|"
+                              r"CLAUDE_CODE_(SESSION|MESSAGING|CHILD|BRIDGE|ENTRYPOINT|EXECPATH|SSE_PORT)")
+# Set by Claude Code's Bash tool, such as GIT_EDITOR=true. Dropped only when $CLAUDECODE shows prv runs under
+# Claude Code: a user may export the same names.
+CLAUDE_TOOL_VARS = ("AI_AGENT", "GIT_EDITOR", "COREPACK_ENABLE_AUTO_PIN", "NoDefaultCurrentDirectoryInExePath")
+# prv's server starts with no config file, so it gets these options instead: 256 colors and true color for claude,
+# and Esc without the 500 ms wait of a tmux older than 3.5. Set without an index, terminal-features replaces tmux's
+# defaults, such as xterm's clipboard; the index adds to them.
+PRV_TMUX_OPTIONS = (("default-terminal", "tmux-256color"), ("terminal-features[100]", "xterm-256color:RGB"),
+                    ("escape-time", "10"))
+
+
+def tmux_socket(name):
+    """The socket path of `tmux -L name`."""
+    return os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", name)
+
+
+def prv_tmux_socket():
+    """The socket path of prv's own tmux server; $PRV_TMUX_SOCKET overrides it, for tests."""
+    return os.environ.get("PRV_TMUX_SOCKET") or tmux_socket(PRV_TMUX_NAME)
 
 # Claude Code's screen, as `tmux capture-pane -e` prints it: the input box sits between two rules of "─", its
 # first line starts with "❯", and the status line under it reads "esc to interrupt" while claude works. The top
@@ -3574,8 +3599,8 @@ class TranscriptTail:
 class ConsoleAsk:
     """Questions asked on the page and answered by the review session in the AI console, one at a time. A question
     waits until claude is idle with an empty input box. Then prv pastes it, presses Enter and reads the answer from
-    the session's transcript, so a session started by an older prv answers too. A thread's "console_state" is
-    "waiting", "sent" or "answering" until the answer comes or the question fails."""
+    the session's transcript. A thread's "console_state" is "waiting", "sent" or "answering" until the answer comes
+    or the question fails."""
 
     POLL = 1.0  # seconds between two looks at the pane and the transcript
     TAKE_TIMEOUT = 15.0  # the transcript shows a sent question within this time, or claude did not take it
@@ -4334,19 +4359,21 @@ class TLSServer(ThreadingHTTPServer):
 
 
 class Console:
-    """Attaches page panels to tmux panes through a PTY. Each panel gets a grouped session, which shares the
-    pane's windows but has its own current window, so the panel never moves the user's own tmux client."""
+    """Attaches page panels to panes of prv's own tmux server through a PTY. Each panel gets a grouped session,
+    which shares the pane's windows but has its own current window, so two panels, or a panel and a terminal on
+    the review session, can show different windows."""
 
     def __init__(self, root, claude, git_dir, tmux="tmux", context=None):
         """context: returns the text of the review session's context file, or None for no file."""
         self.root, self.claude, self.git_dir, self.tmux, self.context = root, claude, git_dir, tmux, context
         self.lock = threading.Lock()
         self.review_lock = threading.Lock()
-        self.last = None  # (socket, pane) of the latest `prv goto` run inside tmux
+        self.last = None  # (socket, pane) of the latest `prv goto` run in a pane of prv's own tmux server
         self.procs = {}  # grouped session name -> Popen of its tmux client
         self.n = 0
-        # prv started inside tmux talks to that server; else tmux's default one.
-        self.own = os.environ.get("TMUX", "").split(",")[0] or ""
+        self.own = prv_tmux_socket()
+        # The server earlier prv versions started the review session on: $TMUX's, else tmux's default one.
+        self.legacy = os.environ.get("TMUX", "").split(",")[0] or ""
 
     @staticmethod
     def socket_ok(sock):
@@ -4359,20 +4386,16 @@ class Console:
         return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
 
     def note(self, sock, pane):
-        """Remembers the pane a `prv goto` came from: $TMUX's socket and $TMUX_PANE."""
-        if isinstance(pane, str) and PANE_RE.match(pane) and self.socket_ok(sock):
-            # prv's own server under prv's name for it ("" for tmux's default), or its panes would show twice.
-            own = self.own or os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", "default")
-            if os.path.realpath(sock) == os.path.realpath(own):
-                sock = self.own
+        """Remembers the pane a `prv goto` came from: $TMUX's socket and $TMUX_PANE. Only a pane of prv's own server:
+        a panel on the user's server would add a grouped session to their tmux, for their config to save and restore."""
+        if isinstance(pane, str) and PANE_RE.match(pane) and self.socket_ok(sock) \
+                and os.path.realpath(sock) == os.path.realpath(self.own):
             with self.lock:
-                self.last = (sock, pane)
+                self.last = (self.own, pane)
 
     def sockets(self):
-        """The tmux servers to list panes of; "" is tmux's default socket."""
-        with self.lock:
-            last = self.last
-        return [self.own, *([last[0]] if last and last[0] != self.own else [])]
+        """The tmux servers to list panes of: prv's own one."""
+        return [self.own]
 
     def _known(self, sock):
         if not isinstance(sock, str) or sock not in self.sockets():
@@ -4380,12 +4403,19 @@ class Console:
         return sock
 
     def _cmd(self, sock, *args):
-        return [self.tmux, *(("-S", sock) if sock else ()), *args]
+        if sock == self.own:
+            self._check_own_folder()
+        # -f only matters to the command that starts the server: prv's own one reads no user config.
+        no_config = ("-f", os.devnull) if sock == self.own else ()
+        return [self.tmux, *no_config, *(("-S", sock) if sock else ()), *args]
 
     @staticmethod
     def _env():
-        # tmux refuses to nest a client under $TMUX; the PTY is xterm.js.
-        env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+        # tmux refuses to nest a client under $TMUX; the PTY is xterm.js. The client that starts prv's server gives
+        # every review claude its environment: the session variables of a Claude Code that started prv stay out.
+        tool_vars = CLAUDE_TOOL_VARS if "CLAUDECODE" in os.environ else ()
+        env = {name: value for name, value in os.environ.items()
+               if name not in ("TMUX", "TMUX_PANE", *tool_vars) and not PARENT_CLAUDE_RE.match(name)}
         env["TERM"] = "xterm-256color"
         return env
 
@@ -4422,7 +4452,7 @@ class Console:
                 continue
             for line in text.splitlines():
                 f = line.split("\t", 5)
-                # A grouped session lists the group's panes again: the user's own session names them.
+                # A grouped session lists the group's panes again: the session that owns the window names them.
                 if len(f) != 6 or not PANE_RE.match(f[0]) or f[1].startswith(CONSOLE_PREFIX) or (sock, f[0]) in seen:
                     continue
                 seen.add((sock, f[0]))
@@ -4432,9 +4462,9 @@ class Console:
         return {"panes": out, "error": None if out else "; ".join(errors) or "tmux has no panes"}
 
     def _home(self, sock, pane):
-        """(session id, window id) of pane, in a session of the user's rather than a panel's. tmux names the session
-        used last, often a panel's; that one ends with its panel, and new-session -t naming a gone session makes a
-        new group with a new shell, not the pane."""
+        """(session id, window id) of pane, in the session that owns the window rather than a panel's. tmux names
+        the session used last, often a panel's; that one ends with its panel, and new-session -t naming a gone
+        session makes a new group with a new shell, not the pane."""
         rows = [r.split("\t", 3) for r in self._run(
             sock, "list-panes", "-a", "-F", "#{pane_id}\t#{session_id}\t#{window_id}\t#{session_name}").splitlines()]
         rows = [r for r in rows if len(r) == 4 and r[0] == pane]
@@ -4446,11 +4476,13 @@ class Console:
     def review_key(self):
         return hashlib.sha1(os.path.realpath(self.root).encode()).hexdigest()[:12]
 
-    def review_pane(self):
-        """The pane of this checkout's review session on prv's own tmux server, found by its pane option: tmux
-        reuses pane ids after a restart. None when there is none, or no tmux server runs."""
+    def review_pane(self, sock=None):
+        """The pane of this checkout's review session on prv's own tmux server, or on sock when given ("" is tmux's
+        default server), found by its pane option: tmux reuses pane ids after a restart. None when there is none, or
+        no tmux server runs."""
         try:
-            text = self._run(self.own, "list-panes", "-a", "-F", f"#{{pane_id}}\t#{{session_name}}\t#{{{REVIEW_OPTION}}}")
+            text = self._run(self.own if sock is None else sock, "list-panes", "-a", "-F",
+                             f"#{{pane_id}}\t#{{session_name}}\t#{{{REVIEW_OPTION}}}")
         except ValueError as e:
             if re.search(r"no server running|error connecting|no sessions", str(e)):
                 return None
@@ -4540,26 +4572,75 @@ class Console:
             pane = self.review_pane()
             if pane:
                 return {"socket": self.own, "pane": pane}
+            self._refuse_legacy_review()
             sid, resume = self._review_sid()
             label = "prv review " + os.path.basename(self.root)
-            # The window gets the tmux server's environment, not prv's: pass where claude keeps transcripts.
-            cmd = ["env", *(f"{k}={v}" for k, v in claude_env(self.root).items()), self.claude, "-n", label,
-                   "--append-system-prompt", review_session_prompt(self.root, context),
+            # The window gets the tmux server's environment, not prv's: pass where claude keeps transcripts. The
+            # server has the variables of the prv that started it, so unset the ones this prv does not set.
+            transcript_env = claude_env(self.root)
+            unset = [arg for var in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_PROJECT_DIR_NAME") if var not in transcript_env
+                     for arg in ("-u", var)]
+            cmd = ["env", *unset, *(f"{name}={value}" for name, value in transcript_env.items()),
+                   self.claude, "-n", label, "--append-system-prompt", review_session_prompt(self.root, context),
                    "--settings", state_hook_settings(),
                    *(("--resume", sid) if resume else ("--session-id", sid))]
             name = REVIEW_PREFIX + self.review_key()
+            os.makedirs(os.path.dirname(self.own), mode=0o700, exist_ok=True)  # tmux -S makes no folder
             try:
                 self._run(self.own, "has-session", "-t", "=" + name)
                 where = ("new-window", "-t", f"={name}:")
             except ValueError:
                 where = ("new-session", "-s", name)
-            pane = self._run(self.own, *where, "-d", "-P", "-F", "#{pane_id}", "-c", self.root, "-n", "review",
-                             shlex.join(cmd)).strip()
+            # PRV_TMUX_OPTIONS on every start, ahead of the window: the window's TERM comes from default-terminal, and
+            # a new server has neither option. -q: a tmux older than 3.2 has no terminal-features, and starts anyway.
+            options = [arg for name_value in PRV_TMUX_OPTIONS for arg in ("set-option", "-gq", *name_value, ";")]
+            # tmux expands -c and -n as formats: "#{" in the folder's name would start claude in another folder,
+            # and "#(" would run a command. "##" stands for one "#".
+            escaped_root = self.root.replace("#", "##")
+            # An argument ending in ";" ends a tmux command, so a folder such as "fix;" would start nothing. tmux
+            # reads a final "\;" as a plain ";".
+            if escaped_root.endswith(";"):
+                escaped_root = escaped_root[:-1] + "\\;"
+            pane = self._run(self.own, *options, *where, "-d", "-P", "-F", "#{pane_id}", "-c", escaped_root,
+                             "-n", "review " + os.path.basename(escaped_root), shlex.join(cmd)).strip()
             if not PANE_RE.match(pane):
                 raise ValueError(f"tmux printed {pane[:40]!r}, not a pane id")
             self._run(self.own, "set-option", "-p", "-t", pane, REVIEW_OPTION, self.review_key())
             record_session(self.git_dir, sid, "console", label)
             return {"socket": self.own, "pane": pane}
+
+    def _check_own_folder(self):
+        """Refuses an unsafe folder for prv's socket, as tmux -L does and tmux -S does not: another user who can write
+        to the folder can put a socket there that gets prv's commands and environment. Not checked for
+        $PRV_TMUX_SOCKET, for tests."""
+        if os.environ.get("PRV_TMUX_SOCKET"):
+            return
+        folder = os.path.dirname(self.own)
+        try:
+            info = os.lstat(folder)
+        except FileNotFoundError:  # no server yet: review_session() makes the folder before it starts one
+            return
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & stat.S_IRWXO:
+            raise ValueError(f"{folder} is unsafe for prv's tmux socket: it must be your own folder, closed to others")
+
+    def _refuse_legacy_review(self):
+        """Raises ValueError while this checkout's review session from an earlier prv still runs on the user's
+        tmux server: a second claude resuming the same conversation would write the same transcript."""
+        default = tmux_socket("default")
+        # An earlier prv used $TMUX's server, or tmux's default one when it started outside tmux.
+        checked = {os.path.realpath(self.own)}
+        for sock in (self.legacy, ""):
+            path = os.path.realpath(sock or default)
+            if path in checked:
+                continue
+            checked.add(path)
+            try:
+                pane = self.review_pane(sock)  # None also when that server does not run
+            except ValueError as e:  # it runs but does not answer: it may still hold the review session
+                raise ValueError(f"cannot check your own tmux for a review session an earlier prv started: {e}")
+            if pane:
+                raise ValueError(f"the review session still runs in your own tmux (pane {pane}, session "
+                                 f"{REVIEW_PREFIX}{self.review_key()}): type /exit there, then press Review session")
 
     def paste(self, sock, pane, text):
         """Pastes text into pane itself, as a bracketed paste when its program asked for those. Typing in a panel
@@ -7582,7 +7663,7 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
     for other in hosts[1:]:  # another network, a VPN or the hostname; the first may not be reachable
         print(f"prv:   or {url.replace(f'://{host}:', f'://{other}:', 1)}")
     if console:
-        print("prv: the AI console is on: anyone with this URL gets a shell in your tmux sessions")
+        print("prv: the AI console is on: anyone with this URL gets a shell on prv's tmux server")
         print("prv: the browser warns that the certificate is self-signed; proceed if its SHA-256 fingerprint is")
         print(f"prv:   {cert_fingerprint(cert)}")
         print("prv: the https page keeps its own theme, layout and Viewed marks, apart from the http one")
