@@ -365,7 +365,7 @@ class StreamTranslator:
                 out.append({"type": "text", "text": result})
                 self.text_seen = True
             out.append({"type": "done", "session_id": self.session_id,
-                        "cost": finite_cost(ev.get("total_cost_usd")), "is_error": is_error,
+                        "cost": finite_cost(ev.get("total_cost_usd")), "tokens": result_usage(ev), "is_error": is_error,
                         "error": (result if is_error and isinstance(result, str) else
                                   (ev.get("subtype") if is_error else None))})
         return out
@@ -915,6 +915,84 @@ def load_session_log(git_dir):
 def thread_label(t):
     """A thread's first question, as sessions.json and /api/sessions list it. Call with the store lock held."""
     return next((m.get("text") or "" for m in t["messages"] if m.get("role") == "user"), "").strip()[:300]
+
+
+USAGE_FIELDS = (("input", "input_tokens"), ("output", "output_tokens"),
+                ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))
+
+
+def usage_log_path(git_dir):
+    return os.path.join(git_dir, "prv", "usage.jsonl")
+
+
+def result_usage(ev):
+    """The tokens of a claude result event, by USAGE_FIELDS name."""
+    u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+    out = {}
+    for name, key in USAGE_FIELDS:
+        n = u.get(key)
+        out[name] = n if isinstance(n, int) and n >= 0 else 0
+    return out
+
+
+def record_usage(git_dir, kind, model, cost, tokens, session=None):
+    """Add one claude run to usage.jsonl. One short line per write with O_APPEND, so `prv explain` and the
+    server can add runs at the same time. Best effort: a failed write must not fail the run.
+    session: the id of a session that runs resume. Their cost is the session's total so far, so the line
+    keeps it as session_cost and counts as cost only what it grew by since the session's last line."""
+    cost = cost or 0.0
+    path = usage_log_path(git_dir)
+    entry = {"at": time.time(), "kind": kind, "model": model, "cost": cost, **tokens}
+    if session:
+        entry.update(session=session, session_cost=cost)
+        before = 0.0
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for raw in fh:
+                    try:
+                        r = json.loads(raw)
+                        if r.get("session") == session:
+                            before = float(r["session_cost"])
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        continue
+        except OSError:
+            pass
+        if math.isfinite(before) and 0 <= before <= cost:
+            entry["cost"] = cost - before
+    line = json.dumps(entry) + "\n"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError as e:
+        print(f"prv: cannot record the cost of a claude run: {e}", file=sys.stderr)
+
+
+def usage_summary(git_dir):
+    """The runs in usage.jsonl, summed in all and by kind."""
+    zero = lambda: {"runs": 0, "cost": 0.0, **{name: 0 for name, _ in USAGE_FIELDS}}
+    total, kinds = zero(), {}
+    try:
+        with open(usage_log_path(git_dir), encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+            cost = float(r.get("cost") or 0)
+        except (ValueError, TypeError, AttributeError):
+            continue  # a line cut short by a crash
+        if not math.isfinite(cost):
+            continue
+        kind = r.get("kind") if isinstance(r.get("kind"), str) else "?"
+        for sums in (total, kinds.setdefault(kind, zero())):
+            sums["runs"] += 1
+            sums["cost"] += cost
+            for name, _ in USAGE_FIELDS:
+                n = r.get(name)
+                sums[name] += n if isinstance(n, int) and n > 0 else 0
+    return {"total": total, "kinds": kinds}
 
 
 def record_session(git_dir, sid, kind, label):
@@ -1550,6 +1628,8 @@ class Runner:
                 record_session(self.repo.git_dir, done_ev["session_id"], "thread", label)
         self._finish(t, msg, cost=done_ev.get("cost"),
                      error=done_ev.get("error") if done_ev.get("is_error") else None)
+        record_usage(self.repo.git_dir, "thread", model, done_ev.get("cost"), done_ev.get("tokens") or {},
+                     done_ev.get("session_id"))
         emit(done_ev)
 
     def _finish(self, t, msg, cost=None, error=None):
@@ -2529,6 +2609,7 @@ class Explainer:
             raise ExplainError("stopped" if stopped else
                                f"claude exited with code {code}: {''.join(stderr_buf).strip()[-2000:]}")
         cost = finite_cost(result.get("total_cost_usd"))
+        record_usage(self.repo.git_dir, run[0], model, cost, result_usage(result))
         out = result.get("structured_output")
         failed = result.get("is_error") or str(result.get("subtype", "")).startswith("error")
         if stopped and (failed or not isinstance(out, dict)):
@@ -4925,6 +5006,8 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 if u.path == "/api/meta":
                     return self._json({**repo.meta(), "push": bool(changes and changes.allow_push),
                                        "pull": bool(changes and changes.pull_target()), "console": console is not None})
+                if u.path == "/api/usage":
+                    return self._json(usage_summary(repo.git_dir))
                 if u.path == "/api/console/panes":
                     if console is None:
                         return self._json({"error": "the AI console is off; start prv with --with-ai-console"}, 404)
@@ -7820,6 +7903,7 @@ header .sp{flex:1}
 /* Base width 0: the title only fills space left over, so it never makes other items wrap. */
 header .prtitle{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:max-content;flex:1000 1 0}
 header .ghlinks:empty,header .prtitle:empty{display:none}
+header .usage{font-size:12px;color:var(--muted);white-space:nowrap;cursor:default}
 .ghcard{border:1px solid var(--border);border-left:3px solid var(--muted);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:13px}
 .ghcard .xmeta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:4px 0}
 .ghcard .xmeta .sp,.thread.gh .thead .sp{flex:1}
@@ -7910,7 +7994,6 @@ span.queued{color:var(--accent)}
 .m .who{font-size:11px;color:var(--muted);margin-bottom:4px}
 .m .tools{font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);margin-bottom:6px}
 .m .err{color:var(--err);white-space:pre-wrap;font-size:12px}
-.m .foot{font-size:11px;color:var(--muted);margin-top:4px}
 .md{overflow-x:auto}.md pre{background:var(--bg2);padding:8px;border-radius:6px;overflow:auto}
 .md code{font-family:ui-monospace,monospace;font-size:12px}.md a[data-symlink]{cursor:pointer;color:var(--accent)}.md a[href^="#goto="]{color:var(--accent)}.md p{margin:.4em 0}
 .plain{white-space:pre-wrap}
@@ -8021,7 +8104,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 </style>
 </head>
 <body>
-<header><span class="title" id="title">prv</span><span class="range" id="range"></span><span class="ghlinks" id="ghpr"></span><span class="prtitle" id="prtitle"></span><span class="ghlinks" id="ghlinks"></span><span class="sp"></span>
+<header><span class="title" id="title">prv</span><span class="range" id="range"></span><span class="ghlinks" id="ghpr"></span><span class="prtitle" id="prtitle"></span><span class="ghlinks" id="ghlinks"></span><span class="sp"></span><span class="usage" id="usage" hidden></span>
 <button id="tfold" hidden title="Hide or show the Claude threads in this view; a hidden thread keeps a one-line header">Hide threads</button>
 <button id="ghfold" hidden title="Hide or show the GitHub review threads beside the diff; your pending comments stay">Hide GitHub</button>
 <button id="ghresolved" hidden title="Shrink the resolved GitHub threads to one line, or show them whole">Hide resolved</button>
@@ -8080,6 +8163,24 @@ async function loadMeta(){
   if (S.meta.console && !CON.started) { CON.started = true; if (ls.get('prv:con')) toggleConsole(true); }
   loadFold();
   setTitle();
+  loadUsage();
+}
+function fmtTokens(n){ return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n); }
+// What Claude's runs for this checkout cost, as claude reports it: tokens and the list-price cost.
+async function loadUsage(){
+  let u;
+  try { u = await api('/api/usage'); } catch(e){ return; }
+  const el = $('#usage');
+  el.hidden = false;
+  const tok = x => x.input + x.output + x.cache_read + x.cache_write;
+  const line = (label, x) => `${label}: ${x.runs} run${x.runs === 1 ? '' : 's'}, $${x.cost.toFixed(2)}\n` +
+    `  ${fmtTokens(x.input)} input, ${fmtTokens(x.cache_write)} cache write, ${fmtTokens(x.cache_read)} cache read, ${fmtTokens(x.output)} output`;
+  el.textContent = `$${u.total.cost.toFixed(2)} · ${fmtTokens(tok(u.total))} tok`;
+  el.title = !u.total.runs ? 'Claude runs for this checkout, at list price: none yet' :
+    ['Claude runs for this checkout, at list price', '',
+    line('All runs', u.total), '',
+    ...Object.entries(u.kinds).sort((a, b) => b[1].cost - a[1].cost)
+      .map(([k, x]) => `${k}: ${x.runs} run${x.runs === 1 ? '' : 's'}, $${x.cost.toFixed(2)}`)].join('\n');
 }
 function setTitle(){
   const pr = S.gh?.pr;
@@ -8998,7 +9099,6 @@ function msgHtml(m, running){
   if (m.tools?.length) h += `<div class="tools">${m.tools.map(t => '→ ' + esc(t.name) + (t.detail ? ' ' + esc(t.detail) : '')).join('<br>')}</div>`;
   h += renderMd(m.text || '');
   if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
-  if (!running && m.cost != null) h += `<div class="foot">$${Number(m.cost).toFixed(4)}</div>`;
   return h + '</div>';
 }
 const CONSOLE_STATES = {waiting: 'Waiting until claude in the AI console is idle', sent: 'Sent to the AI console', answering: 'claude in the AI console is answering'};
@@ -9582,7 +9682,7 @@ function renderExplain(notes = true){
     : job?.kind === 'wt' ? 'Writing line notes on the uncommitted changes' : 'Writing explanations';
   if (job?.running) h += `<div class="xmeta"><span class="spin">${what} with ${esc(job.model)}</span><span>${job.tool_count} tool calls${job.tools.length ? ' · ' + esc(job.tools[job.tools.length - 1]) : ''}</span><span class="sp"></span><button data-xstop>Stop</button></div>`;
   else if (job?.error === 'stopped') h += '<div class="xmeta">Generation stopped.</div>';
-  else if (job?.error) h += `<div class="err">Generating ${job.kind === 'commits' || job.kind === 'wt' ? 'line notes' : 'explanations'} failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
+  else if (job?.error) h += `<div class="err">Generating ${job.kind === 'commits' || job.kind === 'wt' ? 'line notes' : 'explanations'} failed: ${esc(job.error)}</div>`;
   else if (job?.kind === 'commits' && job.failed?.length) h += `<div class="err">Line notes failed for ${job.failed.length} commit${job.failed.length === 1 ? '' : 's'}:\n${esc(job.failed.join('\n'))}</div>`;
   if (job?.range_error && !job.running) h += `<div class="err">Explanations for the whole range failed: ${esc(job.range_error)}. Line notes per commit ran anyway.</div>`;
   if (x.error) h += `<div class="err">${esc(x.error)}</div>`;
@@ -9595,7 +9695,6 @@ function renderExplain(notes = true){
     if (job && !job.running && job.dropped && job.created === d.created) parts.push(`${job.dropped} dropped (unknown hunk label)`);
     if (d.kind === 'lines' && d.dropped) parts.push(`${d.dropped} dropped (unknown line label)`);
     if (d.lost) parts.push(`${d.lost} not shown (line not in the diff)`);
-    if (d.cost != null) parts.push('$' + Number(d.cost).toFixed(2));
     parts.push(esc(new Date(d.created * 1000).toLocaleString()), `for ${esc(d.head.slice(0, 10))}`);
   } else if (!job?.running) parts.push(S.view === 'all' ? 'No explanations yet.' : 'No explanations for this view.');
   let ctl = '';
@@ -9787,7 +9886,7 @@ function renderReview(){
     const job = x?.job, d = x?.doc, name = REVIEWERS[src] || src;
     if (job?.running) h += `<div class="xmeta"><span class="spin">${name} running${src === 'claude' ? ' with ' + esc(job.model) : ''}</span><span>${job.tool_count} steps${job.tools.length ? ' · ' + esc(job.tools[job.tools.length - 1]) : ''}</span><span class="sp"></span><button data-rstop="${esc(src)}">Stop</button></div>`;
     else if (job?.error === 'stopped') h += `<div class="xmeta">${name} stopped.</div>`;
-    else if (job?.error) h += `<div class="err">${name} failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
+    else if (job?.error) h += `<div class="err">${name} failed: ${esc(job.error)}</div>`;
     if (x?.error) h += `<div class="err">${esc(x.error)}</div>`;
     if (!d) continue;
     const n = {high: 0, medium: 0, low: 0};
@@ -9795,7 +9894,6 @@ function renderReview(){
     const parts = [`${name}${src === 'claude' && d.model ? ' by ' + esc(d.model) : ''}`,
       d.findings.length ? ['high', 'medium', 'low'].filter(s => n[s]).map(s => `<span class="sev ${s}">${n[s]} ${s}</span>`).join(' ') : 'no findings'];
     if (d.meta?.incomplete) parts.push('<span class="sev">coverage incomplete</span>');
-    if (d.cost != null) parts.push('$' + Number(d.cost).toFixed(2));
     parts.push(esc(new Date(d.created * 1000).toLocaleString()), `for ${esc(d.head.slice(0, 10))}`);
     h += `<div class="xmeta"><span>${parts.join(' · ')}</span></div>`;
     if (d.summary) h += renderMd(d.summary);
@@ -9889,13 +9987,12 @@ function renderCallpaths(){
   }
   if (job?.running) h += `<div class="xmeta"><span class="spin">Mapping call paths${job.commit ? ' of ' + esc(job.commit.slice(0, 10)) : ' of the range'} with ${esc(job.model)}</span><span>${job.tool_count} steps${job.tools.length ? ' · ' + esc(job.tools[job.tools.length - 1]) : ''}</span><span class="sp"></span><button data-cstop>Stop</button></div>`;
   else if (mine && job.error === 'stopped') h += '<div class="xmeta">Stopped.</div>';
-  else if (mine && job.error) h += `<div class="err">Call paths failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
+  else if (mine && job.error) h += `<div class="err">Call paths failed: ${esc(job.error)}</div>`;
   if (c.error) h += `<div class="err">${esc(c.error)}</div>`;
   if (S.cerr) h += `<div class="err">${esc(S.cerr)}</div>`;
   if (d) {
     const parts = [`${d.paths.length} path${d.paths.length === 1 ? '' : 's'}`, `${d.diagram.nodes.length} components`];
     if (d.model) parts.push('by ' + esc(d.model));
-    if (d.cost != null) parts.push('$' + Number(d.cost).toFixed(2));
     parts.push(esc(new Date(d.created * 1000).toLocaleString()), `for ${esc(d.rev.slice(0, 10))}`);
     if (!d.current) parts.push('<span title="Frames open at the commit they were mapped on">the code moved since</span>');
     b += `<div class="xmeta"><span>${parts.join(' · ')}</span></div>`;
@@ -10759,6 +10856,9 @@ $('#pullcard').addEventListener('click', e => {
   if (e.target.closest('[data-lclose]')) c.hidden = true;
   if (since) { c.hidden = true; setView(SINCE + since.dataset.lsince); }
 });
+
+// Runs end in threads, jobs and `prv explain` beside the page; the log is small.
+setInterval(() => { if (!document.hidden) loadUsage(); }, 10000);
 
 // Pick up answers that are still running after a page reload.
 setInterval(async () => {

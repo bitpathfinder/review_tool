@@ -219,7 +219,7 @@ class TranslatorTest(unittest.TestCase):
             {"type": "stream_event", "parent_tool_use_id": None,
              "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "done"}}},
             {"type": "result", "subtype": "success", "is_error": False, "session_id": "S1",
-             "total_cost_usd": 0.01, "result": "Hi\n\ndone"},
+             "total_cost_usd": 0.01, "result": "Hi\n\ndone", "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40}},
         ]
         out = [o for e in evs for o in tr.feed(e)]
         self.assertEqual(out, [
@@ -228,7 +228,8 @@ class TranslatorTest(unittest.TestCase):
             {"type": "tool", "name": "Read", "detail": "a.cc"},
             {"type": "text", "text": "\n\n"},
             {"type": "text", "text": "done"},
-            {"type": "done", "session_id": "S1", "cost": 0.01, "is_error": False, "error": None},
+            {"type": "done", "session_id": "S1", "cost": 0.01, "is_error": False, "error": None,
+             "tokens": {"input": 10, "output": 20, "cache_read": 300, "cache_write": 40}},
         ])
 
     def test_result_without_deltas_and_error(self):
@@ -245,6 +246,33 @@ class TranslatorTest(unittest.TestCase):
             [done] = prv.StreamTranslator().feed({"type": "result", "subtype": "success", "total_cost_usd": cost,
                                                   "result": ""})
             self.assertIsNone(done["cost"])
+
+
+class UsageTest(unittest.TestCase):
+    def test_sums_in_all_and_by_kind_and_skips_bad_lines(self):
+        with tempfile.TemporaryDirectory() as git_dir:
+            tokens = {"input": 1, "output": 2, "cache_read": 3, "cache_write": 4}
+            for kind, cost in (("thread", 0.5), ("AI review", 1.0), ("thread", 2.0)):
+                prv.record_usage(git_dir, kind, "haiku", cost, tokens)
+            with open(prv.usage_log_path(git_dir), "a") as fh:
+                fh.write('{"at": 1, "cost": NaN}\n[1]\n{"at": 1, "co')  # a NaN, not an object, a line cut short
+            u = prv.usage_summary(git_dir)
+        self.assertEqual((u["total"]["runs"], u["total"]["cost"]), (3, 3.5))
+        self.assertEqual(u["total"]["cache_write"], 12)
+        self.assertEqual({k: (v["runs"], v["cost"]) for k, v in u["kinds"].items()},
+                         {"thread": (2, 2.5), "AI review": (1, 1.0)})
+
+    def test_a_resumed_session_counts_what_its_cost_grew_by(self):
+        # Claude Code reports a resumed session's cost so far, not the cost of the run.
+        with tempfile.TemporaryDirectory() as git_dir:
+            for sid, cost in (("a", 0.5), ("b", 2.0), ("a", 0.75), ("a", 1.0)):
+                prv.record_usage(git_dir, "thread", "haiku", cost, {}, sid)
+            u = prv.usage_summary(git_dir)
+        self.assertEqual((u["total"]["runs"], u["total"]["cost"]), (4, 3.0))
+
+    def test_no_log_is_zero(self):
+        with tempfile.TemporaryDirectory() as git_dir:
+            self.assertEqual(prv.usage_summary(git_dir)["total"]["runs"], 0)
 
 
 class ExcerptTest(unittest.TestCase):
@@ -470,7 +498,7 @@ if "--json-schema" in sys.argv:
                "files": [{"path": "a.txt", "summary": "FA"}],
                "notes": [{"hunks": ["H1"], "text": "N1"}, {"hunks": ["H2"], "text": "N2"}, {"hunks": ["H99"], "text": "gone"}]}
     out({"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
-         "total_cost_usd": 0.25, "result": "", "structured_output": res})
+         "total_cost_usd": 0.25, "result": "", "structured_output": res, "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40}})
     sys.exit(0)
 print("42", flush=True)  # a non-object JSON line is skipped
 if not os.environ.get("FAKE_CLAUDE_NO_INIT"):
@@ -478,7 +506,7 @@ if not os.environ.get("FAKE_CLAUDE_NO_INIT"):
 out({"type": "stream_event", "parent_tool_use_id": None,
      "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "answer"}}})
 out({"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
-     "total_cost_usd": 0.5, "result": "answer"})
+     "total_cost_usd": 0.5, "result": "answer", "usage": {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40}})
 '''
 
 
@@ -6762,6 +6790,10 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in msgs], ["user", "assistant"] * 4)
         self.assertEqual(msgs[1]["text"], "answer")
         self.assertEqual(msgs[1]["cost"], 0.5)
+        usage = json.loads(self.req("/api/usage"))
+        # Each run reports $0.50 as the resumed session's cost so far, so the session cost $0.50 in all.
+        self.assertEqual((usage["total"]["runs"], usage["total"]["cost"], usage["total"]["cache_read"]), (4, 0.5, 1200))
+        self.assertEqual(list(usage["kinds"]), ["thread"])
         # Persisted and reloadable.
         self.assertEqual(len(prv.Store(self.repo.git_dir).threads), 1)
 
@@ -8046,6 +8078,8 @@ class ServerTest(unittest.TestCase):
         x = self.wait_job()
         self.assertIsNone(x["job"]["error"])
         self.assertEqual((x["job"]["cost"], x["job"]["dropped"], x["job"]["tool_count"]), (0.25, 1, 1))
+        kinds = json.loads(self.req("/api/usage"))["kinds"]
+        self.assertEqual({k: (v["runs"], v["cost"], v["output"]) for k, v in kinds.items()}, {"explanation": (1, 0.25, 20)})
         d = x["doc"]
         self.assertEqual(x["job"]["created"], d["created"])  # the page shows "dropped" for this doc only
         self.assertEqual(d["summary"], "S")
