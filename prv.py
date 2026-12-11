@@ -7903,6 +7903,7 @@ header .sp{flex:1}
 /* Base width 0: the title only fills space left over, so it never makes other items wrap. */
 header .prtitle{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;max-width:max-content;flex:1000 1 0}
 header .ghlinks:empty,header .prtitle:empty{display:none}
+header .usage{font-size:12px;color:var(--muted);white-space:nowrap;cursor:default}
 .ghcard{border:1px solid var(--border);border-left:3px solid var(--muted);border-radius:6px;padding:8px 12px;margin-bottom:16px;font-size:13px}
 .ghcard .xmeta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:4px 0}
 .ghcard .xmeta .sp,.thread.gh .thead .sp{flex:1}
@@ -7993,7 +7994,6 @@ span.queued{color:var(--accent)}
 .m .who{font-size:11px;color:var(--muted);margin-bottom:4px}
 .m .tools{font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);margin-bottom:6px}
 .m .err{color:var(--err);white-space:pre-wrap;font-size:12px}
-.m .foot{font-size:11px;color:var(--muted);margin-top:4px}
 .md{overflow-x:auto}.md pre{background:var(--bg2);padding:8px;border-radius:6px;overflow:auto}
 .md code{font-family:ui-monospace,monospace;font-size:12px}.md a[data-symlink]{cursor:pointer;color:var(--accent)}.md a[href^="#goto="]{color:var(--accent)}.md p{margin:.4em 0}
 .plain{white-space:pre-wrap}
@@ -8104,7 +8104,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 </style>
 </head>
 <body>
-<header><span class="title" id="title">prv</span><span class="range" id="range"></span><span class="ghlinks" id="ghpr"></span><span class="prtitle" id="prtitle"></span><span class="ghlinks" id="ghlinks"></span><span class="sp"></span>
+<header><span class="title" id="title">prv</span><span class="range" id="range"></span><span class="ghlinks" id="ghpr"></span><span class="prtitle" id="prtitle"></span><span class="ghlinks" id="ghlinks"></span><span class="sp"></span><span class="usage" id="usage" hidden></span>
 <button id="tfold" hidden title="Hide or show the Claude threads in this view; a hidden thread keeps a one-line header">Hide threads</button>
 <button id="ghfold" hidden title="Hide or show the GitHub review threads beside the diff; your pending comments stay">Hide GitHub</button>
 <button id="ghresolved" hidden title="Shrink the resolved GitHub threads to one line, or show them whole">Hide resolved</button>
@@ -8163,6 +8163,24 @@ async function loadMeta(){
   if (S.meta.console && !CON.started) { CON.started = true; if (ls.get('prv:con')) toggleConsole(true); }
   loadFold();
   setTitle();
+  loadUsage();
+}
+function fmtTokens(n){ return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n); }
+// What Claude's runs for this checkout cost, as claude reports it: tokens and the list-price cost.
+async function loadUsage(){
+  let u;
+  try { u = await api('/api/usage'); } catch(e){ return; }
+  const el = $('#usage');
+  el.hidden = false;
+  const tok = x => x.input + x.output + x.cache_read + x.cache_write;
+  const line = (label, x) => `${label}: ${x.runs} run${x.runs === 1 ? '' : 's'}, $${x.cost.toFixed(2)}\n` +
+    `  ${fmtTokens(x.input)} input, ${fmtTokens(x.cache_write)} cache write, ${fmtTokens(x.cache_read)} cache read, ${fmtTokens(x.output)} output`;
+  el.textContent = `$${u.total.cost.toFixed(2)} · ${fmtTokens(tok(u.total))} tok`;
+  el.title = !u.total.runs ? 'Claude runs for this checkout, at list price: none yet' :
+    ['Claude runs for this checkout, at list price', '',
+    line('All runs', u.total), '',
+    ...Object.entries(u.kinds).sort((a, b) => b[1].cost - a[1].cost)
+      .map(([k, x]) => `${k}: ${x.runs} run${x.runs === 1 ? '' : 's'}, $${x.cost.toFixed(2)}`)].join('\n');
 }
 function setTitle(){
   const pr = S.gh?.pr;
@@ -9081,7 +9099,6 @@ function msgHtml(m, running){
   if (m.tools?.length) h += `<div class="tools">${m.tools.map(t => '→ ' + esc(t.name) + (t.detail ? ' ' + esc(t.detail) : '')).join('<br>')}</div>`;
   h += renderMd(m.text || '');
   if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
-  if (!running && m.cost != null) h += `<div class="foot">$${Number(m.cost).toFixed(4)}</div>`;
   return h + '</div>';
 }
 const CONSOLE_STATES = {waiting: 'Waiting until claude in the AI console is idle', sent: 'Sent to the AI console', answering: 'claude in the AI console is answering'};
@@ -9665,7 +9682,7 @@ function renderExplain(notes = true){
     : job?.kind === 'wt' ? 'Writing line notes on the uncommitted changes' : 'Writing explanations';
   if (job?.running) h += `<div class="xmeta"><span class="spin">${what} with ${esc(job.model)}</span><span>${job.tool_count} tool calls${job.tools.length ? ' · ' + esc(job.tools[job.tools.length - 1]) : ''}</span><span class="sp"></span><button data-xstop>Stop</button></div>`;
   else if (job?.error === 'stopped') h += '<div class="xmeta">Generation stopped.</div>';
-  else if (job?.error) h += `<div class="err">Generating ${job.kind === 'commits' || job.kind === 'wt' ? 'line notes' : 'explanations'} failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
+  else if (job?.error) h += `<div class="err">Generating ${job.kind === 'commits' || job.kind === 'wt' ? 'line notes' : 'explanations'} failed: ${esc(job.error)}</div>`;
   else if (job?.kind === 'commits' && job.failed?.length) h += `<div class="err">Line notes failed for ${job.failed.length} commit${job.failed.length === 1 ? '' : 's'}:\n${esc(job.failed.join('\n'))}</div>`;
   if (job?.range_error && !job.running) h += `<div class="err">Explanations for the whole range failed: ${esc(job.range_error)}. Line notes per commit ran anyway.</div>`;
   if (x.error) h += `<div class="err">${esc(x.error)}</div>`;
@@ -9678,7 +9695,6 @@ function renderExplain(notes = true){
     if (job && !job.running && job.dropped && job.created === d.created) parts.push(`${job.dropped} dropped (unknown hunk label)`);
     if (d.kind === 'lines' && d.dropped) parts.push(`${d.dropped} dropped (unknown line label)`);
     if (d.lost) parts.push(`${d.lost} not shown (line not in the diff)`);
-    if (d.cost != null) parts.push('$' + Number(d.cost).toFixed(2));
     parts.push(esc(new Date(d.created * 1000).toLocaleString()), `for ${esc(d.head.slice(0, 10))}`);
   } else if (!job?.running) parts.push(S.view === 'all' ? 'No explanations yet.' : 'No explanations for this view.');
   let ctl = '';
@@ -9870,7 +9886,7 @@ function renderReview(){
     const job = x?.job, d = x?.doc, name = REVIEWERS[src] || src;
     if (job?.running) h += `<div class="xmeta"><span class="spin">${name} running${src === 'claude' ? ' with ' + esc(job.model) : ''}</span><span>${job.tool_count} steps${job.tools.length ? ' · ' + esc(job.tools[job.tools.length - 1]) : ''}</span><span class="sp"></span><button data-rstop="${esc(src)}">Stop</button></div>`;
     else if (job?.error === 'stopped') h += `<div class="xmeta">${name} stopped.</div>`;
-    else if (job?.error) h += `<div class="err">${name} failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
+    else if (job?.error) h += `<div class="err">${name} failed: ${esc(job.error)}</div>`;
     if (x?.error) h += `<div class="err">${esc(x.error)}</div>`;
     if (!d) continue;
     const n = {high: 0, medium: 0, low: 0};
@@ -9878,7 +9894,6 @@ function renderReview(){
     const parts = [`${name}${src === 'claude' && d.model ? ' by ' + esc(d.model) : ''}`,
       d.findings.length ? ['high', 'medium', 'low'].filter(s => n[s]).map(s => `<span class="sev ${s}">${n[s]} ${s}</span>`).join(' ') : 'no findings'];
     if (d.meta?.incomplete) parts.push('<span class="sev">coverage incomplete</span>');
-    if (d.cost != null) parts.push('$' + Number(d.cost).toFixed(2));
     parts.push(esc(new Date(d.created * 1000).toLocaleString()), `for ${esc(d.head.slice(0, 10))}`);
     h += `<div class="xmeta"><span>${parts.join(' · ')}</span></div>`;
     if (d.summary) h += renderMd(d.summary);
@@ -9972,13 +9987,12 @@ function renderCallpaths(){
   }
   if (job?.running) h += `<div class="xmeta"><span class="spin">Mapping call paths${job.commit ? ' of ' + esc(job.commit.slice(0, 10)) : ' of the range'} with ${esc(job.model)}</span><span>${job.tool_count} steps${job.tools.length ? ' · ' + esc(job.tools[job.tools.length - 1]) : ''}</span><span class="sp"></span><button data-cstop>Stop</button></div>`;
   else if (mine && job.error === 'stopped') h += '<div class="xmeta">Stopped.</div>';
-  else if (mine && job.error) h += `<div class="err">Call paths failed: ${esc(job.error)}${job.cost != null ? ` ($${Number(job.cost).toFixed(2)})` : ''}</div>`;
+  else if (mine && job.error) h += `<div class="err">Call paths failed: ${esc(job.error)}</div>`;
   if (c.error) h += `<div class="err">${esc(c.error)}</div>`;
   if (S.cerr) h += `<div class="err">${esc(S.cerr)}</div>`;
   if (d) {
     const parts = [`${d.paths.length} path${d.paths.length === 1 ? '' : 's'}`, `${d.diagram.nodes.length} components`];
     if (d.model) parts.push('by ' + esc(d.model));
-    if (d.cost != null) parts.push('$' + Number(d.cost).toFixed(2));
     parts.push(esc(new Date(d.created * 1000).toLocaleString()), `for ${esc(d.rev.slice(0, 10))}`);
     if (!d.current) parts.push('<span title="Frames open at the commit they were mapped on">the code moved since</span>');
     b += `<div class="xmeta"><span>${parts.join(' · ')}</span></div>`;
@@ -10842,6 +10856,9 @@ $('#pullcard').addEventListener('click', e => {
   if (e.target.closest('[data-lclose]')) c.hidden = true;
   if (since) { c.hidden = true; setView(SINCE + since.dataset.lsince); }
 });
+
+// Runs end in threads, jobs and `prv explain` beside the page; the log is small.
+setInterval(() => { if (!document.hidden) loadUsage(); }, 10000);
 
 // Pick up answers that are still running after a page reload.
 setInterval(async () => {

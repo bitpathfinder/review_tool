@@ -462,6 +462,13 @@ explanations, the AI review and the call paths work the same way: a run reads a 
 of the commit for a commit's notes, removed when the run ends. A run on the commit the checkout is at,
 with no tracked changes, reads the checkout itself and so sees its submodules.
 
+Each run adds a line to `<git-dir>/prv/usage.jsonl`: when, the kind of run, the model, its cost and
+its tokens, as `claude -p` reports them. The cost is Claude Code's list-price figure. A thread answer
+resumes the thread's session, and Claude Code reports the cost of that session so far, so prv counts
+only what it grew by. On a subscription, the tokens count against your plan's usage limits. The
+header shows the sum for the checkout; hover over it for the tokens by type and the cost of each
+kind of run. The AI console is not counted: it runs as an interactive session.
+
 There is no cost cap by default. Pass `--max-budget-usd` to `prv explain`, `prv callpaths` or `prv new_review`
 to set one. `prv new_review` applies it to the explanations. `prv callpaths --commits` applies it to each commit's run.
 
