@@ -365,7 +365,7 @@ class StreamTranslator:
                 out.append({"type": "text", "text": result})
                 self.text_seen = True
             out.append({"type": "done", "session_id": self.session_id,
-                        "cost": finite_cost(ev.get("total_cost_usd")), "is_error": is_error,
+                        "cost": finite_cost(ev.get("total_cost_usd")), "tokens": result_usage(ev), "is_error": is_error,
                         "error": (result if is_error and isinstance(result, str) else
                                   (ev.get("subtype") if is_error else None))})
         return out
@@ -915,6 +915,84 @@ def load_session_log(git_dir):
 def thread_label(t):
     """A thread's first question, as sessions.json and /api/sessions list it. Call with the store lock held."""
     return next((m.get("text") or "" for m in t["messages"] if m.get("role") == "user"), "").strip()[:300]
+
+
+USAGE_FIELDS = (("input", "input_tokens"), ("output", "output_tokens"),
+                ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens"))
+
+
+def usage_log_path(git_dir):
+    return os.path.join(git_dir, "prv", "usage.jsonl")
+
+
+def result_usage(ev):
+    """The tokens of a claude result event, by USAGE_FIELDS name."""
+    u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+    out = {}
+    for name, key in USAGE_FIELDS:
+        n = u.get(key)
+        out[name] = n if isinstance(n, int) and n >= 0 else 0
+    return out
+
+
+def record_usage(git_dir, kind, model, cost, tokens, session=None):
+    """Add one claude run to usage.jsonl. One short line per write with O_APPEND, so `prv explain` and the
+    server can add runs at the same time. Best effort: a failed write must not fail the run.
+    session: the id of a session that runs resume. Their cost is the session's total so far, so the line
+    keeps it as session_cost and counts as cost only what it grew by since the session's last line."""
+    cost = cost or 0.0
+    path = usage_log_path(git_dir)
+    entry = {"at": time.time(), "kind": kind, "model": model, "cost": cost, **tokens}
+    if session:
+        entry.update(session=session, session_cost=cost)
+        before = 0.0
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for raw in fh:
+                    try:
+                        r = json.loads(raw)
+                        if r.get("session") == session:
+                            before = float(r["session_cost"])
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        continue
+        except OSError:
+            pass
+        if math.isfinite(before) and 0 <= before <= cost:
+            entry["cost"] = cost - before
+    line = json.dumps(entry) + "\n"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError as e:
+        print(f"prv: cannot record the cost of a claude run: {e}", file=sys.stderr)
+
+
+def usage_summary(git_dir):
+    """The runs in usage.jsonl, summed in all and by kind."""
+    zero = lambda: {"runs": 0, "cost": 0.0, **{name: 0 for name, _ in USAGE_FIELDS}}
+    total, kinds = zero(), {}
+    try:
+        with open(usage_log_path(git_dir), encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+            cost = float(r.get("cost") or 0)
+        except (ValueError, TypeError, AttributeError):
+            continue  # a line cut short by a crash
+        if not math.isfinite(cost):
+            continue
+        kind = r.get("kind") if isinstance(r.get("kind"), str) else "?"
+        for sums in (total, kinds.setdefault(kind, zero())):
+            sums["runs"] += 1
+            sums["cost"] += cost
+            for name, _ in USAGE_FIELDS:
+                n = r.get(name)
+                sums[name] += n if isinstance(n, int) and n > 0 else 0
+    return {"total": total, "kinds": kinds}
 
 
 def record_session(git_dir, sid, kind, label):
@@ -1550,6 +1628,8 @@ class Runner:
                 record_session(self.repo.git_dir, done_ev["session_id"], "thread", label)
         self._finish(t, msg, cost=done_ev.get("cost"),
                      error=done_ev.get("error") if done_ev.get("is_error") else None)
+        record_usage(self.repo.git_dir, "thread", model, done_ev.get("cost"), done_ev.get("tokens") or {},
+                     done_ev.get("session_id"))
         emit(done_ev)
 
     def _finish(self, t, msg, cost=None, error=None):
@@ -2529,6 +2609,7 @@ class Explainer:
             raise ExplainError("stopped" if stopped else
                                f"claude exited with code {code}: {''.join(stderr_buf).strip()[-2000:]}")
         cost = finite_cost(result.get("total_cost_usd"))
+        record_usage(self.repo.git_dir, run[0], model, cost, result_usage(result))
         out = result.get("structured_output")
         failed = result.get("is_error") or str(result.get("subtype", "")).startswith("error")
         if stopped and (failed or not isinstance(out, dict)):
@@ -4925,6 +5006,8 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 if u.path == "/api/meta":
                     return self._json({**repo.meta(), "push": bool(changes and changes.allow_push),
                                        "pull": bool(changes and changes.pull_target()), "console": console is not None})
+                if u.path == "/api/usage":
+                    return self._json(usage_summary(repo.git_dir))
                 if u.path == "/api/console/panes":
                     if console is None:
                         return self._json({"error": "the AI console is off; start prv with --with-ai-console"}, 404)
