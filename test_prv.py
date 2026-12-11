@@ -3417,7 +3417,7 @@ class InstallTest(unittest.TestCase):
         here = os.path.dirname(os.path.abspath(__file__))
         self.src = os.path.join(t, "src")
         os.makedirs(self.src)
-        for f in ("install.sh", "prv.py"):
+        for f in ("install.sh", "prv.py", "writing-rules.md"):
             subprocess.run(["cp", "-p", os.path.join(here, f), self.src], check=True)
         for d in ("vendor", "skills"):
             subprocess.run(["cp", "-R", os.path.join(here, d), self.src], check=True)
@@ -3446,6 +3446,7 @@ class InstallTest(unittest.TestCase):
         share = os.path.join(self.home, ".local", "share", "prv")
         self.assertEqual(os.readlink(self.link), os.path.join(share, "prv.py"))
         self.assertTrue(os.path.isdir(os.path.join(share, "vendor")))
+        self.assertTrue(os.path.isfile(os.path.join(share, "writing-rules.md")))
         r = self.install("--repo", "o/r")  # merged: the reference stays
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(self.config) as fh:
@@ -3776,7 +3777,7 @@ class InstallTest(unittest.TestCase):
             r = self.install(*args, env={"PRV_HOME": other})
             self.assertNotEqual(r.returncode, 0, args)
             self.assertIn("is a checkout", r.stderr)
-        self.assertEqual(sorted(os.listdir(other)), ["install.sh", "prv.py", "skills", "vendor"])
+        self.assertEqual(sorted(os.listdir(other)), ["install.sh", "prv.py", "skills", "vendor", "writing-rules.md"])
         with open(os.path.join(other, "prv.py")) as fh:
             self.assertTrue(fh.read().endswith("# local edit\n"))
 
