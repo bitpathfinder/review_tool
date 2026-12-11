@@ -3406,6 +3406,19 @@ class DefinitionsTest(unittest.TestCase):
                 self.repo.definitions("all", name)
 
 
+class WritingRulesTest(unittest.TestCase):
+    def test_generated_text_follows_the_rules_and_thread_replies_do_not(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "writing-rules.md")) as fh:
+            rules = fh.read()
+        for edits in (False, True):
+            self.assertNotIn(rules, prv.system_prompt(edits))
+        prompts = {"explain": prv.EXPLAIN_SYSTEM, "commit": prv.COMMIT_SYSTEM, "review": prv.REVIEW_SYSTEM,
+                   "callpaths": prv.CALLPATHS_SYSTEM, "session": prv.review_session_prompt("/r", "/r/ctx.md")}
+        for name, p in prompts.items():
+            with self.subTest(name):
+                self.assertTrue(p.endswith(rules))
+
+
 class InstallTest(unittest.TestCase):
     """install.sh, run from a copy of the checkout with HOME in a temp dir."""
 
