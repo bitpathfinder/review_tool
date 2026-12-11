@@ -4,6 +4,9 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-11
 
+- **PR status** in a new ☰ menu: the checks of the PR's head on GitHub (failed ones first, with links
+  to their details), the merge state, labels, each reviewer's verdict and the last comment of each bot, such as
+  a CI report. The ☰ turns red when a check failed and amber when GitHub could not be read in full.
 - GitHub comments: **Preview** in a GitHub comment, a reply, an edit and the review summary renders the
   Markdown close to how GitHub shows it. Comment and question boxes grow with their text. GitHub comments
   and pending ones show a single newline as a line break, as GitHub does.

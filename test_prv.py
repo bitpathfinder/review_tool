@@ -726,8 +726,8 @@ class FetchTest(unittest.TestCase):
 
 
 FAKE_GH = r"""#!/usr/bin/env python3
-import json, os, sys
-# argv: api PATH [--paginate --jq .[]], or api -X POST PATH --input - with the JSON body on stdin.
+import json, os, re, sys
+# argv: api PATH [--paginate --jq JQ], or api -X POST PATH --input - with the JSON body on stdin.
 # FAKE_GH maps a path prefix ("POST PATH" for a post) to a response, "!" = fail, {"!raw": text} = text as is.
 path = sys.argv[2]
 if path == "-X":
@@ -744,8 +744,10 @@ for prefix, res in json.loads(os.environ["FAKE_GH"]).items():
         if isinstance(res, dict) and "!raw" in res:
             print(res["!raw"])
         elif "--paginate" in sys.argv:
-            for x in res:
-                print(json.dumps(x))
+            # ".name[]" picks a list inside an object reply; other jq paths get the response's items as they are.
+            list_field = re.fullmatch(r"\.(\w+)\[\]", sys.argv[sys.argv.index("--jq") + 1])
+            for item in (res[list_field[1]] if list_field else res):
+                print(json.dumps(item))
         else:
             print(json.dumps(res))
         sys.exit(0)
@@ -874,6 +876,110 @@ class GitHubTest(unittest.TestCase):
         gh._find_pr = lambda owner, name: None  # the branch has no PR now
         gh.fetch()
         self.assertEqual(gh.fresh_pr_context(timeout=0), "")
+
+    PR55 = {"repos/scylla/db/pulls?state=all&head=me:bugfix%2FSCYLLADB-77_thing": [{"number": 55}],
+            "repos/scylla/db/pulls/55/comments": [], "repos/scylla/db/pulls/55/reviews": [],
+            "repos/scylla/db/issues/55/comments": [],
+            "repos/scylla/db/pulls/55": {"number": 55, "title": "T", "html_url": "https://github.com/scylla/db/pull/55",
+                                         "state": "open", "body": "", "user": {"login": "me"}, "head": {"sha": "abc"},
+                                         "mergeable_state": "blocked", "labels": [{"name": "backport/none"}, "junk"]}}
+
+    def test_pr_status_reads_checks_labels_reviews_and_bot_reports(self):
+        gh = self.fetch({**self.PR55,
+            "repos/scylla/db/commits/abc/status": {"statuses": [
+                {"context": "tier1", "state": "error", "description": "1 failed", "target_url": "https://ci/1"},
+                {"context": "build", "state": "success", "target_url": "http://ci/2"}]},
+            "repos/scylla/db/commits/abc/check-runs": {"total_count": 2, "check_runs": [
+                {"name": "lint", "status": "in_progress", "conclusion": None, "html_url": "https://gh/lint"},
+                {"name": "label", "status": "completed", "conclusion": "skipped", "output": {"title": "no"}}]},
+            "repos/scylla/db/pulls/55/reviews": [
+                {"user": {"login": "a"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-01-01"},
+                {"user": {"login": "a"}, "state": "APPROVED", "submitted_at": "2026-01-03"},
+                {"user": {"login": "b"}, "state": "COMMENTED", "submitted_at": "2026-01-02"}],
+            "repos/scylla/db/issues/55/comments": [
+                {"user": {"login": "ci[bot]", "type": "Bot"}, "body": "CI failed", "created_at": "2026-01-02"},
+                {"user": {"login": "c", "type": "User"}, "body": "hi", "created_at": "2026-01-01"},
+                {"user": {"login": "scylladbbot", "type": "User"}, "body": "CI table", "created_at": "2026-01-01T10"}]})
+        view = gh.for_view("all")
+        self.assertIsNone(view["checks_error"])
+        self.assertEqual([(check["name"], check["state"], check["url"]) for check in view["checks"]],
+                         [("tier1", "failure", "https://ci/1"), ("lint", "pending", "https://gh/lint"),
+                          ("build", "success", ""), ("label", "skipped", "")])  # https links only
+        self.assertEqual((view["pr"]["merge_state"], view["pr"]["labels"]), ("blocked", ["backport/none"]))
+        self.assertEqual(view["pr"]["reviews"], {"a": "approved"})  # a's last verdict wins; b's COMMENTED review is no verdict
+        self.assertEqual([(comment["user"], comment["bot"]) for comment in view["conversation"]],
+                         [("c", False), ("scylladbbot", True), ("ci[bot]", True)])
+        # A new GitHub object loads github.json, so check_gh_data accepts what fetch saved.
+        self.assertEqual(len(prv.GitHub(self.repo, self.gh).for_view("all")["checks"]), 4)
+
+    def test_a_failed_read_of_one_source_keeps_the_pr_and_the_other_sources_checks(self):
+        gh = self.fetch({**self.PR55, "repos/scylla/db/commits/abc/check-runs": "!",
+                         "repos/scylla/db/commits/abc/status": {"statuses": [{"context": "tier1", "state": "failure"}]}})
+        view = gh.for_view("all")
+        self.assertIsNone(view["error"])
+        self.assertEqual(view["pr"]["number"], 55)
+        self.assertTrue(view["checks_error"].startswith("check runs: "))
+        self.assertEqual([check["name"] for check in view["checks"]], ["tier1"])
+
+    def test_a_failed_comment_read_keeps_the_checks(self):
+        gh = self.fetch({**self.PR55, "repos/scylla/db/issues/55/comments": "!",
+                         "repos/scylla/db/commits/abc/status": {"statuses": [{"context": "tier1", "state": "failure"}]}})
+        view = gh.for_view("all")
+        self.assertIn("404", view["error"])
+        self.assertEqual([(check["name"], check["state"]) for check in view["checks"]], [("tier1", "failure")])
+
+    def test_check_runs_are_taken_from_the_check_runs_list_of_the_reply(self):
+        gh = self.fetch({**self.PR55, "repos/scylla/db/commits/abc/check-runs": {"check_runs": [
+            {"name": f"run{i}", "status": "completed", "conclusion": "success"} for i in range(3)]}})
+        self.assertEqual(len(gh.for_view("all")["checks"]), 3)
+        with open(self.log) as fh:
+            self.assertIn("repos/scylla/db/commits/abc/check-runs?per_page=100", fh.read())
+
+    def test_check_runs_and_statuses_are_read_with_paginate_and_their_list_field(self):
+        # FAKE_GH serves every item on one page whatever the flags, so gh_checks's api calls are checked here.
+        calls = []
+
+        def api(path, paginate=False, jq_items=".[]"):
+            calls.append((path, paginate, jq_items))
+            return []
+        prv.gh_checks(api, "scylla", "db", "abc")
+        self.assertEqual(calls, [("repos/scylla/db/commits/abc/status?per_page=100", True, ".statuses[]"),
+                                 ("repos/scylla/db/commits/abc/check-runs?per_page=100", True, ".check_runs[]")])
+
+    def test_github_json_of_an_older_prv_still_loads_and_bad_status_fields_do_not(self):
+        pr = {"number": 1, "title": "", "url": "", "state": "", "user": "", "head": "", "body": ""}
+        prv.check_gh_data({"pr": pr})  # written before the status fields
+        # An unknown state that is also an Object prototype key, which CHECK_MARK[state] in the page would find.
+        check = {"name": "x", "state": "constructor", "description": "", "url": ""}
+        comment = {"user": "", "body": "", "created": "", "url": "", "kind": ""}
+        for bad in ({"pr": {**pr, "labels": [1]}},
+                    {"pr": {**pr, "reviews": {"a": 1}}},
+                    {"pr": {**pr, "merge_state": 1}},
+                    {"pr": pr, "checks": [{"name": "x"}]},
+                    {"pr": pr, "checks": [check]},
+                    {"pr": pr, "checks": [{**check, "state": "failure", "url": "javascript:alert(1)"}]},  # the card links it
+                    {"pr": pr, "checks_error": 5},
+                    {"pr": pr, "checks_error": []},
+                    {"pr": pr, "conversation": [{**comment, "bot": 1}]},
+                    {"pr": pr, "conversation": [{**comment, "updated": 5}]}):
+            with self.assertRaises(ValueError):
+                prv.check_gh_data(bad)
+
+    def test_github_json_with_a_link_that_is_not_https_does_not_load(self):
+        # The page links each of these urls; fetch saves "" for one that is not https.
+        link = "https://github.com/scylla/db/pull/1"
+        pull_request = {"number": 1, "title": "", "url": link, "state": "", "user": "", "head": "", "body": ""}
+        comment = {"user": "", "body": "", "created": "", "url": link, "kind": "comment"}
+        thread = {"path": "a", "side": "RIGHT", "hunk": "", "line": 1, "original_line": 1, "comments": [comment]}
+        check = {"name": "x", "state": "failure", "description": "", "url": link}
+        prv.check_gh_data({"pr": pull_request, "threads": [thread], "conversation": [comment], "checks": [check]})
+        script = "javascript:alert(1)"
+        for bad in ({"pr": {**pull_request, "url": script}},
+                    {"pr": pull_request, "threads": [{**thread, "comments": [{**comment, "url": script}]}]},
+                    {"pr": pull_request, "conversation": [{**comment, "url": script}]},
+                    {"pr": pull_request, "checks": [{**check, "url": script}]}):
+            with self.assertRaises(ValueError):
+                prv.check_gh_data(bad)
 
     def test_resolved_threads_marked(self):
         pr = {"repos/scylla/db/pulls/55/comments": [self.comment(1, 7, "+new five"), self.comment(2, None, "+x", reply_to=1),
@@ -1498,7 +1604,7 @@ class GitHubTest(unittest.TestCase):
         cached = prv.GitHub(self.repo, self.gh)
         self.assertEqual(cached.data["my_review"]["commit"], head)  # a new GitHub loads github.json, so my_review passes check_gh_data()
         self.assertIsNone(cached.my_review())  # an earlier run's, maybe of another PR
-        # A commit a force push dropped: fetched from upstream once; a failure is reported, and only Refresh retries.
+        # A commit a force push dropped: fetched from upstream once; a failure is reported, and only Read GitHub again retries.
         gone = "e" * 40
         os.environ["FAKE_GH"] = json.dumps(responses(reviews + [review("me", gone, "2026-12-05T10:00:00Z", "APPROVED")]))
         with mock.patch.object(prv, "git_net", side_effect=prv.ChangeError("no such commit")) as git_net:
@@ -4553,7 +4659,7 @@ class NavTest(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "needs node")
 class LoadGitHubTest(unittest.TestCase):
     def test_open_tips_list_reloads_when_a_fetch_ends(self):
-        # A list opened while the first fetch runs lacks the review tip; Refresh's retry changes its reason.
+        # A list opened while the first fetch runs lacks the review tip; the retry of Read GitHub again changes its reason.
         stubs = r"""
 const log = [], replies = [{fetching: true}, {fetching: true}, {fetching: false}, {fetching: false}];
 const S = {view: 'all', seq: 1, tips: {list: []}};
@@ -4567,6 +4673,162 @@ function toggleTips(){ log.push('tips'); S.tips = {list: []}; }
                   " process.stdout.write(JSON.stringify(log)); })();")
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(out, ["load", "load", "tips", "load", "load"])  # a closed list stays closed
+
+    def test_menu_stays_amber_while_prv_cannot_be_reached_after_a_partial_github_read(self):
+        # The comment read failed (HTTP 502), then two polls cannot reach prv.
+        stubs = r"""
+const S = {view: 'all', seq: 1}, states = [];
+const replies = [{fresh: true, pr: {number: 5}, checks: [{state: 'success'}], error: 'HTTP 502'},
+                 new Error('Failed to fetch'), new Error('Failed to fetch')];
+async function api(){ const reply = replies.shift(); if (reply instanceof Error) throw reply; return reply; }
+function renderGitHub(){ states.push({...menuState(S.gh), error: S.gh.error, prv_error: S.gh.prv_error ?? null}); }
+function setTimeout(){}
+"""
+        functions = "".join(re.search(rf"^(async )?function {name}\(.*?\n}}\n", prv.PAGE, re.S | re.M).group(0)
+                            for name in ("loadGitHub", "menuState"))
+        script = stubs + functions + ("(async () => { for (let i = 0; i < 3; i++) await loadGitHub();"
+                                      " process.stdout.write(JSON.stringify(states)); })();")
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [{"failed": False, "partial": True, "error": "HTTP 502", "prv_error": None}]
+                         + [{"failed": False, "partial": True, "error": "HTTP 502", "prv_error": "Failed to fetch"}] * 2)
+
+    def github_cards(self, replies):
+        """The GitHub card after each loadGitHub(); replies is JavaScript, an Error stands for prv not answering."""
+        stubs = r"""
+const S = {view: 'all', seq: 1, diff: {files: []}, meta: {commits: []}}, SINCE = 'since:', cards = [];
+const parts = {}, document = {querySelectorAll: () => []};
+function $(selector){ return parts[selector] ||= {innerHTML: '', hidden: false, classList: {toggle(){}}}; }
+function setMenu(){} function renderStatus(){} function setTitle(){} function ghFoldLabel(){} function setTimeout(){}
+function ghFoldMap(){ return {}; } function headDrafts(){ return []; } function ghThreadHtml(){ return ''; }
+const replies = REPLIES;
+async function api(){ const reply = replies.shift(); if (reply instanceof Error) throw reply; return reply; }
+""".replace("REPLIES", replies)
+        functions = "".join(re.search(rf"^((async )?function {name}\(.*?\n}}\n|const {name} = [^\n]*\n)", prv.PAGE, re.S | re.M).group(0)
+                            for name in ("esc", "ext", "menuState", "statusPr", "loadGitHub", "renderGitHub", "drawGitHub"))
+        script = stubs + functions + ("(async () => { while (replies.length) { await loadGitHub();"
+                                      " cards.push({html: $('#ghcard').innerHTML, hidden: $('#ghcard').hidden, menu: !$('#menu').hidden}); }"
+                                      " process.stdout.write(JSON.stringify(cards)); })();")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_github_card_does_not_claim_a_last_read_when_prv_fails_before_the_first_read(self):
+        # prv fails on the page's first load, or while its first read of GitHub still runs.
+        _, while_reading = self.github_cards("[{fetching: true, fetched: null, pr: null}, new Error('Failed to fetch')]")
+        for card in (self.github_cards("[new Error('Failed to fetch')]")[0], while_reading):
+            self.assertIn("Cannot read from prv: Failed to fetch", card["html"])
+            self.assertNotIn("last read", card["html"])
+            self.assertNotIn("No GitHub pull request found", card["html"])  # nothing looked for the PR
+
+    def test_menu_stays_after_a_read_that_failed_before_finding_the_pr(self):
+        # The status card then shows the last known PR with the error; the ☰ is the way back to it.
+        read, failed, no_pr = self.github_cards(
+            "[{pr: {number: 5, title: 'T', url: '', state: 'open'}, fetched: 1, fresh: true, conversation: []},"
+            " {pr: null, error: 'HTTP 502', fetched: 2, fresh: true}, {pr: null, fetched: 3, fresh: true}]")
+        self.assertEqual([read["menu"], failed["menu"], no_pr["menu"]], [True, True, False])
+
+    def test_menu_keeps_no_pr_this_run_did_not_read_or_later_found_gone(self):
+        failed = "{pr: null, error: 'HTTP 502', fetched: 9, fresh: true}"
+        pr = "{number: 5, title: 'T', url: '', state: 'open'}"
+        # github.json of an earlier run, maybe another branch's PR, then this run's first read fails.
+        cached = self.github_cards(f"[{{pr: {pr}, fetched: 1, fresh: false, conversation: []}}, {failed}]")
+        # This run read the PR, then found no PR for the branch, then a read failed.
+        gone = self.github_cards(f"[{{pr: {pr}, fetched: 1, fresh: true, conversation: []}},"
+                                 f" {{pr: null, fetched: 2, fresh: true}}, {failed}]")
+        self.assertEqual([card["menu"] for card in cached], [True, False])
+        self.assertEqual([card["menu"] for card in gone], [True, False, False])
+
+    def test_github_card_stays_hidden_when_prv_without_github_fails(self):
+        _, card = self.github_cards("[{disabled: true}, new Error('Failed to fetch')]")
+        self.assertTrue(card["hidden"])
+
+    def test_github_card_shows_no_thread_count_it_did_not_keep_when_prv_fails(self):
+        # Threads are placed for the view they were read for, so a failed load drops them; the count goes too.
+        read, offline = self.github_cards(
+            "[{pr: {number: 5, title: 'T', url: '', state: 'open'}, fetched: 1, fresh: true, conversation: [],"
+            " threads: [{path: 'a', hunk: '', line: 1, comments: []}]}, new Error('Failed to fetch')]")
+        self.assertIn("1 review thread", read["html"])
+        self.assertIn("Cannot read from prv; this is the last read: Failed to fetch", offline["html"])
+        self.assertIn("PR #5", offline["html"])
+        self.assertNotIn("review thread", offline["html"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class MenuStateTest(unittest.TestCase):
+    def test_menu_is_red_on_a_failed_check_and_amber_on_a_partial_github_read_of_this_run(self):
+        menu_state = re.search(r"^function menuState\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        failed, passed = [{"state": "failure"}], [{"state": "success"}]
+        reads = [{"fresh": True, "checks": failed},
+                 {"fresh": True, "checks": passed, "checks_error": "check runs: HTTP 403"},
+                 {"fresh": True, "checks": passed, "error": "HTTP 502"},
+                 {"fresh": False, "checks": failed, "error": "HTTP 502"},  # github.json of an earlier run
+                 # prv cannot be reached after a complete read: the server is down, GitHub was read in full
+                 {"fresh": True, "checks": passed, "prv_error": "Failed to fetch"},
+                 {"fresh": True, "checks": passed, "checks_error": "statuses: HTTP 500", "prv_error": "Failed to fetch"},
+                 # prv cannot be reached after a read that failed in part: loadGitHub keeps that error
+                 {"fresh": True, "checks": passed, "prv_error": "Failed to fetch", "error": "HTTP 502"}]
+        script = menu_state + f"process.stdout.write(JSON.stringify({json.dumps(reads)}.map(menuState)));"
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([(state["failed"], state["partial"]) for state in out],
+                         [(True, False), (False, True), (False, True), (False, False), (False, False), (False, True),
+                          (False, True)])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class StatusCardTest(unittest.TestCase):
+    """renderStatus() on fake GitHub data, with the card's elements faked."""
+    STUBS = r"""
+function element(){ return {innerHTML: '', hidden: false, scrollTop: 0, querySelectorAll: () => []}; }
+const card = element(), parts = {'#statuscard': card, '.shead': element(), '.sbody': element(), '[data-statusrefresh]': element()};
+function $(selector){ return parts[selector]; }
+function renderMd(text){ return `<div class="md">${esc(text)}</div>`; }
+const S = {view: 'all'};
+function render(github){ S.gh = github; renderStatus(); return {head: parts['.shead'].innerHTML, body: parts['.sbody'].innerHTML, hidden: card.hidden}; }
+"""
+
+    def render(self, *reads):
+        """The card after each read in reads, all rendered into one card in turn."""
+        fns = "".join(re.search(rf"^(function {name}\(.*?\n}}\n|const {name} = [^\n]*\n)", prv.PAGE, re.S | re.M).group(0)
+                      for name in ("esc", "ext", "CHECK_MARK", "checkHtml", "shortTime", "reportCache", "changedAt",
+                                   "reportHtml", "TALLY_WORD", "statusHeadHtml", "statusBodyHtml", "botReports",
+                                   "reportSummary", "replaceKeepingDetails", "statusPr"))
+        fns += re.search(r"^const MERGE_STATE = \{.*?\};\n", prv.PAGE, re.S | re.M).group(0)
+        fns += re.search(r"^function renderStatus\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = self.STUBS + fns + f"process.stdout.write(JSON.stringify({json.dumps(reads)}.map(render)));"
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    OPEN_PR = {"number": 55, "title": "T", "state": "open", "head": "abc", "merge_state": "blocked", "labels": ["backport/none"]}
+
+    def test_reviews_and_checks_are_unknown_when_the_read_did_not_reach_them(self):
+        complete, before_pr, partial, partial_offline, older_prv = self.render(
+            {"pr": {**self.OPEN_PR, "reviews": {"a": "approved"}}, "fresh": True, "checks": [], "conversation": []},
+            # Then prv cannot be reached, after a read that failed before it found the PR: card._pr shows.
+            {"pr": None, "error": "HTTP 502", "prv_error": "Failed to fetch", "fresh": True, "checks": [], "conversation": []},
+            # The comment read failed; the checks were read with the PR, and there are none.
+            {"pr": self.OPEN_PR, "error": "HTTP 404", "fresh": True, "checks": [], "conversation": []},
+            {"pr": self.OPEN_PR, "error": "HTTP 404", "prv_error": "Failed to fetch", "fresh": True,
+             "checks": [], "conversation": []},
+            {"pr": self.OPEN_PR, "fresh": False, "checks": [], "conversation": []})  # github.json of an older prv
+        self.assertIn("<b>Reviews:</b> @a approved", complete["body"])
+        self.assertIn("Cannot read GitHub: HTTP 404", partial["head"])
+        # Offline, the card says why the reviews are unknown: the read before prv went away failed in part.
+        self.assertIn("Cannot read from prv; this is the last read: Failed to fetch", partial_offline["head"])
+        self.assertIn("Cannot read GitHub: HTTP 404", partial_offline["head"])
+        self.assertFalse(before_pr["hidden"])
+        self.assertIn("last known: open", before_pr["head"])
+        for card in (before_pr, partial, partial_offline, older_prv):
+            self.assertIn("<b>Reviews:</b> unknown", card["body"])
+        for card in (before_pr, older_prv):
+            self.assertIn("<b>Checks:</b> unknown", card["body"])
+        for card in (complete, partial, partial_offline):
+            self.assertIn('<b>Checks:</b> <span class="muted">none reported yet', card["body"])
+        self.assertNotIn("backport/none", before_pr["body"])  # the labels of an earlier read
+        for card in (complete, partial, partial_offline):
+            self.assertIn('<span class="chip">backport/none</span>', card["body"])  # read with the PR
+
+    def test_merge_state_shows_in_words_or_as_github_wrote_it(self):
+        blocked, constructor = self.render(*({"pr": {**self.OPEN_PR, "merge_state": state, "reviews": {}}, "fresh": True}
+                                             for state in ("blocked", "constructor")))
+        self.assertIn("· blocked by branch rules", blocked["head"])
+        self.assertIn("· constructor ·", constructor["head"])  # not Object's constructor function
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")

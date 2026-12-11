@@ -5373,9 +5373,10 @@ def gh_remote(root, name):
     return (m[1], m[2]) if m else None
 
 
-def gh_api(gh, path, cwd, paginate=False):
-    """A GitHub REST call through `gh api`. Raises OSError."""
-    cmd = [gh, "api", path] + (["--paginate", "--jq", ".[]"] if paginate else [])
+def gh_api(gh, path, cwd, paginate=False, jq_items=".[]"):
+    """A GitHub REST call through `gh api`. paginate: read every page; jq_items is the jq path that picks one page's
+    items, such as .check_runs[] when the reply is an object. Raises OSError."""
+    cmd = [gh, "api", path] + (["--paginate", "--jq", jq_items] if paginate else [])
     try:
         r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=60)
     except subprocess.TimeoutExpired:
@@ -5436,6 +5437,64 @@ def gh_post(gh, path, cwd, data):
         return _loads(r.stdout.decode("utf-8", "replace") or "{}")
     except ValueError:  # posted already: an error here would keep the draft and post it again
         return {}
+
+
+# Maps a commit status state and a check run conclusion to the card's five states. Cancelled, stale and
+# action_required count as failed, as for branch protection, which passes only success, neutral and skipped.
+CHECK_STATES = {"success": "success", "failure": "failure", "error": "failure", "timed_out": "failure",
+                "cancelled": "failure", "action_required": "failure", "startup_failure": "failure",
+                "stale": "failure", "neutral": "neutral", "skipped": "skipped", "pending": "pending"}
+CHECK_ORDER = ("failure", "pending", "success", "neutral", "skipped")  # gh_checks() order; lists every CHECK_STATES value
+
+
+def gh_checks(api, owner, name, sha):
+    """The commit statuses and check runs of sha, all pages: ([{name, state, description, url}], failed ones first;
+    error). error is "" when both sources were read; otherwise it names each failed source, and the other source's
+    checks stay."""
+    def https(url):
+        return url if isinstance(url, str) and url.startswith("https://") else ""
+    checks, errors = [], []
+    # An unknown status state counts as pending, an unknown run conclusion as neutral.
+    commit = f"repos/{owner}/{name}/commits/{sha}"
+    try:
+        for status in api(f"{commit}/status?per_page=100", True, ".statuses[]"):
+            if isinstance(status, dict):
+                checks.append({"name": _str(status.get("context")),
+                               "state": CHECK_STATES.get(_str(status.get("state")), "pending"),
+                               "description": _str(status.get("description"))[:300],
+                               "url": https(status.get("target_url"))})
+    except (OSError, ValueError) as e:
+        errors.append(f"statuses: {e}")
+    try:
+        for run in api(f"{commit}/check-runs?per_page=100", True, ".check_runs[]"):
+            if isinstance(run, dict):
+                done = run.get("status") == "completed"
+                output = run.get("output") if isinstance(run.get("output"), dict) else {}
+                checks.append({"name": _str(run.get("name")),
+                               "state": CHECK_STATES.get(_str(run.get("conclusion")), "neutral") if done else "pending",
+                               "description": _str(output.get("title"))[:300], "url": https(run.get("html_url"))})
+    except (OSError, ValueError) as e:
+        errors.append(f"check runs: {e}")
+    return sorted(checks, key=lambda check: (CHECK_ORDER.index(check["state"]), check["name"])), "; ".join(errors)
+
+
+def gh_is_bot(user):
+    """True for a GitHub App account or a login ending in "bot" or "[bot]", such as scylladbbot, a machine user that
+    posts CI reports."""
+    user = user or {}
+    login = _str(user.get("login")).lower()
+    return user.get("type") == "Bot" or login.endswith(("bot", "[bot]"))
+
+
+def gh_review_states(reviews):
+    """{login: the state of their last approving, rejecting or dismissed review}; comments do not count."""
+    out = {}
+    for review in sorted((item for item in reviews if isinstance(item, dict)),
+                         key=lambda item: _str(item.get("submitted_at"))):
+        state, login = review.get("state"), (review.get("user") or {}).get("login")
+        if isinstance(login, str) and state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            out[login] = state.lower()
+    return out
 
 
 def gh_threads(comments):
@@ -5514,18 +5573,33 @@ def check_gh_data(d):
 
     def line(v):
         return v is None or type(v) is int
+
+    def linkable(url):  # the page links every url field, so a javascript: url would run on a click
+        return url == "" or url.startswith("https://")
     pr = d.get("pr") if isinstance(d, dict) else None
     review = d.get("my_review") if isinstance(d, dict) else None
     ok = (isinstance(d, dict) and isinstance(d.get("jira", []), list)
           and all(isinstance(k, str) for k in d.get("jira", []))
           and (pr is None or (strs(pr, ("title", "url", "state", "user", "head", "body"))
-                              and type(pr.get("number")) is int))
+                              and linkable(pr["url"]) and type(pr.get("number")) is int))
           and isinstance(d.get("threads", []), list) and isinstance(d.get("conversation", []), list)
           and all(strs(t, ("path", "side", "hunk")) and line(t.get("line")) and line(t.get("original_line"))
                   and isinstance(t.get("comments"), list) and (t.get("id") is None or type(t["id"]) is int)
-                  and all(strs(c, ("user", "body", "created", "url")) for c in t["comments"])
+                  and all(strs(comment, ("user", "body", "created", "url")) and linkable(comment["url"])
+                          for comment in t["comments"])
                   for t in d.get("threads", []))
-          and all(strs(c, ("user", "body", "created", "url", "kind")) for c in d.get("conversation", []))
+          and all(strs(comment, ("user", "body", "created", "url", "kind")) and linkable(comment["url"])
+                  and isinstance(comment.get("bot", False), bool) and isinstance(comment.get("updated", ""), str)
+                  for comment in d.get("conversation", []))
+          and (pr is None or (isinstance(pr.get("merge_state", ""), str)
+                              and isinstance(pr.get("labels", []), list)
+                              and all(isinstance(label, str) for label in pr.get("labels", []))
+                              and isinstance(pr.get("reviews", {}), dict)
+                              and all(isinstance(state, str) for state in pr.get("reviews", {}).values())))
+          and isinstance(d.get("checks", []), list)
+          and all(strs(check, ("name", "state", "description", "url")) and check["state"] in CHECK_STATES.values()
+                  and linkable(check["url"]) for check in d.get("checks", []))
+          and isinstance(d.get("checks_error"), (str, type(None)))
           and (review is None or (strs(review, ("commit", "submitted", "state"))
                                   and re.fullmatch(r"[0-9a-f]{40}", review["commit"])
                                   and isinstance(review.get("error", ""), str))))
@@ -6039,7 +6113,8 @@ class GitHub:
             pr = self.data.get("pr") if self.fresh else None
         target = gh_remote(self.repo.root, "upstream") or gh_remote(self.repo.root, "origin")
         if not pr or not target:
-            raise ChangeError("no pull request read from GitHub in this run; press Refresh in the GitHub card")
+            raise ChangeError("no pull request read from GitHub in this run; "
+                              "press Read GitHub again in the GitHub card")
         return f"repos/{target[0]}/{target[1]}/pulls/{pr['number']}"
 
     def post_reply(self, did):
@@ -6068,8 +6143,8 @@ class GitHub:
             except OSError as e:  # posted already: a stale draft file would post it again on the next submit
                 print(f"prv: cannot save {self.dpath}: {e}; delete the posted drafts by hand", file=sys.stderr)
 
-    def _api(self, path, paginate=False):
-        return gh_api(self.gh, path, self.repo.root, paginate)
+    def _api(self, path, paginate=False, jq_items=".[]"):
+        return gh_api(self.gh, path, self.repo.root, paginate, jq_items)
 
     def read_login(self):
         """The gh user's login, read once. Raises OSError, ValueError or AttributeError."""
@@ -6146,10 +6221,17 @@ class GitHub:
                 out["pr"] = {"number": n, "title": pr.get("title") or "", "url": pr.get("html_url") or "",
                              "state": "merged" if pr.get("merged_at") else pr.get("state") or "",
                              "draft": bool(pr.get("draft")), "user": (pr.get("user") or {}).get("login", ""),
-                             "head": (pr.get("head") or {}).get("sha", ""), "body": body}
+                             "head": (pr.get("head") or {}).get("sha", ""), "body": body,
+                             "merge_state": _str(pr.get("mergeable_state")),
+                             "labels": [_str(label.get("name")) for label in pr.get("labels") or []
+                                        if isinstance(label, dict)]}
                 with self.lock:
                     self.read_pr = (out["pr"], list(dict.fromkeys(keys)))
                 self.pr_read.set()
+                # Read the checks before the comments, so a failed comment read keeps the checks.
+                out["checks"], checks_error = gh_checks(self._api, o, r, out["pr"]["head"])
+                if checks_error:  # the PR still shows, with the checks that could be read
+                    out["checks_error"] = checks_error
                 line_comments = self._api(f"repos/{o}/{r}/pulls/{n}/comments?per_page=100", paginate=True)
                 cs = [{"id": c["id"], "reply_to": c.get("in_reply_to_id"), "path": c.get("path") or "",
                        "side": c.get("side") or "RIGHT", "line": c.get("line"), "original_line": c.get("original_line"),
@@ -6168,13 +6250,15 @@ class GitHub:
                 except (OSError, ValueError) as e:  # the threads still show, all unresolved
                     out["resolved_error"] = str(e) or type(e).__name__
                 conv = [{"user": (c.get("user") or {}).get("login", ""), "body": c.get("body") or "",
-                         "created": c.get("created_at") or "", "url": c.get("html_url") or "", "kind": "comment"}
+                         "created": c.get("created_at") or "", "url": c.get("html_url") or "", "kind": "comment",
+                         "bot": gh_is_bot(c.get("user")), "updated": _str(c.get("updated_at"))}
                         for c in self._api(f"repos/{o}/{r}/issues/{n}/comments?per_page=100", paginate=True)]
                 reviews = self._api(f"repos/{o}/{r}/pulls/{n}/reviews?per_page=100", paginate=True)
                 conv += [{"user": (v.get("user") or {}).get("login", ""), "body": v.get("body") or "",
                           "created": v.get("submitted_at") or "", "url": v.get("html_url") or "",
                           "kind": (v.get("state") or "").lower()}
                          for v in reviews if (v.get("body") or "").strip()]
+                out["pr"]["reviews"] = gh_review_states(reviews)
                 out["my_review"] = self._pick_and_pin_my_review(reviews, started, out["pr"]["head"],
                                                    "upstream" if gh_remote(repo.root, "upstream") else "origin")
                 out["conversation"] = sorted(conv, key=lambda c: c["created"])
@@ -6195,7 +6279,7 @@ class GitHub:
         return out
 
     def start(self, retry=False):
-        """retry: fetch again the review commits that failed to fetch earlier in this run (the Refresh button)."""
+        """retry: fetch again the review commits that failed to fetch earlier in this run (Read GitHub again)."""
         # Claimed before returning, so the page's next /api/github already says fetching and polls.
         if self._claim():
             if retry:
@@ -6247,10 +6331,11 @@ class GitHub:
 
     def for_view(self, view):
         with self.lock:
-            d, fetching = self.data, self.fetching
+            d, fetching, fresh = self.data, self.fetching, self.fresh
         pr = d.get("pr")
         out = {"fetching": fetching, "fetched": d.get("fetched"), "error": d.get("error"), "pr": pr,
-               "resolved_error": d.get("resolved_error"),
+               "resolved_error": d.get("resolved_error"), "checks": d.get("checks") or [],
+               "checks_error": d.get("checks_error"), "fresh": fresh,
                "own": bool(self.login and pr and pr.get("user") == self.login),
                "jira": [{"key": k, "url": self.jira_url + k} for k in d.get("jira") or [] if isinstance(k, str)],
                "threads": [], "conversation": d.get("conversation") or [], "drafts": self.drafts_at_head()}
@@ -6313,7 +6398,7 @@ class GitHub:
         root = self.repo.root
         try:
             if git(root, "cat-file", "-t", sha, check=False).strip() != "commit":
-                if sha in self._pin_failed:  # only Refresh retries; the fetch after a submit, push or pull reuses the failure
+                if sha in self._pin_failed:  # only Read GitHub again retries; a submit, push or pull reuses the failure
                     return self._pin_failed[sha]
                 # No submodules: a Pull may be updating them at the same time, and the tip needs none.
                 git_net(root, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", remote, sha,
@@ -7929,6 +8014,12 @@ body.ghhide tr.ghrow:not(.ghdraft){display:none}
 .pushcard{position:fixed;top:52px;right:16px;z-index:6;width:min(560px,calc(100vw - 32px));max-height:70vh;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:10px 14px;font-size:13px}
 .pushcard pre{white-space:pre-wrap;font-size:12px;margin:4px 0}
 .pushcard .muted{color:var(--muted);font-size:12px}
+.menupop{position:fixed;top:44px;right:16px;z-index:8;background:var(--bg);border:1px solid var(--border);border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:4px 0;font-size:13px}
+.menupop button{display:block;width:100%;text-align:left;padding:5px 14px;border:0;background:none;color:inherit;font:inherit;cursor:pointer}.menupop button:hover,.menupop button:focus{background:var(--sel)}
+#menu.failed{color:var(--err)}#menu.partial{color:var(--warn)}
+#statuscard .checks{list-style:none;margin:4px 0;padding:0}#statuscard .checks li{margin:2px 0}
+#statuscard .failure{color:var(--err)}#statuscard .pending{color:var(--warn)}#statuscard .success{color:var(--addfg)}
+#statuscard .chip{border:1px solid var(--border);border-radius:10px;padding:0 6px;margin-right:4px;font-size:12px}
 .defpop{position:fixed;z-index:7;max-width:min(560px,calc(100vw - 32px));max-height:50vh;overflow:auto;background:var(--bg);border:1px solid var(--border);border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:6px 10px;font-size:12px}
 .defpop a{font-family:ui-monospace,monospace;cursor:pointer;color:var(--accent)}.defpop .muted{color:var(--muted)}.defpop .err{color:var(--err);white-space:pre-wrap}
 body.defkey td.code{cursor:pointer}
@@ -8036,10 +8127,14 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <button id="push" hidden title="Push HEAD to the pull request's branch on GitHub">Push</button>
 <button id="pull" hidden title="Bring this checkout to the PR's latest head on GitHub, as prv new_review does">Pull</button>
 <button id="ghreview" hidden title="Post your pending GitHub comments and replies as one review">Review</button>
-<button id="refresh" title="Reload commits and diff">Refresh</button></header>
+<button id="refresh" title="Reload commits and diff">Refresh</button>
+<button id="menu" hidden title="More: the pull request's status" aria-label="Menu" aria-haspopup="true" aria-expanded="false">☰</button></header>
+<div class="menupop" id="menupop" hidden><button data-menu="status">PR status</button></div>
 <div class="pushcard" id="pushcard" hidden></div>
 <div class="pushcard" id="pullcard" hidden></div>
 <div class="pushcard" id="reviewcard" hidden></div>
+<div class="pushcard" id="statuscard" hidden><div class="shead"></div><div class="sbody"></div>
+<div class="row"><span class="sp"></span><button data-statusrefresh>Read GitHub again</button><button data-statusclose>Close</button></div></div>
 <div class="defpop" id="defpop" hidden></div>
 <div class="srcpop" id="srcpop" hidden></div>
 <div class="navnote" id="navnote" hidden></div>
@@ -9090,7 +9185,7 @@ $('#main').addEventListener('click', e => {
   if (gf) return ghFoldThread(gf);
   const gc = e.target.closest('[data-ghconv]');
   if (gc) return ghDiscuss(null, S.gh?.conversation?.[+gc.dataset.ghconv]);
-  if (e.target.closest('[data-ghrefresh]')) return api('/api/github/refresh', {method:'POST', body:'{}'}).then(loadGitHub, err => alert(err.message));
+  if (e.target.closest('[data-ghrefresh]')) return refreshGitHub();
   const rg = e.target.closest('[data-rgen]');
   if (rg) return genReview(rg);
   const rs = e.target.closest('[data-rstop]');
@@ -9190,10 +9285,14 @@ document.addEventListener('click', async e => {
   } catch(err){ $('.err', c).textContent = err.message; b.disabled = false; }
 });
 
+// Push, Pull and the status card sit at the same fixed place; showing one hides the other two.
+function showCard(id){
+  for (const card of ['#pushcard', '#pullcard', '#statuscard']) $(card).hidden = card !== id;
+}
 // Push: HEAD to the PR's own branch. The server checks GitHub again before it pushes.
 async function openPush(){
   const c = $('#pushcard');
-  c.hidden = false; $('#pullcard').hidden = true;  // both cards sit at the same fixed place
+  showCard('#pushcard');
   c.innerHTML = '<span class="spin">Checking GitHub</span>';
   const close = '<div class="row"><span class="sp"></span><button data-pclose>Close</button></div>';
   let st;
@@ -9224,15 +9323,166 @@ $('#pushcard').addEventListener('click', async e => {
     $('.pout', c).innerHTML = `<pre>${esc(r.output)}</pre>`;
     loadGitHub();
   } catch(err){ $('.pout', c).innerHTML = `<div class="warn">${esc(err.message)}</div>`; }
+  // Pull or the status card may have opened meanwhile and hidden this card; the push outcome must still show.
+  showCard('#pushcard');
   go.remove();  // after a failure, Push opens again with fresh state
   $('[data-pclose]', c).textContent = 'Close';
 });
 
+// The ☰ menu, and the PR status card it opens: checks of the PR's head on GitHub, reviews, and the bots' reports.
+function setMenu(open){
+  $('#menupop').hidden = !open;
+  $('#menu').setAttribute('aria-expanded', open);
+}
+$('#menu').addEventListener('click', e => { e.stopPropagation(); setMenu($('#menupop').hidden); });
+document.addEventListener('click', e => { if (!e.target.closest('#menupop')) setMenu(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#menupop').hidden) setMenu(false); });
+$('#menupop').addEventListener('click', e => {
+  const item = e.target.closest('[data-menu]');
+  if (!item) return;
+  setMenu(false);
+  if (item.dataset.menu === 'status') {
+    showCard('#statuscard');
+    renderStatus();
+  }
+});
+// Red when a check failed, amber when GitHub was read in part, both from this run's reads: github.json of an
+// earlier run may hold another branch's PR. prv_error (the page cannot reach prv) is not a GitHub failure.
+function menuState(gh){
+  if (!gh?.fresh) return {failed: false, partial: false};
+  const failed = (gh.checks || []).some(check => check.state === 'failure');
+  return {failed, partial: !failed && !!(gh.checks_error || gh.error)};
+}
+const CHECK_MARK = {failure: '✗', pending: '●', success: '✓', neutral: '○', skipped: '-'};
+// GitHub's mergeable_state in words; one not listed shows as it is.
+const MERGE_STATE = {clean: 'ready to merge', has_hooks: 'ready to merge', dirty: 'conflicts with the base',
+  behind: 'behind the base', blocked: 'blocked by branch rules', unstable: 'optional checks failing or pending',
+  unknown: 'not computed yet'};
+function checkHtml(check){
+  return `<li><span class="${esc(check.state)}">${CHECK_MARK[check.state] || '?'}</span> ${esc(check.name)}`
+    + `${check.description ? ` <span class="muted">${esc(check.description)}</span>` : ''}`
+    + `${check.url ? ` <a ${ext(check.url)}>details ↗</a>` : ''}</li>`;
+}
+// HH:MM today, with the date on another day: a page left open overnight, or github.json of an earlier run.
+function shortTime(seconds){
+  if (!Number.isFinite(seconds)) return '';
+  const when = new Date(seconds * 1000);
+  return when.toDateString() === new Date().toDateString() ? when.toTimeString().slice(0, 5)
+    : when.toLocaleString([], {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
+}
+const reportCache = new Map();  // url and update time -> rendered body; a redraw parses no Markdown again
+const changedAt = comment => comment.updated || comment.created;
+function reportHtml(comment){
+  const key = `${comment.url}\n${changedAt(comment)}`;
+  if (!reportCache.has(key)) {
+    if (reportCache.size > 20) reportCache.clear();
+    reportCache.set(key, renderMd(comment.body, {github: true}));
+  }
+  return reportCache.get(key);
+}
+// The PR the status card shows: after a read that failed before finding the PR, the last PR this run read.
+// Only this run's reads set it, since github.json of an earlier run may hold another branch's PR.
+function statusPr(gh){
+  const card = $('#statuscard');
+  if (gh?.fresh && (gh.pr || !(gh.error || gh.prv_error))) card._pr = gh.pr;  // a read that found no PR clears it
+  return gh?.pr || (gh?.error || gh?.prv_error ? card._pr : null);
+}
+function renderStatus(){
+  const card = $('#statuscard'), gh = S.gh;
+  // A failed read before the PR was found keeps the PR the card showed, so the card stays open with the error.
+  const pr = statusPr(gh);
+  if (!pr) { card.hidden = true; return; }
+  // The header and buttons change on every read; the body is replaced only when it changed, so a redraw keeps
+  // what the reader opened, selected and scrolled to.
+  $('.shead', card).innerHTML = statusHeadHtml(gh, pr);
+  $('[data-statusrefresh]', card).hidden = !!gh.fetching;
+  replaceKeepingDetails(card, $('.sbody', card), statusBodyHtml(gh, pr));
+}
+function statusHeadHtml(gh, pr){
+  // No gh.pr: the card shows card._pr of an earlier read. Its merge state may be old, and gh.fetched is the
+  // failed read's time.
+  const lastKnown = !gh.pr;
+  const mergeWords = Object.hasOwn(MERGE_STATE, pr.merge_state) ? MERGE_STATE[pr.merge_state] : pr.merge_state;
+  const mergeText = !lastKnown && pr.state === 'open' && pr.merge_state && pr.merge_state !== 'draft' ? ` · ${esc(mergeWords)}` : '';
+  const readLabel = lastKnown ? 'tried' : gh.fresh ? 'read' : 'saved by an earlier run';
+  return `<div><b>PR #${pr.number}</b> ${esc(pr.title)}</div>`
+    + `<div class="muted">${lastKnown ? 'last known: ' : ''}${esc(pr.state)}${pr.draft ? ', draft' : ''}${mergeText}`
+    + ` · head ${esc((pr.head || '').slice(0, 10))}`
+    + (gh.fetched ? ` · ${readLabel} ${shortTime(gh.fetched)}` : '')
+    + (gh.fetching ? ' · reading GitHub…' : '') + '</div>'
+    + (gh.prv_error ? `<div class="warn">Cannot read from prv; this is the last read: ${esc(gh.prv_error)}</div>` : '')
+    + (gh.error ? `<div class="warn">Cannot read GitHub: ${esc(gh.error)}</div>` : '');
+}
+const TALLY_WORD = {failure: 'failed', pending: 'pending', success: 'passed'};
+function statusBodyHtml(gh, pr){
+  const lastKnown = !gh.pr;
+  // Reviews unknown: card._pr shows, the GitHub read failed before the reviews, or github.json of an older prv.
+  // A complete read always sets reviews.
+  const reviewsUnknown = !gh.pr?.reviews;
+  const checks = gh.checks || [], count = state => checks.filter(check => check.state === state).length;
+  const needAttention = checks.filter(check => check.state === 'failure' || check.state === 'pending');
+  const others = checks.filter(check => !needAttention.includes(check));
+  const reviews = reviewsUnknown ? [] : Object.entries(pr.reviews || {});
+  const tally = ['failure', 'pending', 'success'].filter(state => count(state) > 0)
+    .map(state => `<span class="${state}">${count(state)} ${TALLY_WORD[state]}</span>`).join(', ');
+  // A fresh read gets the checks with the PR, so missing reviews make the checks unknown only for github.json.
+  const checksUnknown = gh.checks_error || lastKnown || (reviewsUnknown && !gh.fresh);
+  const reports = botReports(gh.conversation || []);
+  return (!lastKnown && (pr.labels || []).length ? `<div>${pr.labels.map(label => `<span class="chip">${esc(label)}</span>`).join('')}</div>` : '')
+    + `<div><b>Reviews:</b> ${reviews.length ? reviews.map(([user, state]) => `@${esc(user)} ${esc(state.replace('_', ' '))}`).join(', ')
+      : reviewsUnknown ? 'unknown' : '<span class="muted">none yet</span>'}</div>`
+    + `<div><b>Checks:</b> ${tally || (checks.length ? `${checks.length} neutral or skipped`
+      : checksUnknown ? 'unknown' : '<span class="muted">none reported yet</span>')}</div>`
+    + (gh.checks_error ? `<div class="warn">Some checks cannot be read: ${esc(gh.checks_error)}</div>` : '')
+    + (needAttention.length ? `<ul class="checks">${needAttention.map(checkHtml).join('')}</ul>` : '')
+    + (others.length ? `<details data-key="checks"><summary>${others.length} other ${others.length === 1 ? 'check' : 'checks'}</summary>`
+      + `<ul class="checks">${others.map(checkHtml).join('')}</ul></details>` : '')
+    // A PR's issue comment carries no commit, so a bot report can be about an earlier push.
+    + (reports.length ? `<div class="muted">Bot reports can be about a commit before head ${esc((pr.head || '').slice(0, 10))}.</div>` : '')
+    + reports.map((comment, i) => `<details data-key="${esc(comment.url || changedAt(comment))}" ${i === 0 ? 'open' : ''}>`
+      + `<summary>${reportSummary(comment)}</summary>${reportHtml(comment)}</details>`).join('');
+}
+// The last comment of each bot, newest update first. One entry per bot, so a CI report still shows after
+// another bot edits its own comment.
+function botReports(conversation){
+  const latest = new Map();
+  for (const comment of conversation)  // sorted by creation, so each bot's last posted comment wins
+    if (comment.bot) latest.set(comment.user, comment);
+  return [...latest.values()].sort((left, right) => changedAt(right).localeCompare(changedAt(left)));
+}
+function reportSummary(comment){
+  return `Report of @${esc(comment.user)} · ${esc(shortTime(Date.parse(changedAt(comment)) / 1000))}`
+    + (comment.url ? ` · <a ${ext(comment.url)}>GitHub ↗</a>` : '');
+}
+// Sets box to html only when it changed, keeping which <details data-key> were open and the card's scroll.
+function replaceKeepingDetails(card, box, html){
+  // linkSym links data-sym names against S.view when the body is inserted, so a view change redraws the body.
+  if (html === box._html && box._view === S.view) return;
+  const opened = new Map([...box.querySelectorAll('details[data-key]')].map(details => [details.dataset.key, details.open]));
+  const scroll = card.scrollTop;
+  box.innerHTML = box._html = html;
+  box._view = S.view;
+  box.querySelectorAll('details[data-key]').forEach(details => {
+    if (opened.has(details.dataset.key)) details.open = opened.get(details.dataset.key);
+  });
+  card.scrollTop = scroll;
+}
+function refreshGitHub(){
+  return api('/api/github/refresh', {method:'POST', body:'{}'}).then(loadGitHub, err => alert(err.message));
+}
+$('#statuscard').addEventListener('click', e => {
+  if (e.target.closest('[data-statusclose]')) $('#statuscard').hidden = true;
+  else if (e.target.closest('[data-statusrefresh]')) refreshGitHub();
+});
 // GitHub: the PR link and title and the Jira links in the header, the PR's comments in a card, review threads under their lines.
 async function loadGitHub(){
   const v = S.view, seq = S.seq;
   let g;
-  try { g = await api('/api/github?view=' + encodeURIComponent(v)); } catch(e){ g = {error: e.message, pr: S.gh?.pr, jira: S.gh?.jira, drafts: S.gh?.drafts}; }
+  try { g = await api('/api/github?view=' + encodeURIComponent(v)); }
+  catch(e){  // prv did not answer: keep the last read, with its own GitHub error, and say why in prv_error
+    const kept = ['pr', 'jira', 'drafts', 'checks', 'checks_error', 'conversation', 'fetched', 'fresh', 'error', 'disabled'];
+    g = {...Object.fromEntries(kept.map(key => [key, S.gh?.[key]])), prv_error: e.message};
+  }
   if (S.seq !== seq) return;
   const ended = S.gh?.fetching && !g.fetching;
   S.gh = g;
@@ -9279,6 +9529,17 @@ function drawGitHub(){
   const nd = (g?.drafts || []).length;
   $('#ghreview').hidden = !g?.pr;
   $('#ghreview').textContent = nd ? `Review (${nd})` : 'Review';
+  const {failed, partial} = menuState(g);
+  // A read that failed before the PR keeps the ☰, so the status card's last known PR and the error stay reachable.
+  const shownPr = statusPr(g);
+  $('#menu').hidden = !shownPr;
+  if (!shownPr) setMenu(false);
+  $('#menu').classList.toggle('failed', failed);
+  $('#menu').classList.toggle('partial', partial);
+  $('#menu').title = failed ? 'More: a check of the pull request failed; PR status shows it'
+    : partial ? 'More: GitHub could not be read in full; PR status says why'
+    : 'More: the pull request\'s status';
+  if (!$('#statuscard').hidden) renderStatus();
   const prChat = S.view === 'all' && g?.pr;
   $('#askview').textContent = prChat ? 'Chat about this PR' : 'Ask about this view';
   $('#askview').title = prChat ? 'Start a thread about the whole PR; Claude also gets its description'
@@ -9310,16 +9571,19 @@ function drawGitHub(){
   // A commit view gets only the threads on its own lines, inline; the card belongs to the PR's views.
   if (S.view !== 'all' && !S.view.startsWith(SINCE)) { el.hidden = true; return; }
   let h = '';
+  // prv_error without fetched: prv failed before the page got any read, so nothing is known about the PR.
+  if (g.prv_error) h += `<div class="err">Cannot read from prv${g.fetched ? '; this is the last read' : ''}: ${esc(g.prv_error)}</div>`;
   if (g.error) h += `<div class="err">GitHub: ${esc(g.error)}</div>`;
   const parts = [];
   if (g.pr) parts.push(`<a ${ext(g.pr.url)}>PR #${g.pr.number}</a> ${esc(g.pr.title)}`, esc(g.pr.state + (g.pr.draft ? ', draft' : '')),
-    `${threads.length} review thread${threads.length === 1 ? '' : 's'}${threads.some(t => t.resolved) ? `, ${threads.filter(t => t.resolved).length} resolved` : ''}`,
+    // loadGitHub drops the threads when prv fails, since they are placed for the view they were read for.
+    ...(g.prv_error ? [] : [`${threads.length} review thread${threads.length === 1 ? '' : 's'}${threads.some(thread => thread.resolved) ? `, ${threads.filter(thread => thread.resolved).length} resolved` : ''}`]),
     `${conv.length} comment${conv.length === 1 ? '' : 's'}`);
-  else if (!g.fetching) parts.push('No GitHub pull request found for this branch; start prv with <code>--pr N</code> to name one.');
+  else if (!g.fetching && (g.fetched || !g.prv_error)) parts.push('No GitHub pull request found for this branch; start prv with <code>--pr N</code> to name one.');
   if (g.resolved_error) parts.push(`<span title="${esc(g.resolved_error)}">resolved state unknown</span>`);
   if (g.fetching) parts.push('<span class="spin">Reading GitHub</span>');
   else if (g.fetched) parts.push('read ' + esc(new Date(g.fetched * 1000).toLocaleString()));
-  h += `<div class="xmeta"><span>${parts.join(' · ')}</span><span class="sp"></span>${g.fetching ? '' : '<button data-ghrefresh>Refresh</button>'}</div>`;
+  h += `<div class="xmeta"><span>${parts.join(' · ')}</span><span class="sp"></span>${g.fetching ? '' : '<button data-ghrefresh>Read GitHub again</button>'}</div>`;
   if (loose.length) h += `<details ${S.view === 'all' ? 'open' : ''}><summary>Review threads not beside the diff (${loose.length}): outdated, or on lines this diff does not show</summary>${loose.map(ti => {
     const t = threads[ti];
     return ghThreadHtml(t, ti, `${esc(t.path)}:${t.line ?? t.original_line ?? ''}${t.line == null ? ' · outdated' : ''}`, fm,
@@ -9435,6 +9699,7 @@ function openReview(keep){
   const where = d => (d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`)
     + (d.move_error ? ` <span class="warn">cannot move: ${esc(d.move_error)}</span>` : '');
   $('#pushcard').hidden = $('#pullcard').hidden = true;
+  if (!keep) $('#statuscard').hidden = true;  // keep: a redraw after a draft change leaves the status card over Review
   c.innerHTML = `<div><b>Review of PR #${g.pr.number}</b> ${esc(g.pr.title)}</div>`
     + (ds.length ? `<ul>${ds.map(d => `<li>${where(d)}: ${esc(d.body.split('\n')[0].slice(0, 120))} <a data-ghdel="${esc(d.id)}">delete</a></li>`).join('')}</ul>`
       : `<div class="muted">No pending comments. You can still ${g.own ? 'comment on' : 'comment on, approve or request changes to'} the PR as a whole.</div>`)
@@ -9447,7 +9712,12 @@ function openReview(keep){
   growTextarea($('.rbody', c));  // after the card shows: a hidden box has no height to measure
   if (preview) setPreview(c, true);
 }
-$('#ghreview').addEventListener('click', () => { const c = $('#reviewcard'); if (c.hidden) openReview(false); else c.hidden = true; });
+$('#ghreview').addEventListener('click', () => {
+  const card = $('#reviewcard');
+  if (card.hidden) openReview(false);
+  else if (!$('#statuscard').hidden) $('#statuscard').hidden = true;  // the status card covered Review, which now shows
+  else card.hidden = true;
+});
 async function submitReview(b){
   const c = $('#reviewcard'), ev = $('input[name=rev]:checked', c).value, body = $('.rbody', c).value, g = S.gh;
   const ds = g?.drafts || [], nl = ds.filter(d => d.path).length, nr = ds.length - nl;
@@ -9470,7 +9740,8 @@ async function submitReview(b){
   await loadGitHub();
   // Posted drafts leave the list; a posted review's summary and event reset, so Submit cannot repeat them.
   const res = out.innerHTML;
-  if (!c.hidden) { openReview(!posted); $('.rout', c).innerHTML = res; }
+  // openReview(true) would leave the status card over Review; hide it so the outcome shows.
+  if (!c.hidden) { $('#statuscard').hidden = true; openReview(!posted); $('.rout', c).innerHTML = res; }
 }
 document.addEventListener('click', async e => {
   const del = e.target.closest('[data-ghdel]'), edit = e.target.closest('[data-ghedit]'), reply = e.target.closest('[data-ghreply]');
@@ -10736,7 +11007,7 @@ $('#refresh').addEventListener('click', () => reloadAll(false));
 $('#pull').addEventListener('click', async () => {
   const b = $('#pull'), c = $('#pullcard');
   if (b.disabled) return;
-  b.disabled = true; c.hidden = false; $('#pushcard').hidden = true;
+  b.disabled = true; showCard('#pullcard');
   c.innerHTML = '<span class="spin">Pulling the PR from GitHub</span>';
   const row = extra => `<div class="row">${extra}<span class="sp"></span><button data-lclose>Close</button></div>`;
   try {
@@ -10748,7 +11019,7 @@ $('#pull').addEventListener('click', async () => {
       + row(moved ? `<button data-lsince="${esc(r.before)}" title="What the author changed since the old head">Changes since ${esc(r.before.slice(0, 10))}</button>` : '');
   } catch(err){ c.innerHTML = `<div class="warn">${esc(err.message)}</div>` + row(''); }
   // Push opened meanwhile hides this card; the outcome of a minutes-long pull must still show.
-  c.hidden = false; $('#pushcard').hidden = true;
+  showCard('#pullcard');
   b.disabled = false;
   // After a failure too: a failed submodule update comes after HEAD moved.
   try { await reloadAll(true); }

@@ -40,6 +40,11 @@ to answer.
   read with `gh`, in "All changes" and in each commit. Your own comments and replies go to GitHub as
   one review (below). Jira links point to `scylladb.atlassian.net`;
   `prv --jira-url https://<site>.atlassian.net/browse/` points them to another site.
+- **PR status.** The ☰ menu in the header opens the PR's status: the checks of its head commit on
+  GitHub, failed ones first with links to their details on GitHub or the CI, the merge state, labels,
+  each reviewer's verdict, and the last comment of each bot on the PR, such as a CI report. The ☰
+  turns red when a check failed and amber when this run could not read GitHub in full; github.json of
+  an earlier run does not color it.
 - **Changes since an earlier version.** After a rebase, an amend or a force-push, **Changes since…**
   shows what the author changed since a tip you pick, without the changes that came with the new base,
   and how each commit changed (below).
@@ -232,8 +237,8 @@ they read the working tree.
 - **Your last review**: the commit of the `gh` user's newest review of the PR, submitted from prv or
   from GitHub. A review that only replies in threads does not count. When the checkout lacks that
   commit, for example after a force push, prv fetches it from GitHub by its sha and keeps it at
-  `refs/prv/last-review`; Refresh in the GitHub card retries a failed fetch. A review of HEAD is listed
-  but not offered, since nothing changed after it;
+  `refs/prv/last-review`; **Read GitHub again** in the GitHub card retries a failed fetch. A review of
+  HEAD is listed but not offered, since nothing changed after it;
 - the PR head GitHub reported, when this checkout has it and HEAD is not behind it;
 - `<branch>-old-*` branches, where `prv new_review` keeps the tip of a rewritten PR;
 - reflog entries of the branch that an amend, a rebase, a reset or a fast-forward replaced.
@@ -289,6 +294,15 @@ replaces the commit, the comment goes in the head's review, on the lines "All ch
 from a removed line to an added line moves only while the lines between its two ends are unchanged. When
 prv cannot move a comment, the comment keeps its old lines and the Review card shows why. Review is
 refused until you delete the comment or write it again.
+
+**PR status** in the ☰ menu reads every page of commit statuses and check runs for the PR's head commit on
+GitHub, which may be newer than your checkout. When GitHub refuses one source, such as check runs for a
+token without `checks:read`, the card says so; the other source's checks stay. The card shows what prv read
+last, with its time ("saved by an earlier run" until this run reads GitHub). prv reads GitHub on start,
+after Push and Pull, and after it posts a review or a reply, never on a timer; press **Read GitHub again**
+in the card to see new checks. Bot reports show the last comment of each bot, newest update first, the first
+one open. A bot is a GitHub App account or a login ending in "bot", such as `scylladbbot`. A PR's issue
+comment carries no commit, so a report can be about an earlier push; the card says so.
 
 ## Claude sessions
 
