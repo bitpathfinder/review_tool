@@ -4,6 +4,11 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-11
 
+- `prv -h` lists every command, `prv new_review` included, and the help texts match what prv does:
+  where `prv explain --commits` writes its notes, how `--max-budget-usd` counts with `--commits`, what
+  `--no-github` turns off and what `--with-ai-console` starts. `prv new_review -h` explains `--host`,
+  `--port` and `--open`, and `--view` of `prv goto` and `prv draft` takes any commit name, such as
+  `HEAD~2`. README points to `prv -h`.
 - GitHub comments: **Preview** in a GitHub comment, a reply, an edit and the review summary renders the
   Markdown close to how GitHub shows it. Comment and question boxes grow with their text. GitHub comments
   and pending ones show a single newline as a line break, as GitHub does.

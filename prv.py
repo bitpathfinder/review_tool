@@ -6886,6 +6886,13 @@ def open_repo(rng):
     return Repo(root, base, head, label)
 
 
+EXPLAIN_HELP = """\
+Writes review notes for the range: a summary of the range, of each commit and of each
+file, and notes beside the hunks, into <git-dir>/prv/explain.json. With --commits, writes
+line notes per commit into <git-dir>/prv/explain-commits.json. prv shows them next to
+the diff.
+"""
+
 IMPORT_HELP = """\
 --import FILE takes JSON (all fields optional, markdown in text fields):
   {"summary": "what the change does and why",
@@ -6905,11 +6912,11 @@ def budget_label(budget):
 def explain_main(argv):
     ap = argparse.ArgumentParser(
         prog="prv explain", epilog=IMPORT_HELP, formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Write review notes for the range into <git-dir>/prv/explain.json; "
-                    "prv shows them next to the diff.")
+        description=EXPLAIN_HELP)
     ap.add_argument("range", nargs="?", help="BASE or BASE..HEAD, as for prv")
     ap.add_argument("--model", default=MODELS[0], choices=MODELS, help="default: %(default)s")
-    ap.add_argument("--max-budget-usd", type=float, help="stop claude past this cost (default: no limit)")
+    ap.add_argument("--max-budget-usd", type=float,
+                    help="stop claude past this cost; with --commits, for all commits together (default: no limit)")
     ap.add_argument("--claude", default=shutil.which("claude") or "claude", help="claude CLI path")
     ap.add_argument("--import", dest="import_file", metavar="FILE",
                     help="store notes from FILE ('-' = stdin) instead of generating them")
@@ -6979,7 +6986,7 @@ def callpaths_main(argv):
                     "into <git-dir>/prv/callpaths.json; prv shows them next to the diff.")
     ap.add_argument("range", nargs="?", help="BASE or BASE..HEAD, as for prv")
     ap.add_argument("--model", default=CALLPATHS_MODEL, choices=MODELS, help="default: %(default)s")
-    ap.add_argument("--max-budget-usd", type=float, help="stop claude past this cost, per run (default: no limit)")
+    ap.add_argument("--max-budget-usd", type=float, help="stop claude past this cost; with --commits, for each commit (default: no limit)")
     ap.add_argument("--claude", default=shutil.which("claude") or "claude", help="claude CLI path")
     ap.add_argument("--fetch", action="store_true", help="git fetch upstream (or origin) before picking the base")
     ap.add_argument("--commits", action="store_true",
@@ -7126,7 +7133,9 @@ does not change opens in a source popup.
 DRAFT_HELP = """\
 Adds a pending GitHub comment in prv's Review card, as if written on the page. Nothing
 is posted: the reviewer edits, deletes or posts it with the review. The lines must be in
-one hunk of the PR's diff, numbered as in the head commit (or in --view's commit).
+one hunk of the PR's diff, numbered as in the head commit (or in --view's commit). Without
+--view or --old, a file with uncommitted changes is refused: commit first, or give the
+head's line numbers with --view <head sha>.
 """
 
 
@@ -7158,7 +7167,8 @@ def goto_main(argv):
     ap = argparse.ArgumentParser(prog="prv goto", description=GOTO_HELP,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("place", help="PATH[:LINE[-END]], PATH relative to the current directory")
-    ap.add_argument("--view", help="\"all\", \"wt\" or a commit sha of the range (default: see above)")
+    ap.add_argument("--view", help="\"all\", \"wt\" or a commit of the range, such as a sha or HEAD~2 "
+                                   "(default: see above)")
     args = ap.parse_args(argv)
     try:
         root, _, base, token, cert = _serving()
@@ -7241,8 +7251,8 @@ def draft_main(argv):
     ap.add_argument("text", help="the comment, in markdown; '-' reads it from stdin. Put `--` before a text "
                                  "that starts with '-'")
     ap.add_argument("--old", action="store_true", help="the lines are removed lines, numbered as in the base")
-    ap.add_argument("--view", default="all", help="a commit sha of the range, to comment on that commit "
-                                                  "(default: all, the PR's head)")
+    ap.add_argument("--view", default="all", help="a commit of the range, such as a sha or HEAD~2, to comment "
+                                                  "on that commit (default: all, the PR's head)")
     args = ap.parse_args(argv)
     try:
         if not (PLACE_RE.fullmatch(args.place) or [None] * 3)[2]:
@@ -7513,12 +7523,21 @@ def review_parent(cwd):
 
 
 REPLACE_HELP = "stop a prv already serving this checkout without asking (default: ask on a terminal)"
+HOST_HELP = ("address to listen on (default: all interfaces, where the token in the URL is the only guard; "
+             "127.0.0.1 = this machine only)")
+PORT_HELP = "port to listen on (default: a fixed port per repository, random if busy)"
+OPEN_HELP = "open a browser on this machine"
+CONSOLE_HELP = ("add Console, a side panel with a Claude Code review session that prv starts on its own tmux "
+                "server (tmux -L prv); needs tmux and openssl. prv then serves https with a self-signed "
+                "certificate. Anyone with the URL gets a shell")
 
 
 def new_review_main(argv):
     ap = argparse.ArgumentParser(
-        prog="prv new_review", description="Check out a pull request for review, or bring the checkout up to "
-        "date, then serve it with explanations written in the background.")
+        prog="prv new_review", description="Check out a pull request into PR_<N>/<repository name> under the "
+        "current folder, on branch pr<N>, then serve it as prv does, with explanations and line notes written "
+        "in the background. Run it again to bring the checkout up to date: a force-pushed PR keeps its old tip "
+        "on a branch pr<N>-old-<sha>.")
     ap.add_argument("pr", type=int, help="pull request number")
     ap.add_argument("--repo", help=f"GitHub owner/name (default: \"repo\" in {config_path()}, else {REVIEW_REPO})")
     ap.add_argument("--reference",
@@ -7530,10 +7549,10 @@ def new_review_main(argv):
     ap.add_argument("--model", default=MODELS[0], choices=MODELS, help="for explanations (default: %(default)s)")
     ap.add_argument("--max-budget-usd", type=float,
                     help="stop claude past this cost, for the explanations (default: no limit)")
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int)
-    ap.add_argument("--open", action="store_true")
-    ap.add_argument("--with-ai-console", action="store_true", help="see `prv -h`")
+    ap.add_argument("--host", default="0.0.0.0", help=HOST_HELP)
+    ap.add_argument("--port", type=int, help=PORT_HELP)
+    ap.add_argument("--open", action="store_true", help=OPEN_HELP)
+    ap.add_argument("--with-ai-console", action="store_true", help=CONSOLE_HELP)
     ap.add_argument("--claude", default=shutil.which("claude") or "claude", help="claude CLI path")
     ap.add_argument("--replace", action="store_true", help=REPLACE_HELP)
     args = ap.parse_args(argv)
@@ -7603,6 +7622,25 @@ def new_review_main(argv):
     return main(serve, auto_explain=auto, reference=args.reference, instance_lock=lock)
 
 
+MAIN_HELP = """\
+Serves a GitHub-like review page for the checkout in the current directory: the commits,
+files and diff of a range, with Claude to ask about lines. prv prints a URL with a token:
+open it in a browser. prv keeps its state in <git-dir>/prv/.
+
+commands, each with its own -h:
+  prv new_review PR     check out a pull request, or update its checkout, and serve it
+  prv explain           write the review notes from the shell
+  prv callpaths         write the call paths and the components diagram from the shell
+  prv goto PLACE        show a place in the open page (for a Claude session)
+  prv draft PLACE TEXT  add a pending GitHub comment (for a Claude session)
+  prv context           print prv's review state (for a Claude session, or for you)
+"""
+
+MAIN_EPILOG = """\
+`prv git` and `prv context --hook` are for the Claude sessions prv starts: read-only git,
+and the review session's hook.
+"""
+
 def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
     """auto_explain: (model, budget) to start a "prepare" explain job once serving (prv new_review).
     reference: new_review's reference clone, for Pull. instance_lock: new_review's, taken before it
@@ -7622,27 +7660,24 @@ def main(argv=None, auto_explain=None, reference=None, instance_lock=None):
         return draft_main(argv[1:])
     if argv[:1] == ["context"]:
         return context_main(argv[1:])
-    ap = argparse.ArgumentParser(description="Local GitHub-like review UI with Claude. "
-                                 "`prv explain -h` for review notes, `prv callpaths -h` for call paths, "
-                                 "`prv goto -h` and `prv draft -h` for a Claude session to drive the page, "
-                                 "`prv context -h` for prv's review state.")
-    ap.add_argument("range", nargs="?", help="BASE or BASE..HEAD (default: closest fork point on master, main or branch-* of any remote)")
-    ap.add_argument("--host", default="0.0.0.0",
-                    help="address to listen on (default: all interfaces; 127.0.0.1 = this machine only)")
-    ap.add_argument("--port", type=int, default=None,
-                    help="port to listen on (default: a fixed port per repository, random if busy)")
-    ap.add_argument("--open", action="store_true", help="open a browser on this machine")
+    ap = argparse.ArgumentParser(prog="prv", description=MAIN_HELP, epilog=MAIN_EPILOG,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("range", nargs="?", help="BASE or BASE..HEAD, HEAD by default; the diff starts at their "
+                    "merge-base (default BASE: the closest fork point on master, main or branch-* of any remote, "
+                    "or on local master or main)")
+    ap.add_argument("--host", default="0.0.0.0", help=HOST_HELP)
+    ap.add_argument("--port", type=int, default=None, help=PORT_HELP)
+    ap.add_argument("--open", action="store_true", help=OPEN_HELP)
     ap.add_argument("--claude", default=shutil.which("claude") or "claude", help="claude CLI path")
     ap.add_argument("--fetch", action="store_true", help="git fetch upstream (or origin) before picking the base")
     ap.add_argument("--pr", type=int, help="the GitHub PR number (default: found from the branch)")
-    ap.add_argument("--no-github", action="store_true", help="do not read the PR and its comments with gh")
+    ap.add_argument("--no-github", action="store_true",
+                    help="do not use gh: no PR details or GitHub comments, and no Pull or Push")
     ap.add_argument("--allow-push", action="store_true",
                     help="show Push for your own open PR: anyone with the URL can then push to its branch")
     ap.add_argument("--jira-url", default=JIRA_URL, help="prefix for Jira links (default: %(default)s)")
     ap.add_argument("--replace", action="store_true", help=REPLACE_HELP)
-    ap.add_argument("--with-ai-console", action="store_true",
-                    help="a side panel with the Claude Code session of this checkout, attached through tmux; prv then "
-                         "serves https with a self-signed certificate. Anyone with the URL gets a shell")
+    ap.add_argument("--with-ai-console", action="store_true", help=CONSOLE_HELP)
     args = ap.parse_args(argv)
     if args.with_ai_console and not shutil.which("tmux"):
         print("prv: --with-ai-console needs tmux", file=sys.stderr)

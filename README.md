@@ -204,6 +204,7 @@ can open it from another machine by IP; the token is the only guard. Below the m
 route's address) it prints the same URL with the hostname and with the address of each other
 interface that is up and has a link, such as a second network or a VPN (Linux). Use
 `--host 127.0.0.1` to keep it local. The port is fixed per repository, so browser settings stick.
+`prv -h` lists every option and command, and `prv <command> -h` the options of a command.
 
 To review someone's PR from a folder that holds your checkouts:
 
@@ -377,10 +378,10 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   I asked still open?" without pasting threads.
 
   prv adds the digest with Claude Code `UserPromptSubmit` and `SessionStart` hooks given to that session
-  alone (`--settings`), and keeps what each session was told in `.git/prv/digests.json`. One digest is at
-  most 9,000 characters; items that do not fit come with the next messages. Each text is cut at 600
-  characters; `prv context --full` prints it whole. With no prv running, messages go through without a
-  digest.
+  alone (`--settings`), which run `prv context --hook`. It keeps what each session was told in
+  `.git/prv/digests.json`. One digest is at most 9,000 characters; items that do not fit come with the
+  next messages. Each text is cut at 600 characters; `prv context --full` prints it whole. With no prv
+  running, messages go through without a digest.
 - **Ask in the console:** while the panel shows the review session, **Ask** in a line's box sends the
   question to that claude as `place: question` (`calc.py:9-10: why sum?`), and the answer also shows in
   the thread on the page. The question tells claude that the page already shows those lines, so claude
