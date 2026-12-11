@@ -4,6 +4,9 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-11
 
+- Thread answers, explanations, the AI review and call paths run with your hooks turned off. A
+  plugin hook that may start a Claude session of its own when a run ends does not run for them. The AI
+  console keeps your hooks.
 - GitHub comments: **Preview** in a GitHub comment, a reply, an edit and the review summary renders the
   Markdown close to how GitHub shows it. Comment and question boxes grow with their text. GitHub comments
   and pending ones show a single newline as a line break, as GitHub does.
