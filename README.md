@@ -469,6 +469,14 @@ through `prv.py git`, a wrapper that refuses options that write files or run pro
 `--setting-sources user`, so a reviewed branch's `.claude/settings.json` cannot change Claude's
 permissions. "Allow edits" in the question box lets Claude edit files (never commit).
 
+Subagents (the Agent, Task and Workflow tools) are denied, since `--allowedTools` alone does not stop
+them. prv runs explanations, line notes and call paths with `FORCE_PROMPT_CACHING_5M=1`: each run's turns
+follow each other within seconds, so the cheaper 5-minute cache is enough. Questions keep the 1-hour
+cache for their follow-ups, and the AI review keeps it because one answer can take over 5 minutes.
+`CLAUDE_CODE_PROMPT_CACHE_TTL`, `ENABLE_PROMPT_CACHING_1H`, `ENABLE_PROMPT_CACHING_1H_BEDROCK` or
+`FORCE_PROMPT_CACHING_5M` in prv's environment wins; `promptCacheTtl` in settings.json does not. The AI
+console's claude is interactive and gets neither the tool denial nor the 5-minute cache.
+
 A question about a commit, "All changes" or "Changes since" runs Claude in a worktree of that commit
 (the view's head), under `<git-dir>/prv/wt/`. Grep and Read then see the files as the commit has them,
 so a file renamed by a later commit keeps its old name. A **Whole PR** question about a commit reads

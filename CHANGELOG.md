@@ -4,6 +4,10 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-13
 
+- Lower cost: prv's `claude -p` runs can no longer start subagents; `--allowedTools` did not stop
+  them. Explanations, line notes and call paths write the 5-minute prompt cache instead of the
+  1-hour one. Questions and the AI review keep the 1-hour cache, and a cache TTL set in prv's
+  environment wins.
 - A Push, Pull, posted review or reply during a running GitHub read makes prv read GitHub once more
   when that read ends. Before, prv dropped the second read, and the PR status could show the old
   head's checks as current.

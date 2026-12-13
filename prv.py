@@ -55,7 +55,13 @@ MODELS = ["sonnet", "opus", "claude-fable-5-1", "haiku"]
 # files or run programs (git log --output, git grep --open-files-in-pager).
 GIT_CMD = f"{shlex.quote(os.path.realpath(__file__))} git"
 READ_TOOLS = ["Read", "Grep", "Glob", f"Bash({GIT_CMD}:*)"]
-DENIED_TOOLS = ["Bash(git:*)"]
+# Bash(git:*): git runs only through GIT_CMD. Agent, Task (Agent's older name) and Workflow start subagents,
+# which --allowedTools with --permission-mode dontAsk does not stop.
+DENIED_TOOLS = ["Bash(git:*)", "Agent", "Task", "Workflow"]
+# Environment variables that set the prompt cache TTL. When the user set one, prv does not set
+# FORCE_PROMPT_CACHING_5M. promptCacheTtl in settings.json is not checked.
+USER_CACHE_TTL_VARS = ("FORCE_PROMPT_CACHING_5M", "CLAUDE_CODE_PROMPT_CACHE_TTL", "ENABLE_PROMPT_CACHING_1H",
+                       "ENABLE_PROMPT_CACHING_1H_BEDROCK")
 GIT_RO_SUBCMDS = {"log", "show", "diff", "blame", "grep", "status", "rev-parse", "ls-files",
                   "ls-tree", "cat-file", "merge-base", "shortlog", "describe", "name-rev", "range-diff"}
 GIT_RO_DENY_LONG = ("output", "output-directory", "open-files-in-pager", "ext-diff")
@@ -2137,6 +2143,9 @@ class Explainer:
     most one background job that generates them."""
 
     SCRATCH = ""  # the tag of this job slot's worktrees, as for Snapshots.scratch()
+    # An explanation run's turns follow each other within seconds, so the cheaper 5-minute cache is enough;
+    # Runner's questions keep the 1-hour cache for follow-ups.
+    CACHE_5M = True
 
     def __init__(self, repo, claude):
         self.repo = repo
@@ -2431,9 +2440,12 @@ class Explainer:
         err_thread = threading.Thread(target=lambda: read_stderr(proc.stderr), daemon=True)
         try:
             # UTF-8 whatever the locale, as in Runner._run_proc, and its claude_env() for a cwd outside root.
+            env = {**os.environ, **claude_env(self.repo.root)}
+            if name == "claude" and self.CACHE_5M and not any(var in os.environ for var in USER_CACHE_TTL_VARS):
+                env["FORCE_PROMPT_CACHING_5M"] = "1"  # a TTL the user set wins
             proc = subprocess.Popen(cmd, cwd=cwd or self.repo.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                                    start_new_session=True, env={**os.environ, **claude_env(self.repo.root)})
+                                    start_new_session=True, env=env)
         except OSError as e:
             raise ExplainError(f"cannot start {name}: {e}")
         # Everything after Popen sits in the try: a signal raised before it would orphan the process.
@@ -2865,6 +2877,8 @@ class Reviewer(Explainer):
     explanations are written."""
 
     SCRATCH = "-review"
+    # One answer of a long review often takes over 5 minutes, so a 5-minute cache would expire between turns.
+    CACHE_5M = False
 
     def __init__(self, repo, claude, source, qodo=None, explainer=None):
         super().__init__(repo, claude)

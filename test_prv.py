@@ -181,7 +181,9 @@ class GitWrapperTest(unittest.TestCase):
         allowed = cmd[cmd.index("--allowedTools") + 1:]
         self.assertFalse([t for t in allowed if t.startswith("Bash(git")])
         self.assertIn(f"Bash({prv.GIT_CMD}:*)", allowed)
-        self.assertEqual(cmd[cmd.index("--disallowedTools") + 1], "Bash(git:*)")
+        denied = cmd[cmd.index("--disallowedTools") + 1:cmd.index("--allowedTools")]
+        # git only through GIT_CMD; Agent, Task and Workflow start subagents.
+        self.assertEqual(denied, ["Bash(git:*)", "Agent", "Task", "Workflow"])
         # The reviewed branch's .claude/settings.json must not add allow rules or hooks.
         self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
 
@@ -425,7 +427,7 @@ prompt = sys.stdin.read()
 log = os.environ["FAKE_LOG"]
 with open(log, "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "prompt": prompt, "cwd": os.getcwd(),
-                         "files": sorted(os.listdir())}) + "\n")
+                         "files": sorted(os.listdir()), "cache_5m": os.environ.get("FORCE_PROMPT_CACHING_5M")}) + "\n")
 sid = os.environ.get("FAKE_SID") or "SESS"
 def out(o): print(json.dumps(o), flush=True)
 if "--json-schema" in sys.argv:
@@ -7391,6 +7393,22 @@ class ServerTest(unittest.TestCase):
         open(os.path.join(wt, "marker"), "w").close()
         self.assertEqual(snaps.ensure(sha), wt)
         self.assertTrue(os.path.exists(os.path.join(wt, "marker")), "checked out again")
+
+    def test_one_shot_jobs_write_the_5_minute_cache_questions_and_ai_review_do_not_and_a_user_ttl_wins(self):
+        # A question's follow-ups can come after 5 minutes; an explanation reads its cache only within its run.
+        environ = {key: value for key, value in os.environ.items() if key not in prv.USER_CACHE_TTL_VARS}
+        with mock.patch.dict(os.environ, environ, clear=True):
+            self.req("/api/ask", {"question": "q", "model": "haiku", "anchor": {"view": "all"}})
+            self.explainer.generate("haiku", None)
+            for user_ttl in ({"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"}, {"ENABLE_PROMPT_CACHING_1H": "1"}):
+                with mock.patch.dict(os.environ, user_ttl):
+                    self.explainer.generate("haiku", None)
+            # One answer of a long AI review can take over 5 minutes, so it keeps the 1-hour cache.
+            self.reviewers["claude"]._claude_review("haiku", lambda name, detail: None)
+        runs = ["question", "explanation", "user TTL", "user 1-hour cache", "AI review"]
+        self.assertEqual(dict(zip(runs, [call["cache_5m"] for call in self.fake_calls()])),
+                         {"question": None, "explanation": "1", "user TTL": None, "user 1-hour cache": None,
+                          "AI review": None})
 
     def test_explain_reads_each_commit_in_its_worktree(self):
         # The line notes of a commit read its files: a later rename leaves the old name in its worktree.
