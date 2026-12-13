@@ -803,6 +803,48 @@ class GitHubTest(unittest.TestCase):
         gh.fetch()
         return gh
 
+    def scripted_fetches(self, *steps):
+        """A GitHub object whose fetches run steps in turn: each gets the object and returns its data or raises."""
+        gh, calls = prv.GitHub(self.repo, self.gh), []
+        def scripted():
+            step = steps[len(calls)]
+            calls.append(step)
+            return step(gh)
+        gh._fetch = scripted
+        return gh, calls
+
+    def test_starts_during_a_fetch_cause_one_more_read_that_retries_the_pins(self):
+        # Read GitHub again, pressed three times while the first read runs, causes one more read, which retries
+        # the pins.
+        def first(gh):
+            gh._pin_failed["abc"] = "not fetched"
+            for _ in range(3):
+                gh.start(retry=True)
+            return {"read": 1}
+        gh, calls = self.scripted_fetches(first, lambda gh: {"read": 2, "pins": dict(gh._pin_failed)})
+        gh.start()
+        for _ in range(100):
+            if not gh.for_view("all").get("fetching"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((gh.data["read"], gh.data["pins"]), (2, {}))  # Read GitHub again retries the pins
+        self.assertFalse(gh.fetching)
+
+    def test_a_fetch_without_a_start_during_it_reads_once(self):
+        gh, calls = self.scripted_fetches(lambda gh: {"read": 1})
+        gh.fetch()
+        self.assertEqual((len(calls), gh.data, gh.fetching), (1, {"read": 1}, False))
+
+    def test_a_fetch_that_raises_ends_the_claim_even_with_a_read_asked_for(self):
+        def broken(gh):
+            gh.start()
+            raise RuntimeError("bug")
+        gh, calls = self.scripted_fetches(broken)
+        with self.assertRaises(RuntimeError):
+            gh.fetch()
+        self.assertEqual((len(calls), gh.fetching, gh.fetch_again), (1, False, False))  # a later start can fetch
+
     def test_jira_keys(self):
         self.assertEqual(prv.jira_keys("bugfix/SCYLLADB-6003_compression", anywhere=True), ["SCYLLADB-6003"])
         text = "Fixes: SCYLLADB-1, CUSTOMER-2\nUTF-8 and FOO-3 in prose\nsee https://x.atlassian.net/browse/BAR-4"

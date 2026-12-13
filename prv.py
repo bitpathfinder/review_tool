@@ -5798,6 +5798,9 @@ class GitHub:
         self.path = os.path.join(repo.git_dir, "prv", "github.json")
         self.lock = threading.Lock()
         self.fetching = False
+        # A start() or fetch() during a fetch: the running fetch may have read GitHub before the caller's push or
+        # reply, so the fetch thread reads once more when it ends. fetch_again_retry: one was Read GitHub again.
+        self.fetch_again = self.fetch_again_retry = False
         self.fresh = False  # data read by this run, not the cache of an earlier one
         # (pr, Jira keys) as this run last read them, kept before the slow comment reads. github.json may hold
         # another branch's PR.
@@ -6171,29 +6174,43 @@ class GitHub:
         prs = self._api(f"repos/{owner}/{name}/commits/{head}/pulls")
         return prs[0]["number"] if prs else None
 
-    def _claim(self):
+    def _claim_or_queue(self, retry=False):
+        """True when this caller now holds the fetch; otherwise the running fetch reads once more when it ends.
+        retry: the fetch first forgets the review commits that failed to fetch (Read GitHub again)."""
         with self.lock:
             if self.fetching:
+                self.fetch_again = True
+                self.fetch_again_retry |= retry
                 return False
             self.fetching = True
+            if retry:
+                self._pin_failed.clear()  # safe: only the claim holder fetches, and this caller holds the claim
             return True
 
     def fetch(self):
-        """Read the PR again; one fetch at a time."""
-        if self._claim():
+        """Read the PR in this thread. During a running fetch, returns at once and that fetch reads once more."""
+        if self._claim_or_queue():
             self._fetch_claimed()
 
     def _fetch_claimed(self):
-        out = None
-        try:
-            out = self._fetch()
-        finally:
-            # One step: a poll between two would see fetching=False with the old data and stop polling.
-            with self.lock:
-                if out is not None:
-                    self.data, self.fresh = out, True
-                self.fetching = False
-            self.pr_read.set()
+        again = True
+        while again:
+            out = None
+            try:
+                out = self._fetch()
+            finally:
+                # One locked step. Split into two, a poll between them could see fetching=False with the old data
+                # and stop polling, and a start() could set fetch_again after this thread checked it.
+                with self.lock:
+                    if out is not None:
+                        self.data, self.fresh = out, True
+                    # _fetch() raised: the exception leaves the loop, so end the claim and drop the queued read.
+                    again = self.fetch_again and out is not None
+                    if again and self.fetch_again_retry:
+                        self._pin_failed.clear()  # safe: only the claim holder fetches, and this thread holds the claim
+                    self.fetch_again = self.fetch_again_retry = False
+                    self.fetching = again
+                self.pr_read.set()
 
     def _fetch(self):
         repo = self.repo
@@ -6279,11 +6296,10 @@ class GitHub:
         return out
 
     def start(self, retry=False):
-        """retry: fetch again the review commits that failed to fetch earlier in this run (Read GitHub again)."""
+        """retry: fetch again the review commits that failed to fetch earlier in this run (Read GitHub again).
+        During a running fetch, that fetch reads once more when it ends, retrying them too when asked."""
         # Claimed before returning, so the page's next /api/github already says fetching and polls.
-        if self._claim():
-            if retry:
-                self._pin_failed.clear()  # no fetch thread reads it while the claim is held
+        if self._claim_or_queue(retry):
             threading.Thread(target=self._fetch_claimed, daemon=True).start()
 
     def review_context(self):

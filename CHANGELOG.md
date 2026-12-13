@@ -2,6 +2,12 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-13
+
+- A Push, Pull, posted review or reply during a running GitHub read makes prv read GitHub once more
+  when that read ends. Before, prv dropped the second read, and the PR status could show the old
+  head's checks as current.
+
 ## 2026-12-11
 
 - **PR status** in a new ☰ menu: the checks of the PR's head on GitHub (failed ones first, with links

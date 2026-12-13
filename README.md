@@ -299,10 +299,12 @@ refused until you delete the comment or write it again.
 GitHub, which may be newer than your checkout. When GitHub refuses one source, such as check runs for a
 token without `checks:read`, the card says so; the other source's checks stay. The card shows what prv read
 last, with its time ("saved by an earlier run" until this run reads GitHub). prv reads GitHub on start,
-after Push and Pull, and after it posts a review or a reply, never on a timer; press **Read GitHub again**
-in the card to see new checks. Bot reports show the last comment of each bot, newest update first, the first
-one open. A bot is a GitHub App account or a login ending in "bot", such as `scylladbbot`. A PR's issue
-comment carries no commit, so a report can be about an earlier push; the card says so.
+after Push and Pull, and after it posts a review or a reply, never on a timer; a Push, Pull, posted review
+or reply during a read makes prv read once more when that read ends. GitHub can still report the old head
+just after a push; the card names the head it read. Press **Read GitHub again** in the card to see new
+checks. Bot reports show the last comment of each bot, newest update first, the first one open. A bot is a
+GitHub App account or a login ending in "bot", such as `scylladbbot`. A PR's issue comment carries no
+commit, so a report can be about an earlier push; the card says so.
 
 ## Claude sessions
 
