@@ -186,6 +186,7 @@ class GitWrapperTest(unittest.TestCase):
         self.assertEqual(denied, ["Bash(git:*)", "Agent", "Task", "Workflow"])
         # The reviewed branch's .claude/settings.json must not add allow rules or hooks.
         self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
+        self.assertEqual(json.loads(cmd[cmd.index("--settings") + 1]), {"disableAllHooks": True})
 
     def test_wrapper_runs_git_and_refuses(self):
         with tempfile.TemporaryDirectory() as d:
@@ -8984,6 +8985,7 @@ class ServerTest(unittest.TestCase):
         argv = call["argv"]
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "user")
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]), {"disableAllHooks": True})
         self.assertEqual(argv[argv.index("--model") + 1], "haiku")
         self.assertNotIn("--max-budget-usd", argv)  # the page sets no cap
         self.assertNotIn("Edit", argv)
