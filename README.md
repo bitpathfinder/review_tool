@@ -296,15 +296,24 @@ prv cannot move a comment, the comment keeps its old lines and the Review card s
 refused until you delete the comment or write it again.
 
 **PR status** in the ☰ menu reads every page of commit statuses and check runs for the PR's head commit on
-GitHub, which may be newer than your checkout. When GitHub refuses one source, such as check runs for a
-token without `checks:read`, the card says so; the other source's checks stay. The card shows what prv read
-last, with its time ("saved by an earlier run" until this run reads GitHub). prv reads GitHub on start,
-after Push and Pull, and after it posts a review or a reply, never on a timer; a Push, Pull, posted review
-or reply during a read makes prv read once more when that read ends. GitHub can still report the old head
-just after a push; the card names the head it read. Press **Read GitHub again** in the card to see new
-checks. Bot reports show the last comment of each bot, newest update first, the first one open. A bot is a
-GitHub App account or a login ending in "bot", such as `scylladbbot`. A PR's issue comment carries no
-commit, so a report can be about an earlier push; the card says so.
+GitHub, which may be newer than your checkout. When one source cannot be read, the card says so and the
+other source's checks stay. A source the token may not read, such as check runs without `checks:read`, shows
+as a plain note and does not turn the ☰ amber. After one gh call of a read times out (60 seconds), the read
+skips its later optional calls: the checks and the resolved state of threads. It still reads the PR, its
+comments and reviews, and still makes the calls that find your last review, but does not repeat a login or
+compare call that timed out in the same read; a timeout in the PR, comments or reviews ends the read with an
+error. On a hung network a read then ends in about 2 minutes.
+
+The card shows what prv read last, with its time ("saved by an earlier run" until this run reads GitHub).
+prv reads GitHub on start, after Push and Pull, and after it posts a review or a reply. A Push, Pull, posted
+review or reply during a read makes prv read once more when that read ends. GitHub can lag just after a
+push. While it still reports the head from before the push, the card says so, and prv reads again by itself
+5 seconds later and, if GitHub still lags, 20 seconds after that. Otherwise prv never reads GitHub on a
+timer. Past 5 minutes the old head counts as GitHub's answer, as when the branch was force-pushed back to
+it. Press **Read GitHub again** in the card to see new checks. Bot reports show the last comment of each
+bot, newest update first, the first one open. A bot is a GitHub App account or a login ending in "bot", such
+as `scylladbbot`. A PR's issue comment carries no commit, so a report can be about an earlier push; the card
+says so.
 
 ## Claude sessions
 

@@ -42,6 +42,7 @@ import tempfile
 import termios
 import threading
 import time
+import traceback
 import uuid
 import urllib.error
 import urllib.parse
@@ -5387,14 +5388,34 @@ def gh_remote(root, name):
     return (m[1], m[2]) if m else None
 
 
+GH_CALL_TIMEOUT = 60  # seconds for one gh call
+LAG_REREAD_DELAYS = (5, 20)  # seconds after a read that found GitHub still reporting the head before prv's push
+PUSH_LAG_LIMIT = 300  # seconds after a push during which the head before it counts as GitHub lagging
+
+
+class GhReadTimeout(OSError):
+    """A gh read (REST GET or GraphQL query) got no answer in GH_CALL_TIMEOUT, or was skipped because an earlier gh
+    call of the same read timed out. Unlike GhTimeout, GitHub changed nothing."""
+
+
+def log_trace(trace):
+    """Writes trace to stderr, ignoring a closed or missing stderr (None when prv started without file descriptor 2):
+    the card shows the error already."""
+    try:
+        sys.stderr.write(trace)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def gh_api(gh, path, cwd, paginate=False, jq_items=".[]"):
     """A GitHub REST call through `gh api`. paginate: read every page; jq_items is the jq path that picks one page's
-    items, such as .check_runs[] when the reply is an object. Raises OSError."""
+    items, such as .check_runs[] when the reply is an object. Raises OSError, or GhReadTimeout (an OSError) when gh
+    does not answer in GH_CALL_TIMEOUT."""
     cmd = [gh, "api", path] + (["--paginate", "--jq", jq_items] if paginate else [])
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=60)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=GH_CALL_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise OSError(f"gh api {path}: timed out")
+        raise GhReadTimeout(f"gh api {path}: timed out")
     if r.returncode != 0:
         raise OSError(f"gh api {path}: {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
     text = r.stdout.decode("utf-8", "replace")
@@ -5416,9 +5437,9 @@ def gh_resolved(gh, cwd, owner, name, n):
            "-f", f"name={name}", "-F", f"n={int(n)}", "--jq",
            ".data.repository.pullRequest.reviewThreads.nodes[] | {id: .comments.nodes[0].fullDatabaseId, resolved: .isResolved}"]
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=60)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=GH_CALL_TIMEOUT)
     except subprocess.TimeoutExpired:
-        raise OSError("gh api graphql: timed out")
+        raise GhReadTimeout("gh api graphql: timed out")
     if r.returncode != 0:
         raise OSError(f"gh api graphql: {r.stderr.decode('utf-8', 'replace').strip()[-500:]}")
     out = {}
@@ -5434,7 +5455,7 @@ def gh_resolved(gh, cwd, owner, name, n):
 
 
 class GhTimeout(OSError):
-    """gh api gave no answer in time: GitHub may have taken the request."""
+    """A gh POST gave no answer in GH_CALL_TIMEOUT: GitHub may have taken the request. Reads raise GhReadTimeout."""
 
 
 def gh_post(gh, path, cwd, data):
@@ -5442,7 +5463,7 @@ def gh_post(gh, path, cwd, data):
     timeout leaves it unknown whether GitHub took the request, and the error says so."""
     try:
         r = subprocess.run([gh, "api", "-X", "POST", path, "--input", "-"], cwd=cwd, capture_output=True,
-                           input=json.dumps(data).encode(), timeout=60)
+                           input=json.dumps(data).encode(), timeout=GH_CALL_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise GhTimeout(f"gh api {path}: timed out; GitHub may have taken it, so check the PR before trying again")
     if r.returncode != 0:
@@ -5459,28 +5480,40 @@ CHECK_STATES = {"success": "success", "failure": "failure", "error": "failure", 
                 "cancelled": "failure", "action_required": "failure", "startup_failure": "failure",
                 "stale": "failure", "neutral": "neutral", "skipped": "skipped", "pending": "pending"}
 CHECK_ORDER = ("failure", "pending", "success", "neutral", "skipped")  # gh_checks() order; lists every CHECK_STATES value
+# Only the fields gh_checks() reads: a check run carries its whole output text, up to 65 KB each.
+STATUS_ITEMS = ".statuses[] | {context, state, description, target_url}"
+CHECK_RUN_ITEMS = ".check_runs[] | {name, status, conclusion, html_url, output: {title: .output.title}}"
 
 
 def gh_checks(api, owner, name, sha):
-    """The commit statuses and check runs of sha, all pages: ([{name, state, description, url}], failed ones first;
-    error). error is "" when both sources were read; otherwise it names each failed source, and the other source's
-    checks stay."""
+    """The commit statuses and check runs of sha, all pages: (checks, error, denied). checks: [{name, state,
+    description, url}], failed first. error names each source whose read failed, and denied names each source the
+    token may not read; each is "" when there is none. When one source is not read, the other source's checks stay."""
+    checks, errors, denied = [], [], []
+
     def https(url):
         return url if isinstance(url, str) and url.startswith("https://") else ""
-    checks, errors = [], []
+
+    def note_unread(source, e):
+        # GitHub's answers to a token without the permission, or one not authorized for the org's SAML: a setting,
+        # not a failed read, so the ☰ is not amber.
+        if any(answer in str(e) for answer in ("Resource not accessible", "Resource protected by organization SAML")):
+            denied.append(source)
+        else:
+            errors.append(f"{source}: {e}")
     # An unknown status state counts as pending, an unknown run conclusion as neutral.
     commit = f"repos/{owner}/{name}/commits/{sha}"
     try:
-        for status in api(f"{commit}/status?per_page=100", True, ".statuses[]"):
+        for status in api(f"{commit}/status?per_page=100", True, STATUS_ITEMS):
             if isinstance(status, dict):
                 checks.append({"name": _str(status.get("context")),
                                "state": CHECK_STATES.get(_str(status.get("state")), "pending"),
                                "description": _str(status.get("description"))[:300],
                                "url": https(status.get("target_url"))})
     except (OSError, ValueError) as e:
-        errors.append(f"statuses: {e}")
+        note_unread("statuses", e)
     try:
-        for run in api(f"{commit}/check-runs?per_page=100", True, ".check_runs[]"):
+        for run in api(f"{commit}/check-runs?per_page=100", True, CHECK_RUN_ITEMS):
             if isinstance(run, dict):
                 done = run.get("status") == "completed"
                 output = run.get("output") if isinstance(run.get("output"), dict) else {}
@@ -5488,8 +5521,9 @@ def gh_checks(api, owner, name, sha):
                                "state": CHECK_STATES.get(_str(run.get("conclusion")), "neutral") if done else "pending",
                                "description": _str(output.get("title"))[:300], "url": https(run.get("html_url"))})
     except (OSError, ValueError) as e:
-        errors.append(f"check runs: {e}")
-    return sorted(checks, key=lambda check: (CHECK_ORDER.index(check["state"]), check["name"])), "; ".join(errors)
+        note_unread("check runs", e)
+    checks.sort(key=lambda check: (CHECK_ORDER.index(check["state"]), check["name"]))
+    return checks, "; ".join(errors), " and ".join(denied)
 
 
 def gh_is_bot(user):
@@ -5614,6 +5648,7 @@ def check_gh_data(d):
           and all(strs(check, ("name", "state", "description", "url")) and check["state"] in CHECK_STATES.values()
                   and linkable(check["url"]) for check in d.get("checks", []))
           and isinstance(d.get("checks_error"), (str, type(None)))
+          and isinstance(d.get("checks_denied"), (str, type(None)))
           and (review is None or (strs(review, ("commit", "submitted", "state"))
                                   and re.fullmatch(r"[0-9a-f]{40}", review["commit"])
                                   and isinstance(review.get("error", ""), str))))
@@ -5815,6 +5850,20 @@ class GitHub:
         # A start() or fetch() during a fetch: the running fetch may have read GitHub before the caller's push or
         # reply, so the fetch thread reads once more when it ends. fetch_again_retry: one was Read GitHub again.
         self.fetch_again = self.fetch_again_retry = False
+        # push_heads: (head before, head after) of prv's last push; cleared by a pull, or by a read after the push that
+        # reports another head or ends PUSH_LAG_LIMIT after it. unreported_head: the pushed head while GitHub reports
+        # the old.
+        self.push_heads = self.unreported_head = None
+        # lag_rereads: automatic rereads run since the push (Read GitHub again uses none). reread_pending: a reread
+        # is scheduled.
+        self.pushed_at, self.lag_rereads, self.reread_pending = 0.0, 0, False
+        # Counts the reads that ended, the starts that failed, and pushes and pulls. A scheduled reread runs only while
+        # none of these came after the read that scheduled it and no read runs; a running or later read decides anew.
+        self.reads_ended = 0
+        # On the fetch thread during a read, .timed_out exists, True after one of the read's gh calls timed out;
+        # .login_timed_out and .compare_timed_out after a login or compare call did. Other threads' gh calls never
+        # see them, so are never cut short.
+        self._read_state = threading.local()
         self.fresh = False  # data read by this run, not the cache of an earlier one
         # (pr, Jira keys) as this run last read them, kept before the slow comment reads. github.json may hold
         # another branch's PR.
@@ -6160,13 +6209,32 @@ class GitHub:
             except OSError as e:  # posted already: a stale draft file would post it again on the next submit
                 print(f"prv: cannot save {self.dpath}: {e}; delete the posted drafts by hand", file=sys.stderr)
 
-    def _api(self, path, paginate=False, jq_items=".[]"):
-        return gh_api(self.gh, path, self.repo.root, paginate, jq_items)
+    def _api(self, path, paginate=False, jq_items=".[]", optional=False):
+        return self._gh_call(lambda: gh_api(self.gh, path, self.repo.root, paginate, jq_items), optional)
+
+    def _gh_call(self, call, optional=False):
+        """Runs call(), one gh command. optional=True: once an earlier gh call of this read timed out on the fetch
+        thread, raises GhReadTimeout at once instead of waiting GH_CALL_TIMEOUT. Required calls always run."""
+        if optional and getattr(self._read_state, "timed_out", False):
+            raise GhReadTimeout("not read: an earlier gh call of this GitHub read timed out")
+        try:
+            return call()
+        except GhReadTimeout:
+            if hasattr(self._read_state, "timed_out"):  # only on the fetch thread, during a read
+                self._read_state.timed_out = True
+            raise
 
     def read_login(self):
         """The gh user's login, read once. Raises OSError, ValueError or AttributeError."""
         if not self.login:
-            self.login = str(self._api("user").get("login") or "") or None
+            if getattr(self._read_state, "login_timed_out", False):  # a second wait would end the same way
+                raise GhReadTimeout("not read: the login call of this GitHub read timed out")
+            try:
+                self.login = str(self._api("user").get("login") or "") or None
+            except GhReadTimeout:
+                if hasattr(self._read_state, "timed_out"):  # only on the fetch thread, during a read
+                    self._read_state.login_timed_out = True
+                raise
         return self.login
 
     def _find_pr(self, owner, name):
@@ -6209,22 +6277,114 @@ class GitHub:
     def _fetch_claimed(self):
         again = True
         while again:
-            out = None
+            out, error, trace = None, None, ""
+            # A push after this point can land after the read asked GitHub, so only a read that started after the
+            # push tells whether GitHub lags.
+            with self.lock:
+                heads_at_start = self.push_heads
+            self._read_state.timed_out = False
             try:
                 out = self._fetch()
+            # A bug in prv: the card shows the error with the last read, and a queued read still runs.
+            except Exception as e:
+                error, trace = f"prv failed reading GitHub: {e!r}", traceback.format_exc()
             finally:
-                # One locked step. Split into two, a poll between them could see fetching=False with the old data
-                # and stop polling, and a start() could set fetch_again after this thread checked it.
-                with self.lock:
-                    if out is not None:
-                        self.data, self.fresh = out, True
-                    # _fetch() raised: the exception leaves the loop, so end the claim and drop the queued read.
-                    again = self.fetch_again and out is not None
-                    if again and self.fetch_again_retry:
-                        self._pin_failed.clear()  # safe: only the claim holder fetches, and this thread holds the claim
-                    self.fetch_again = self.fetch_again_retry = False
-                    self.fetching = again
-                self.pr_read.set()
+                vars(self._read_state).clear()
+            again, reread_delay, read_number = self._end_read(out, error, heads_at_start)
+            self.pr_read.set()
+            if trace:  # after _end_read(): the card shows the error without waiting for stderr
+                log_trace(trace)
+            if reread_delay is not None:
+                self._schedule_reread(reread_delay, read_number)
+
+    def _end_read(self, out, error, heads_at_start):
+        """Stores out, the read's result, or error when out is None. Returns (again, reread_delay, read_number):
+        whether a queued read runs now, the seconds until a reread or None, and self.reads_ended after this read."""
+        # One locked step. With two steps, a poll between them could see fetching=False with the old data and
+        # stop polling, and a start() could set fetch_again after this thread checked it.
+        with self.lock:
+            lagging, reread_delay = False, None
+            if out is None:
+                self.data = {**self.data, "error": error}
+            else:
+                self.data, self.fresh = out, True
+                lagging = self._track_unreported_head(out.get("pr"), heads_at_start)
+            again = self.fetch_again
+            # A queued read runs next and schedules its own reread if GitHub still lags.
+            if lagging and not again and self.lag_rereads < len(LAG_REREAD_DELAYS):
+                reread_delay = LAG_REREAD_DELAYS[self.lag_rereads]
+            self.reread_pending = reread_delay is not None
+            self.reads_ended += 1
+            if again and self.fetch_again_retry:
+                self._pin_failed.clear()  # safe: only the claim holder fetches, and this thread holds the claim
+            self.fetch_again = self.fetch_again_retry = False
+            self.fetching = again
+            return again, reread_delay, self.reads_ended
+
+    def _track_unreported_head(self, pr, heads_at_start):
+        """Under self.lock, after a read: unreported_head is set while GitHub reports the head before prv's push.
+        Returns whether GitHub lags. heads_at_start: self.push_heads when the read started; a read from before the
+        latest push changes nothing. `is`, not `==`: a later push makes a new tuple even for the same heads."""
+        if not (self.push_heads and self.push_heads is heads_at_start and isinstance(pr, dict)):
+            return False
+        # GitHub catches up in seconds. Past PUSH_LAG_LIMIT the old head is GitHub's answer, as when the branch was
+        # force-pushed back to it.
+        if pr.get("head") != self.push_heads[0] or self._push_too_old():
+            self.push_heads = self.unreported_head = None
+            return False
+        self.unreported_head = self.push_heads[1]
+        return True
+
+    def _push_too_old(self):
+        return time.monotonic() - self.pushed_at > PUSH_LAG_LIMIT
+
+    def _schedule_reread(self, delay, read_number):
+        """read_number: self.reads_ended after the read that asks for the reread."""
+        timer = threading.Timer(delay, self._lag_reread, (read_number,))
+        timer.daemon = True
+        try:
+            timer.start()
+        except Exception:  # RuntimeError or MemoryError: no thread or memory left; the card asks for Read GitHub again
+            self._end_reread(read_number)
+
+    def _lag_reread(self, read_number):
+        """Timer callback: starts a read unless a read runs now, or a read, push, pull or failed start ended after the
+        one that scheduled this reread."""
+        with self.lock:
+            # The running or later read decides reread_pending and any further reread. Queued behind a running read,
+            # this reread would read twice in a row and use up a reread for nothing.
+            if self.reads_ended != read_number or self.fetching:
+                return
+            self.lag_rereads += 1
+        if not self.start():  # claims the read first, so every poll sees fetching or reread_pending set
+            with self.lock:  # no thread left, so this reread read nothing; a push meanwhile may have reset the count
+                self.lag_rereads = max(0, self.lag_rereads - 1)
+        self._end_reread(read_number)
+
+    def _end_reread(self, read_number):
+        """Clears reread_pending, unless a read ended since read_number and decided it again."""
+        with self.lock:
+            if self.reads_ended == read_number:
+                self.reread_pending = False
+
+    def note_push(self, before, after):
+        """Records prv's push from head before to head after, so later reads can tell whether GitHub lags."""
+        with self.lock:
+            self.push_heads, self.unreported_head = (before, after), None
+            self.pushed_at, self.lag_rereads = time.monotonic(), 0
+            self._cancel_reread()
+
+    def _cancel_reread(self):
+        """Under self.lock, after a push or pull: a reread scheduled before it must not run, nor use up the rereads
+        of a later push."""
+        self.reads_ended += 1
+        self.reread_pending = False
+
+    def forget_push(self):
+        """After a pull: the checkout has GitHub's head, so there is no lag to report."""
+        with self.lock:
+            self.push_heads = self.unreported_head = None
+            self._cancel_reread()
 
     def _fetch(self):
         repo = self.repo
@@ -6260,9 +6420,12 @@ class GitHub:
                     self.read_pr = (out["pr"], list(dict.fromkeys(keys)))
                 self.pr_read.set()
                 # Read the checks before the comments, so a failed comment read keeps the checks.
-                out["checks"], checks_error = gh_checks(self._api, o, r, out["pr"]["head"])
+                optional_api = functools.partial(self._api, optional=True)
+                out["checks"], checks_error, checks_denied = gh_checks(optional_api, o, r, out["pr"]["head"])
                 if checks_error:  # the PR still shows, with the checks that could be read
                     out["checks_error"] = checks_error
+                if checks_denied:
+                    out["checks_denied"] = checks_denied
                 line_comments = self._api(f"repos/{o}/{r}/pulls/{n}/comments?per_page=100", paginate=True)
                 cs = [{"id": c["id"], "reply_to": c.get("in_reply_to_id"), "path": c.get("path") or "",
                        "side": c.get("side") or "RIGHT", "line": c.get("line"), "original_line": c.get("original_line"),
@@ -6275,7 +6438,7 @@ class GitHub:
                            if comment.get("in_reply_to_id") is None}
                 out["threads"] = gh_threads(cs)
                 try:
-                    resolved = gh_resolved(self.gh, repo.root, o, r, n)
+                    resolved = self._gh_call(lambda: gh_resolved(self.gh, repo.root, o, r, n), optional=True)
                     for t in out["threads"]:
                         t["resolved"] = resolved.get(t["id"], False)
                 except (OSError, ValueError) as e:  # the threads still show, all unresolved
@@ -6290,9 +6453,10 @@ class GitHub:
                           "kind": (v.get("state") or "").lower()}
                          for v in reviews if (v.get("body") or "").strip()]
                 out["pr"]["reviews"] = gh_review_states(reviews)
+                # Before the pick: an error from the pick that _fetch() catches ends the read with the comments kept.
+                out["conversation"] = sorted(conv, key=lambda entry: entry["created"])
                 out["my_review"] = self._pick_and_pin_my_review(reviews, started, out["pr"]["head"],
                                                    "upstream" if gh_remote(repo.root, "upstream") else "origin")
-                out["conversation"] = sorted(conv, key=lambda c: c["created"])
         except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, GitError) as e:
             out["error"] = str(e) or type(e).__name__  # AttributeError: a JSON reply that is not an object
         out["jira"] = list(dict.fromkeys(keys))
@@ -6311,10 +6475,26 @@ class GitHub:
 
     def start(self, retry=False):
         """retry: fetch again the review commits that failed to fetch earlier in this run (Read GitHub again).
-        During a running fetch, that fetch reads once more when it ends, retrying them too when asked."""
+        During a running fetch, that fetch reads once more when it ends, retrying them too when asked. Returns False
+        when no thread could start the read."""
         # Claimed before returning, so the page's next /api/github already says fetching and polls.
-        if self._claim_or_queue(retry):
+        if not self._claim_or_queue(retry):
+            return True
+        try:
             threading.Thread(target=self._fetch_claimed, daemon=True).start()
+            return True
+        except Exception as e:  # RuntimeError, or MemoryError when memory runs out
+            # No thread left. The caller's own work (push, pull, post) already succeeded, so the card shows the error
+            # instead of a raise. A read queued since the claim is dropped too: no thread can run it.
+            with self.lock:
+                self.data = {**self.data, "error": f"cannot start a GitHub read: {e}"}
+                self.fetching = self.fetch_again = self.fetch_again_retry = False
+                # Counts as a read that ended and decided: a pending reread must not run once the page stops polling,
+                # and one that fired during the claim left the decision to this read.
+                self.reread_pending, self.reads_ended = False, self.reads_ended + 1
+            self.pr_read.set()
+            log_trace(traceback.format_exc())
+            return False
 
     def review_context(self):
         """Ticket links and the PR description, for qodo."""
@@ -6361,31 +6541,38 @@ class GitHub:
 
     def for_view(self, view):
         with self.lock:
-            d, fetching, fresh = self.data, self.fetching, self.fresh
-        pr = d.get("pr")
-        out = {"fetching": fetching, "fetched": d.get("fetched"), "error": d.get("error"), "pr": pr,
-               "resolved_error": d.get("resolved_error"), "checks": d.get("checks") or [],
-               "checks_error": d.get("checks_error"), "fresh": fresh,
+            data, fetching, fresh, reread_pending = self.data, self.fetching, self.fresh, self.reread_pending
+            # Hidden past PUSH_LAG_LIMIT even with no read since: the old head is then GitHub's answer.
+            unreported_head = None if self._push_too_old() else self.unreported_head
+        pr = data.get("pr")
+        out = {"fetching": fetching, "fetched": data.get("fetched"), "error": data.get("error"), "pr": pr,
+               "resolved_error": data.get("resolved_error"), "checks": data.get("checks") or [],
+               "checks_error": data.get("checks_error"), "checks_denied": data.get("checks_denied"),
+               "fresh": fresh, "unreported_head": unreported_head, "reread_pending": reread_pending,
                "own": bool(self.login and pr and pr.get("user") == self.login),
-               "jira": [{"key": k, "url": self.jira_url + k} for k in d.get("jira") or [] if isinstance(k, str)],
-               "threads": [], "conversation": d.get("conversation") or [], "drafts": self.drafts_at_head()}
+               "jira": [{"key": key, "url": self.jira_url + key}
+                        for key in data.get("jira") or [] if isinstance(key, str)],
+               "threads": [], "conversation": data.get("conversation") or [], "drafts": self.drafts_at_head()}
         since, commit = view.startswith(SINCE), bool(SHA_RE.match(view))
-        if (view == "all" or since or commit) and d.get("threads"):
+        if (view == "all" or since or commit) and data.get("threads"):
             try:
                 files = self.repo.diff(view)["files"]
             except GitError:
                 if not since:
                     raise
                 files = []  # a typed sha with no history: the main pane shows why; the threads go to the list
-            out["threads"] = [{**t, "anchor": place_on_diff(t, files, since, near=commit and view)} for t in d["threads"]]
+            out["threads"] = [{**thread, "anchor": place_on_diff(thread, files, since, near=commit and view)}
+                              for thread in data["threads"]]
             if commit:  # most threads are on other commits' lines; the GitHub card lists them in "All changes"
                 out["threads"] = [t for t in out["threads"] if t["anchor"]]
         return out
 
     def _pick_and_pin_my_review(self, reviews, started, head, remote):
         """{"commit", "submitted", "state"} of the gh user's newest submitted review, or None; "error" says why its
-        commit is not pinned at LAST_REVIEW_REF. started: ids of the reviews that start a thread. A review of only replies
-        does not count: GitHub records the PR head at reply time as its commit, though the reviewer read nothing new."""
+        commit is not pinned at LAST_REVIEW_REF. When a compare times out and no review of the head decides the tip,
+        this run's last tip while no later review replaced it (_last_tip()). started: ids of the reviews that start
+        a thread. A review of only replies does not count: GitHub records the PR head at reply time as its commit,
+        though the reviewer read nothing new."""
         try:
             login = self.read_login() if reviews else None
         except (OSError, ValueError, AttributeError):
@@ -6398,27 +6585,56 @@ class GitHub:
                      or (posted.get("id") is not None and posted["id"] in started))]
         if not login or not mine:
             return None
-        last = None
+        last, unsure, candidates = None, False, set()
         for posted in sorted(mine, key=lambda posted: posted["submitted_at"]):  # ISO 8601 in UTC sorts as text
             # submit() posts the comments on older commits after the head's review: they must not move the tip back.
             # A review of the PR's head does, as when the author dropped the top commits.
-            if (last and posted["commit_id"] not in (last["commit_id"], head)
-                    and self._is_older(posted["commit_id"], last["commit_id"], remote)):
-                continue
-            last = posted
+            if posted["commit_id"] != head:
+                if unsure:
+                    candidates.add(posted["commit_id"])
+                    continue  # ordered against an unknown tip; only a review of the head moves it
+                try:
+                    if (last and posted["commit_id"] != last["commit_id"]
+                            and self._is_older(posted["commit_id"], last["commit_id"], remote)):
+                        continue
+                except GhReadTimeout:
+                    # A review of the head stays the tip: another commit of the PR is older. Otherwise the order is
+                    # unknown until a later review of the head, and the tip is last or a later review: each review
+                    # before last already lost to it or to a tip it replaced.
+                    unsure = last["commit_id"] != head
+                    candidates = {last["commit_id"], posted["commit_id"]}
+                    continue
+            last, unsure = posted, False
+        if unsure:
+            return self._last_tip(candidates)
         review = {"commit": last["commit_id"], "submitted": last["submitted_at"], "state": str(last.get("state")).lower()}
         error = self._pin_review(review["commit"], remote)
         return {**review, "error": error} if error else review
 
+    def _last_tip(self, commits):
+        """The last read's "Your last review" tip while its commit is one of commits, else None: a read that cannot
+        decide the tip keeps the last one rather than guess."""
+        with self.lock:  # not a tip saved by an earlier run: the user may have reviewed again since
+            previous = self.data.get("my_review") if self.fresh else None
+        return previous if isinstance(previous, dict) and previous.get("commit") in commits else None
+
     def _is_older(self, commit, newer, remote):
-        """Whether commit is an ancestor of newer. GitHub tells when the checkout lacks either, as after a force push."""
+        """Whether commit is an ancestor of newer. GitHub tells when the checkout lacks either, as after a force push.
+        Raises GhReadTimeout when GitHub's compare times out, or timed out before in this read."""
         code = subprocess.run(["git", "merge-base", "--is-ancestor", commit, newer], cwd=self.repo.root,
                               capture_output=True).returncode
         if code in (0, 1):
             return code == 0
+        if getattr(self._read_state, "compare_timed_out", False):  # a second wait would end the same way
+            raise GhReadTimeout("not read: a compare call of this GitHub read timed out")
         try:  # compare/A...B says "behind" when B is an ancestor of A
             owner, name = gh_remote(self.repo.root, remote)
-            return self._api(f"repos/{owner}/{name}/compare/{newer}...{commit}?per_page=1").get("status") == "behind"
+            compare = f"repos/{owner}/{name}/compare/{newer}...{commit}?per_page=1"
+            return self._api(compare).get("status") == "behind"
+        except GhReadTimeout:  # an OSError, but not "unknown order": the caller decides the tip without this order
+            if hasattr(self._read_state, "timed_out"):  # only on the fetch thread, during a read
+                self._read_state.compare_timed_out = True
+            raise
         except (OSError, ValueError, TypeError, AttributeError):
             return False  # unknown: the later review counts, as a review of an unrelated commit does
 
@@ -6699,6 +6915,7 @@ class Changes:
         except GitError as e:
             raise ChangeError(f"{'; '.join(msgs)}; finding the new base failed, so the range still starts at "
                               f"{self.repo.base[:10]}: {e}")
+        self.github.forget_push()
         self.github.start()
         ref = self.reference if self.reference is not None else config_reference(msgs.append)
         try:
@@ -6721,6 +6938,8 @@ class Changes:
             # No submodule pushes and no tags: submodule.recurse or push.followTags would write to other refs and repos.
             out = git_net(root, "push", "--no-recurse-submodules", "--no-follow-tags",
                           f"--force-with-lease=refs/heads/{ref}:{expect}", remote, f"{local}:refs/heads/{ref}")
+            # Under Changes.lock, so a later push or pull cannot change GitHub.push_heads before this push records it.
+            self.github.note_push(expect, local)
         self.github.start()
         return {"pushed": True, "output": out}
 
@@ -9376,8 +9595,9 @@ $('#menupop').addEventListener('click', e => {
     renderStatus();
   }
 });
-// Red when a check failed, amber when GitHub was read in part, both from this run's reads: github.json of an
-// earlier run may hold another branch's PR. prv_error (the page cannot reach prv) is not a GitHub failure.
+// Red when a check failed, amber when a GitHub read failed in part, both from this run's reads: github.json of an
+// earlier run may hold another branch's PR. Neither prv_error (the page cannot reach prv) nor checks_denied (a
+// source the token may not read) is a GitHub failure.
 function menuState(gh){
   if (!gh?.fresh) return {failed: false, partial: false};
   const failed = (gh.checks || []).some(check => check.state === 'failure');
@@ -9435,13 +9655,17 @@ function statusHeadHtml(gh, pr){
   const mergeWords = Object.hasOwn(MERGE_STATE, pr.merge_state) ? MERGE_STATE[pr.merge_state] : pr.merge_state;
   const mergeText = !lastKnown && pr.state === 'open' && pr.merge_state && pr.merge_state !== 'draft' ? ` · ${esc(mergeWords)}` : '';
   const readLabel = lastKnown ? 'tried' : gh.fresh ? 'read' : 'saved by an earlier run';
+  const nextRead = gh.fetching ? 'Reading GitHub again…'
+    : gh.reread_pending ? 'prv reads GitHub again shortly.' : 'Read GitHub again in a moment.';
   return `<div><b>PR #${pr.number}</b> ${esc(pr.title)}</div>`
     + `<div class="muted">${lastKnown ? 'last known: ' : ''}${esc(pr.state)}${pr.draft ? ', draft' : ''}${mergeText}`
     + ` · head ${esc((pr.head || '').slice(0, 10))}`
     + (gh.fetched ? ` · ${readLabel} ${shortTime(gh.fetched)}` : '')
     + (gh.fetching ? ' · reading GitHub…' : '') + '</div>'
     + (gh.prv_error ? `<div class="warn">Cannot read from prv; this is the last read: ${esc(gh.prv_error)}</div>` : '')
-    + (gh.error ? `<div class="warn">Cannot read GitHub: ${esc(gh.error)}</div>` : '');
+    + (gh.error ? `<div class="warn">Cannot read GitHub: ${esc(gh.error)}</div>` : '')
+    + (gh.pr && gh.unreported_head ? `<div class="warn">GitHub still reports the old head; prv pushed`
+       + ` ${esc(gh.unreported_head.slice(0, 10))}. ${nextRead}</div>` : '');
 }
 const TALLY_WORD = {failure: 'failed', pending: 'pending', success: 'passed'};
 function statusBodyHtml(gh, pr){
@@ -9456,7 +9680,7 @@ function statusBodyHtml(gh, pr){
   const tally = ['failure', 'pending', 'success'].filter(state => count(state) > 0)
     .map(state => `<span class="${state}">${count(state)} ${TALLY_WORD[state]}</span>`).join(', ');
   // A fresh read gets the checks with the PR, so missing reviews make the checks unknown only for github.json.
-  const checksUnknown = gh.checks_error || lastKnown || (reviewsUnknown && !gh.fresh);
+  const checksUnknown = gh.checks_error || gh.checks_denied || lastKnown || (reviewsUnknown && !gh.fresh);
   const reports = botReports(gh.conversation || []);
   return (!lastKnown && (pr.labels || []).length ? `<div>${pr.labels.map(label => `<span class="chip">${esc(label)}</span>`).join('')}</div>` : '')
     + `<div><b>Reviews:</b> ${reviews.length ? reviews.map(([user, state]) => `@${esc(user)} ${esc(state.replace('_', ' '))}`).join(', ')
@@ -9464,6 +9688,7 @@ function statusBodyHtml(gh, pr){
     + `<div><b>Checks:</b> ${tally || (checks.length ? `${checks.length} neutral or skipped`
       : checksUnknown ? 'unknown' : '<span class="muted">none reported yet</span>')}</div>`
     + (gh.checks_error ? `<div class="warn">Some checks cannot be read: ${esc(gh.checks_error)}</div>` : '')
+    + (gh.checks_denied ? `<div class="muted">The GitHub token may not read the ${esc(gh.checks_denied)}.</div>` : '')
     + (needAttention.length ? `<ul class="checks">${needAttention.map(checkHtml).join('')}</ul>` : '')
     + (others.length ? `<details data-key="checks"><summary>${others.length} other ${others.length === 1 ? 'check' : 'checks'}</summary>`
       + `<ul class="checks">${others.map(checkHtml).join('')}</ul></details>` : '')
@@ -9510,16 +9735,27 @@ async function loadGitHub(){
   let g;
   try { g = await api('/api/github?view=' + encodeURIComponent(v)); }
   catch(e){  // prv did not answer: keep the last read, with its own GitHub error, and say why in prv_error
-    const kept = ['pr', 'jira', 'drafts', 'checks', 'checks_error', 'conversation', 'fetched', 'fresh', 'error', 'disabled'];
+    const kept = ['pr', 'jira', 'drafts', 'checks', 'checks_error', 'checks_denied', 'unreported_head', 'conversation',
+                  'fetched', 'fresh', 'error', 'disabled'];
     g = {...Object.fromEntries(kept.map(key => [key, S.gh?.[key]])), prv_error: e.message};
   }
   if (S.seq !== seq) return;
-  const ended = S.gh?.fetching && !g.fetching;
+  // A read prv started by itself can run and end between two polls, so it shows only as a new read time.
+  const ended = !g.fetching && (S.gh?.fetching || (S.gh?.reread_pending && g.fetched !== S.gh.fetched));
   S.gh = g;
   renderGitHub();
   // The fetch may have read a new PR head or review, or pinned the reviewed commit: an open tips list reads them.
   if (ended && S.tips) { S.tips = null; toggleTips(); }
-  if (g.fetching && !S.ghtimer) S.ghtimer = setTimeout(() => { S.ghtimer = null; loadGitHub(); }, 2000);
+  // reread_pending: prv reads again by itself soon, while GitHub still reports the head before a push.
+  // unreported_head: prv hides the old-head note PUSH_LAG_LIMIT after the push, but an idle page asks prv for nothing.
+  // A failed poll stops polling: the note kept from the last reply would make the page poll a stopped prv forever.
+  const delay = g.fetching || g.reread_pending ? 2000 : g.unreported_head && !g.prv_error ? 30000 : 0;
+  // A read started while the 30 s poll waits, as by Read GitHub again, must not wait for it.
+  if (delay && S.ghtimer && delay < S.ghdelay) { clearTimeout(S.ghtimer); S.ghtimer = null; }
+  if (delay && !S.ghtimer) {
+    S.ghdelay = delay;
+    S.ghtimer = setTimeout(() => { S.ghtimer = null; loadGitHub(); }, delay);
+  }
 }
 const ext = url => `href="${esc(url)}" target="_blank" rel="noopener noreferrer"`;
 function ghComments(cs){
@@ -9609,7 +9845,8 @@ function drawGitHub(){
     // loadGitHub drops the threads when prv fails, since they are placed for the view they were read for.
     ...(g.prv_error ? [] : [`${threads.length} review thread${threads.length === 1 ? '' : 's'}${threads.some(thread => thread.resolved) ? `, ${threads.filter(thread => thread.resolved).length} resolved` : ''}`]),
     `${conv.length} comment${conv.length === 1 ? '' : 's'}`);
-  else if (!g.fetching && (g.fetched || !g.prv_error)) parts.push('No GitHub pull request found for this branch; start prv with <code>--pr N</code> to name one.');
+  // g.error: the read failed, so prv does not know whether a PR exists.
+  else if (!g.fetching && !g.error && (g.fetched || !g.prv_error)) parts.push('No GitHub pull request found for this branch; start prv with <code>--pr N</code> to name one.');
   if (g.resolved_error) parts.push(`<span title="${esc(g.resolved_error)}">resolved state unknown</span>`);
   if (g.fetching) parts.push('<span class="spin">Reading GitHub</span>');
   else if (g.fetched) parts.push('read ' + esc(new Date(g.fetched * 1000).toLocaleString()));

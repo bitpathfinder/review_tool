@@ -747,7 +747,9 @@ for prefix, res in json.loads(os.environ["FAKE_GH"]).items():
             print(res["!raw"])
         elif "--paginate" in sys.argv:
             # ".name[]" picks a list inside an object reply; other jq paths get the response's items as they are.
-            list_field = re.fullmatch(r"\.(\w+)\[\]", sys.argv[sys.argv.index("--jq") + 1])
+            # The fake ignores a projection after the list path (" | {...}");
+            # test_check_reads_keep_only_the_fields_the_card_uses runs real jq.
+            list_field = re.match(r"\.(\w+)\[\]( \||$)", sys.argv[sys.argv.index("--jq") + 1])
             for item in (res[list_field[1]] if list_field else res):
                 print(json.dumps(item))
         else:
@@ -805,15 +807,54 @@ class GitHubTest(unittest.TestCase):
         gh.fetch()
         return gh
 
+    @staticmethod
+    def raise_bug(gh):
+        """A scripted fetch step that hits a bug in prv."""
+        raise RuntimeError("bug")
+
+    @staticmethod
+    def queue_a_read_and_report_the_old_head(gh):
+        """A scripted fetch step during which a read is asked for (a Push, reply or Read GitHub again), and which
+        then finds GitHub still reporting the head before the push."""
+        gh.start()
+        return {"pr": {"head": "old"}}
+
+    @staticmethod
+    def queue_a_read_then_raise_bug(gh):
+        """A scripted fetch step during which a read is asked for, and which then hits a bug in prv."""
+        gh.start()
+        raise RuntimeError("bug")
+
     def scripted_fetches(self, *steps):
         """A GitHub object whose fetches run steps in turn: each gets the object and returns its data or raises."""
         gh, calls = prv.GitHub(self.repo, self.gh), []
+        gh.rereads = []  # the delays of the reads prv would start by itself while GitHub lags
+        gh._schedule_reread = lambda delay, *_: gh.rereads.append(delay)
+
         def scripted():
             step = steps[len(calls)]
             calls.append(step)
             return step(gh)
         gh._fetch = scripted
         return gh, calls
+
+    def lagging_with_timers(self, reads):
+        """A GitHub object after prv's push whose reads all report the head before it, with the timers of its
+        rereads held in the returned list until a test fires them."""
+        gh, calls = self.scripted_fetches(*[lambda gh: {"pr": {"head": "old"}}] * reads)
+        del gh._schedule_reread  # back to GitHub._schedule_reread; HeldTimer keeps its timers until a test fires them
+        timers = []
+
+        class HeldTimer:
+            def __init__(self, delay, function, args=()):
+                self.delay, self.fire = delay, lambda: function(*args)
+                timers.append(self)
+
+            def start(self):
+                pass
+        self.enterContext(mock.patch.object(prv.threading, "Timer", HeldTimer))
+        gh.note_push("old", "new")
+        return gh, calls, timers
 
     def test_starts_during_a_fetch_cause_one_more_read_that_retries_the_pins(self):
         # Read GitHub again, pressed three times while the first read runs, causes one more read, which retries
@@ -838,14 +879,430 @@ class GitHubTest(unittest.TestCase):
         gh.fetch()
         self.assertEqual((len(calls), gh.data, gh.fetching), (1, {"read": 1}, False))
 
-    def test_a_fetch_that_raises_ends_the_claim_even_with_a_read_asked_for(self):
-        def broken(gh):
-            gh.start()
-            raise RuntimeError("bug")
-        gh, calls = self.scripted_fetches(broken)
-        with self.assertRaises(RuntimeError):
+    def test_a_fetch_that_raises_shows_the_error_with_the_last_read_and_runs_the_read_asked_for(self):
+        gh, calls = self.scripted_fetches(lambda gh: {"read": 1}, self.queue_a_read_then_raise_bug, self.raise_bug)
+        gh.fetch()
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
             gh.fetch()
-        self.assertEqual((len(calls), gh.fetching, gh.fetch_again), (1, False, False))  # a later start can fetch
+        self.assertEqual((len(calls), gh.fetching, gh.fetch_again), (3, False, False))  # a later start can fetch
+        self.assertEqual(gh.data, {"read": 1, "error": "prv failed reading GitHub: RuntimeError('bug')"})
+        self.assertTrue(gh.fresh)  # the last read is still this run's
+        self.assertIn("RuntimeError: bug", stderr.getvalue())
+
+    def test_a_read_that_cannot_start_a_thread_shows_why_and_ends_the_claim(self):
+        gh, calls = self.scripted_fetches(lambda gh: {"read": 1})
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            gh.start()  # no raise: the caller's push or pull already succeeded
+        self.assertEqual((calls, gh.fetching, gh.data["error"]),
+                         ([], False, "cannot start a GitHub read: can't start new thread"))
+        self.assertTrue(gh.pr_read.is_set())  # a wait for the first read ends
+        gh.fetch()
+        self.assertEqual(gh.data, {"read": 1})
+
+    def test_unreported_head_is_the_pushed_head_while_github_reports_the_head_before_the_push(self):
+        gh, _ = self.scripted_fetches(lambda gh: {"pr": {"head": "old"}}, lambda gh: {"pr": {"head": "new"}})
+        gh.note_push("old", "new")
+        self.assertIsNone(gh.for_view("all")["unreported_head"])  # no read since the push yet
+        gh.fetch()
+        self.assertEqual(gh.for_view("all")["unreported_head"], "new")  # GitHub has not caught up yet
+        gh.fetch()
+        self.assertEqual((gh.for_view("all")["unreported_head"], gh.push_heads), (None, None))
+
+    def test_the_pushed_head_clears_when_github_reports_a_head_pushed_after_it(self):
+        # A terminal push after prv's push: GitHub never reports prv's head, and no longer the old one either.
+        gh, _ = self.scripted_fetches(lambda gh: {"pr": {"head": "old"}}, lambda gh: {"pr": {"head": "from-terminal"}})
+        gh.note_push("old", "from-prv")
+        gh.fetch()
+        gh.fetch()
+        self.assertEqual((gh.for_view("all")["unreported_head"], gh.push_heads), (None, None))
+
+    def test_prv_reads_again_by_itself_twice_while_github_reports_the_head_before_the_push(self):
+        gh, calls, timers = self.lagging_with_timers(3)
+        gh.fetch()
+        with mock.patch.object(gh, "start", lambda: gh.fetch() or True):  # each reread reads at once
+            timers[0].fire()
+            timers[1].fire()
+        self.assertEqual(([timer.delay for timer in timers], len(calls), gh.reread_pending),
+                         (list(prv.LAG_REREAD_DELAYS), 3, False))
+        self.assertEqual(gh.for_view("all")["unreported_head"], "new")  # the card still says so
+
+    def test_a_lag_reread_claims_the_read_before_it_stops_being_pending(self):
+        gh = prv.GitHub(self.repo, self.gh)
+        gh.reread_pending = True
+        with mock.patch.object(gh, "start", side_effect=lambda: self.assertTrue(gh.reread_pending)) as start:
+            gh._lag_reread(gh.reads_ended)
+        self.assertEqual((start.call_count, gh.reread_pending), (1, False))
+
+    def test_a_reread_scheduled_before_a_later_read_ended_does_nothing(self):
+        # Read GitHub again runs before the first reread fires, and that read schedules a reread of its own. The first
+        # reread must neither read GitHub nor clear reread_pending, and the click uses up no reread.
+        gh, calls, timers = self.lagging_with_timers(3)
+        gh.fetch()
+        gh.fetch()
+        timers[0].fire()
+        self.assertEqual((len(calls), gh.reread_pending), (2, True))
+        timers[1].fire()
+        for _ in range(100):
+            if not gh.for_view("all")["fetching"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual((len(calls), gh.reread_pending), (3, True))
+        self.assertEqual([timer.delay for timer in timers], [prv.LAG_REREAD_DELAYS[0], *prv.LAG_REREAD_DELAYS])
+
+    def test_a_reread_that_fires_during_a_read_leaves_the_decision_to_that_read(self):
+        # Read GitHub again, or a later push's read, still runs when the 5 s reread fires. A reread queued behind it
+        # would read twice in a row and use up the 5 s reread: the click would cost a reread after all.
+        gh, calls, timers = self.lagging_with_timers(3)
+        gh.fetch()
+        scripted = gh._fetch
+
+        def read_during_which_the_reread_fires():
+            gh._fetch = scripted
+            timers[0].fire()
+            return scripted()
+        gh._fetch = read_during_which_the_reread_fires
+        gh.fetch()
+        self.assertEqual((len(calls), gh.lag_rereads, gh.reread_pending), (2, 0, True))
+        self.assertEqual([timer.delay for timer in timers], [5, 5])
+
+    def test_a_read_that_cannot_start_a_thread_ends_the_pending_reread(self):
+        # The page stops polling, so a reread that ran later would show nothing; the card asks for Read GitHub again.
+        gh, calls, timers = self.lagging_with_timers(2)
+        gh.fetch()
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            gh.start()
+        with mock.patch.object(gh, "start", lambda: gh.fetch() or True):  # a reread would read at once
+            timers[0].fire()
+        self.assertEqual((len(calls), gh.lag_rereads, gh.reread_pending), (1, 0, False))
+
+    def test_a_read_that_runs_out_of_memory_starting_its_thread_ends_the_claim(self):
+        # Not only RuntimeError: else "reading GitHub…" stays until a restart, and the push answers with an error.
+        gh, calls = self.scripted_fetches(lambda gh: {"read": 1})
+        with mock.patch.object(threading.Thread, "start", side_effect=MemoryError()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(gh.start())
+        self.assertEqual((gh.fetching, calls), (False, []))
+        self.assertIn("cannot start a GitHub read", gh.data["error"])
+
+    def test_a_reread_that_cannot_start_a_thread_uses_up_no_reread(self):
+        # The reread read nothing, so Read GitHub again after it still gets the 5 s reread.
+        gh, calls, timers = self.lagging_with_timers(2)
+        gh.fetch()
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            timers[0].fire()
+        gh.fetch()
+        self.assertEqual((len(calls), gh.lag_rereads, [timer.delay for timer in timers]),
+                         (2, 0, [prv.LAG_REREAD_DELAYS[0]] * 2))
+
+    def test_a_reread_whose_read_ends_at_once_keeps_the_next_reread_pending(self):
+        # The read the reread starts ends before the reread stops being pending, and schedules the next reread.
+        gh, calls, timers = self.lagging_with_timers(2)
+        gh.fetch()
+        with mock.patch.object(gh, "start", lambda: gh.fetch() or True):  # start() is True when the read started
+            timers[0].fire()
+        self.assertEqual((len(calls), len(timers), gh.reread_pending), (2, 2, True))
+
+    def test_a_push_cancels_the_reread_of_the_push_before(self):
+        # The earlier push's timer would use up the first reread of the new push.
+        gh, calls, timers = self.lagging_with_timers(1)
+        gh.fetch()
+        gh.note_push("new", "newer")
+        timers[0].fire()
+        self.assertEqual((len(calls), gh.lag_rereads, gh.reread_pending), (1, 0, False))
+
+    def test_a_read_queued_during_a_lagging_read_runs_instead_of_a_reread(self):
+        gh, calls = self.scripted_fetches(self.queue_a_read_and_report_the_old_head, lambda gh: {"pr": {"head": "new"}})
+        gh.note_push("old", "new")
+        gh.fetch()
+        self.assertEqual((len(calls), gh.rereads, gh.reread_pending), (2, [], False))
+
+    def test_the_queued_read_after_a_lagging_read_gets_the_first_reread_delay(self):
+        # The lagging read that a queued read replaced used no reread, so the first automatic reread still comes at 5 s.
+        gh, _ = self.scripted_fetches(self.queue_a_read_and_report_the_old_head, lambda gh: {"pr": {"head": "old"}})
+        gh.note_push("old", "new")
+        gh.fetch()
+        self.assertEqual(gh.rereads, [prv.LAG_REREAD_DELAYS[0]])
+
+    def test_the_old_head_note_hides_after_the_limit_without_another_read(self):
+        gh, _ = self.scripted_fetches(lambda gh: {"pr": {"head": "old"}})
+        gh.note_push("old", "new")
+        gh.fetch()
+        later = gh.pushed_at + prv.PUSH_LAG_LIMIT + 1
+        with mock.patch.object(prv.time, "monotonic", return_value=later):
+            self.assertIsNone(gh.for_view("all")["unreported_head"])
+
+    def test_the_head_before_the_push_stops_counting_as_lag_after_the_limit(self):
+        # The branch was force-pushed back to the head before prv's push: GitHub is right, not lagging.
+        gh, _ = self.scripted_fetches(lambda gh: {"pr": {"head": "old"}})
+        gh.note_push("old", "new")
+        later = gh.pushed_at + prv.PUSH_LAG_LIMIT + 1
+        with mock.patch.object(prv.time, "monotonic", return_value=later):
+            gh.fetch()
+        self.assertEqual((gh.for_view("all")["unreported_head"], gh.push_heads, gh.rereads), (None, None, []))
+
+    def test_a_failed_read_after_a_push_names_no_unreported_head(self):
+        # The read after the push failed, so the data is still the read from before it and the card claims no lag.
+        gh, _ = self.scripted_fetches(lambda gh: {"pr": {"head": "old"}}, self.raise_bug)
+        gh.fetch()
+        gh.note_push("old", "new")
+        with contextlib.redirect_stderr(io.StringIO()):
+            gh.fetch()
+        self.assertEqual((gh.for_view("all")["unreported_head"], gh.push_heads), (None, ("old", "new")))
+
+    def test_a_read_that_started_before_the_push_names_no_unreported_head(self):
+        # The push lands while the read holds GitHub's reply from before it, and the read after the push fails:
+        # no read asked GitHub after the push, so the card claims no lag.
+        def push_during_the_read(gh):
+            gh.note_push("old", "new")
+            gh.start()  # as Changes.push() does
+            return {"pr": {"head": "old"}}
+        gh, calls = self.scripted_fetches(push_during_the_read, self.raise_bug)
+        with contextlib.redirect_stderr(io.StringIO()):
+            gh.fetch()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((gh.for_view("all")["unreported_head"], gh.push_heads), (None, ("old", "new")))
+
+    def test_a_missing_or_closed_stderr_does_not_leave_the_read_running(self):
+        # Python sets sys.stderr to None when prv starts with file descriptor 2 closed.
+        closed = io.StringIO()
+        closed.close()
+        for stderr in (None, closed):
+            with self.subTest(stderr=stderr):
+                gh, calls = self.scripted_fetches(self.queue_a_read_then_raise_bug, lambda gh: {"read": 2})
+                with mock.patch.object(sys, "stderr", stderr):
+                    gh.fetch()
+                self.assertEqual((len(calls), gh.fetching, gh.data), (2, False, {"read": 2}))
+
+    def test_the_login_and_compare_calls_still_run_after_an_earlier_optional_call_timed_out(self):
+        # A statuses timeout must not cost the "Your last review" tip: the pick's login and compare calls still run.
+        gh, _ = self.scripted_fetches(lambda gh: {})
+        asked = []
+
+        def answer(gh_binary, path, *args, **kwargs):
+            asked.append(path)
+            return {"login": "me"} if path == "user" else {"status": "behind"}
+        gh._read_state.timed_out = True  # as on the fetch thread after the statuses call timed out
+        try:
+            with mock.patch.object(prv, "gh_api", answer), \
+                    mock.patch.object(prv, "gh_remote", return_value=("scylla", "db")):
+                self.assertEqual(gh.read_login(), "me")
+                self.assertTrue(gh._is_older("c" * 40, "d" * 40, "upstream"))
+        finally:
+            del gh._read_state.timed_out
+        self.assertEqual([path.split("/")[0] for path in asked], ["user", "repos"])
+
+    def test_after_a_gh_call_times_out_the_later_optional_calls_of_the_read_fail_at_once(self):
+        # A hung network: without the cut-off each optional call would wait GH_CALL_TIMEOUT. A required call still runs.
+        runs = []
+
+        def fake_run(cmd, **kwargs):
+            runs.append(cmd[2])
+            if cmd[2] == "call0":
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
+
+        # Like the login, checks and resolved reads in _fetch: a failed call is noted and the read goes on.
+        def read(gh):
+            errors = []
+            for path, optional in (("call0", True), ("call1", True), ("call2", False)):
+                try:
+                    gh._api(path, optional=optional)
+                except OSError as e:
+                    errors.append(str(e))
+            return {"errors": errors}
+        gh, _ = self.scripted_fetches(read, lambda gh: {"next": gh._api("call1", optional=True)})
+        with mock.patch.object(prv.subprocess, "run", fake_run):
+            gh.fetch()
+            self.assertEqual(runs, ["call0", "call2"])
+            self.assertEqual(gh.data["errors"], ["gh api call0: timed out",
+                                                 "not read: an earlier gh call of this GitHub read timed out"])
+            gh.fetch()  # the next read asks GitHub again
+            gh._api("call3", optional=True)  # and so does a call outside a read
+        self.assertEqual((runs, gh.data), (["call0", "call2", "call1", "call3"], {"next": {}}))
+
+    def test_gh_calls_on_other_threads_during_a_read_are_not_cut_short(self):
+        # A push, pull or posted review during a read calls GitHub on a server thread.
+        def fake_run(cmd, **kwargs):
+            if cmd[2] == "hung":
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, b'{"ok": 1}', b"")
+
+        def read(gh):
+            with contextlib.suppress(OSError):
+                gh._api("hung", optional=True)
+            other = []
+            worker = threading.Thread(target=lambda: other.append(gh._api("push-state", optional=True)))
+            worker.start()
+            worker.join()
+            return {"other": other}
+        gh, _ = self.scripted_fetches(read)
+        with mock.patch.object(prv.subprocess, "run", fake_run):
+            gh.fetch()
+        self.assertEqual(gh.data["other"], [{"ok": 1}])
+
+    def test_a_resolved_state_timeout_loses_only_the_resolved_state(self):
+        # One slow GraphQL read on a big PR: the comments and reviews after it are still read.
+        def resolved(*args, **kwargs):
+            raise prv.GhReadTimeout("gh api graphql: timed out")
+        pr = {"repos/scylla/db/pulls/55/comments": [self.comment(1, 7, "+new five")],
+              "repos/scylla/db/pulls/55/reviews": [], "repos/scylla/db/issues/55/comments": [],
+              "repos/scylla/db/pulls/55": {"number": 55, "title": "T", "state": "open", "head": {"sha": "abc"}}}
+        with mock.patch.object(prv, "gh_resolved", resolved):
+            gh = self.fetch(pr, pr=55)
+        self.assertIsNone(gh.data["error"])
+        self.assertIn("timed out", gh.data["resolved_error"])
+        self.assertEqual(len(gh.data["threads"]), 1)
+
+    def test_is_older_raises_on_a_timeout_and_guesses_only_on_other_errors(self):
+        # A guess would pin the older of two reviews on commits the checkout lacks, with no error on the card.
+        gh = prv.GitHub(self.repo, self.gh)
+        with mock.patch.object(prv, "gh_remote", return_value=("scylla", "db")):
+            with mock.patch.object(gh, "_api", side_effect=prv.GhReadTimeout("gh api compare: timed out")):
+                with self.assertRaises(prv.GhReadTimeout):
+                    gh._is_older("c" * 40, "d" * 40, "upstream")
+            with mock.patch.object(gh, "_api", side_effect=OSError("HTTP 404")):
+                self.assertFalse(gh._is_older("c" * 40, "d" * 40, "upstream"))  # unknown: the later review counts
+
+    def test_a_timeout_in_the_review_pick_leaves_out_only_the_tip(self):
+        # The compare or login call of the review pick timed out: no tip from a guess, and the rest of the read stays.
+        # The checkout lacks both reviewed commits, so the pick asks GitHub's compare for their order.
+        reviewed_first, reviewed_later = "d" * 40, "c" * 40
+        reviews = [{"id": 9, "user": {"login": "me"}, "commit_id": reviewed_first,
+                    "submitted_at": "2026-12-05T10:00:00Z", "state": "APPROVED", "body": "looks good",
+                    "html_url": "https://github.com/r"},
+                   {"id": 10, "user": {"login": "me"}, "commit_id": reviewed_later,
+                    "submitted_at": "2026-12-05T10:00:03Z", "state": "COMMENTED", "body": ""}]
+        issue_comment = {"user": {"login": "rev"}, "body": "ping", "created_at": "2026-12-04T10:00:00Z",
+                         "html_url": "https://github.com/c"}
+        responses = {"user": {"login": "me"}, "repos/scylla/db/pulls/55/reviews": reviews,
+                     "repos/scylla/db/pulls/55/comments": [{**self.comment(1, 7, "+new five"),
+                                                            "pull_request_review_id": 10}],
+                     "repos/scylla/db/issues/55/comments": [issue_comment],
+                     "repos/scylla/db/pulls/55": {"number": 55, "title": "T", "state": "open", "user": {"login": "me"},
+                                                  "head": {"sha": self.git_head()}}}
+        real_gh_api = prv.gh_api
+
+        # Without --allow-push, _fetch() reads no login, so the pick's read_login() is the call that hangs.
+        for hung in ("/compare/", "user"):
+            def hangs(gh_binary, path, *args, **kwargs):
+                if hung in path:
+                    raise prv.GhReadTimeout(f"gh api {path}: timed out")
+                return real_gh_api(gh_binary, path, *args, **kwargs)
+            with self.subTest(hung=hung), mock.patch.object(prv, "gh_api", hangs), \
+                    mock.patch.object(prv, "git_net", side_effect=prv.ChangeError("no network in tests")):
+                gh = self.fetch(responses, pr=55)
+                self.assertIsNone(gh.data["error"])
+                self.assertIsNone(gh.data["my_review"])  # no tip pinned from a guess
+                self.assertEqual([entry["body"] for entry in gh.data["conversation"]], ["ping", "looks good"])
+                self.assertEqual(gh.data["pr"]["reviews"], {"me": "approved"})
+
+    def test_a_login_call_that_timed_out_is_not_asked_again_in_the_same_read(self):
+        # --allow-push reads the login first; the review pick needs it again. A second 60 s wait would end the same way.
+        reviews = [{"id": 9, "user": {"login": "me"}, "commit_id": "d" * 40, "submitted_at": "2026-12-05T10:00:00Z",
+                    "state": "APPROVED", "body": "looks good"}]
+        os.environ["FAKE_GH"] = json.dumps({
+            "repos/scylla/db/pulls/55/reviews": reviews, "repos/scylla/db/pulls/55/comments": [],
+            "repos/scylla/db/issues/55/comments": [],
+            "repos/scylla/db/pulls/55": {"number": 55, "title": "T", "state": "open", "head": {"sha": "abc"}}})
+        real_gh_api, asked = prv.gh_api, []
+
+        def login_hangs(gh_binary, path, *args, **kwargs):
+            asked.append(path)
+            if path == "user":
+                raise prv.GhReadTimeout("gh api user: timed out")
+            return real_gh_api(gh_binary, path, *args, **kwargs)
+        gh = prv.GitHub(self.repo, self.gh, 55, login=True)
+        with mock.patch.object(prv, "gh_api", login_hangs):
+            gh.fetch()
+            gh.fetch()  # the next read asks again
+        self.assertEqual(asked.count("user"), 2)
+        self.assertIsNone(gh.data["error"])
+
+    def test_a_compare_timeout_keeps_this_runs_last_tip_while_it_can_still_be_the_tip(self):
+        reviews = [{"id": 9, "user": {"login": "me"}, "commit_id": "d" * 40, "submitted_at": "2026-12-05T10:00:00Z",
+                    "state": "APPROVED", "body": "looks good"},
+                   {"id": 10, "user": {"login": "me"}, "commit_id": "c" * 40, "submitted_at": "2026-12-05T10:00:03Z",
+                    "state": "APPROVED", "body": "again"}]
+        gh = prv.GitHub(self.repo, self.gh)
+        gh.login = "me"
+        # "e": a review no longer on the PR; a tip from an earlier run's github.json may be older than a new review.
+        for previous_commit, fresh, kept in (("d" * 40, True, True), ("e" * 40, True, False), ("d" * 40, False, False)):
+            with self.subTest(commit=previous_commit[0], fresh=fresh), \
+                    mock.patch.object(gh, "_is_older", side_effect=prv.GhReadTimeout("hung")):
+                previous = {"commit": previous_commit, "submitted": "2026-12-05T10:00:00Z", "state": "approved"}
+                gh.data, gh.fresh = {"my_review": previous}, fresh
+                tip = gh._pick_and_pin_my_review(reviews, set(), "f" * 40, "origin")
+                self.assertEqual(tip, previous if kept else None)
+
+    def test_a_compare_timeout_drops_a_last_tip_that_a_later_review_replaced(self):
+        # The user reviewed "d", then "c", which replaces it, then "b", whose order against "c" is unknown, then "a".
+        # The tip is "c", "b" or "a": a last tip on "d" is dropped, one on the others kept.
+        reviews = [{"id": review_id, "user": {"login": "me"}, "commit_id": commit, "submitted_at": submitted,
+                    "state": "APPROVED", "body": "looks good"}
+                   for review_id, (commit, submitted) in enumerate((
+                       ("d" * 40, "2026-12-05T10:00:00Z"), ("c" * 40, "2026-12-05T10:00:03Z"),
+                       ("b" * 40, "2026-12-05T10:00:06Z"), ("a" * 40, "2026-12-05T10:00:09Z")))]
+        gh = prv.GitHub(self.repo, self.gh)
+        gh.login, gh.fresh = "me", True
+        for previous_commit, kept in (("d" * 40, False), ("c" * 40, True), ("b" * 40, True), ("a" * 40, True)):
+            with self.subTest(commit=previous_commit[0]), \
+                    mock.patch.object(gh, "_is_older", side_effect=[False, prv.GhReadTimeout("hung")]):
+                previous = {"commit": previous_commit, "submitted": "2026-12-05T10:00:00Z", "state": "approved"}
+                gh.data = {"my_review": previous}
+                tip = gh._pick_and_pin_my_review(reviews, set(), "f" * 40, "origin")
+                self.assertEqual(tip, previous if kept else None)
+
+    def test_a_review_of_the_head_after_a_compare_timeout_is_the_tip(self):
+        # A review of the head moves the tip whatever the order of the reviews before it, as after prv posts one.
+        head = "f" * 40
+        reviews = [{"id": 9, "user": {"login": "me"}, "commit_id": "d" * 40, "submitted_at": "2026-12-05T10:00:00Z",
+                    "state": "APPROVED", "body": "looks good"},
+                   {"id": 10, "user": {"login": "me"}, "commit_id": "c" * 40, "submitted_at": "2026-12-05T10:00:03Z",
+                    "state": "APPROVED", "body": "again"},
+                   {"id": 11, "user": {"login": "me"}, "commit_id": head, "submitted_at": "2026-12-05T11:00:00Z",
+                    "state": "COMMENTED", "body": "new push"}]
+        gh = prv.GitHub(self.repo, self.gh)
+        gh.login = "me"
+        gh.data = {"my_review": {"commit": "d" * 40, "submitted": "2026-12-05T10:00:00Z", "state": "approved"}}
+        with mock.patch.object(gh, "_is_older", side_effect=prv.GhReadTimeout("hung")), \
+                mock.patch.object(gh, "_pin_review", return_value=None) as pin:
+            tip = gh._pick_and_pin_my_review(reviews, set(), head, "origin")
+        self.assertEqual(tip, {"commit": head, "submitted": "2026-12-05T11:00:00Z", "state": "commented"})
+        pin.assert_called_once_with(head, "origin")
+
+    def test_a_compare_call_that_timed_out_is_not_asked_again_in_the_same_read(self):
+        gh, asked = prv.GitHub(self.repo, self.gh), []
+
+        def hangs(path, *args, **kwargs):
+            asked.append(path)
+            raise prv.GhReadTimeout("gh api compare: timed out")
+        gh._read_state.timed_out = False  # as on the fetch thread during a read
+        try:
+            with mock.patch.object(gh, "_api", hangs), \
+                    mock.patch.object(prv, "gh_remote", return_value=("scylla", "db")):
+                for _ in range(2):
+                    with self.assertRaises(prv.GhReadTimeout):
+                        gh._is_older("c" * 40, "d" * 40, "upstream")
+        finally:
+            vars(gh._read_state).clear()
+        self.assertEqual(len(asked), 1)
+
+    def test_a_review_of_the_head_stays_the_tip_when_a_later_reviews_order_is_unknown(self):
+        # submit() posts comments on older commits after the head's review; their order needs GitHub's compare.
+        head = "f" * 40
+        reviews = [{"id": 9, "user": {"login": "me"}, "commit_id": head, "submitted_at": "2026-12-05T10:00:00Z",
+                    "state": "APPROVED", "body": "looks good"},
+                   {"id": 10, "user": {"login": "me"}, "commit_id": "c" * 40, "submitted_at": "2026-12-05T10:00:03Z",
+                    "state": "COMMENTED", "body": "on an older commit"}]
+        gh = prv.GitHub(self.repo, self.gh)
+        gh.login = "me"
+        with mock.patch.object(gh, "_is_older", side_effect=prv.GhReadTimeout("hung")), \
+                mock.patch.object(gh, "_pin_review", return_value=None):
+            tip = gh._pick_and_pin_my_review(reviews, set(), head, "origin")
+        self.assertEqual(tip["commit"], head)
 
     def test_jira_keys(self):
         self.assertEqual(prv.jira_keys("bugfix/SCYLLADB-6003_compression", anywhere=True), ["SCYLLADB-6003"])
@@ -987,8 +1444,41 @@ class GitHubTest(unittest.TestCase):
             calls.append((path, paginate, jq_items))
             return []
         prv.gh_checks(api, "scylla", "db", "abc")
-        self.assertEqual(calls, [("repos/scylla/db/commits/abc/status?per_page=100", True, ".statuses[]"),
-                                 ("repos/scylla/db/commits/abc/check-runs?per_page=100", True, ".check_runs[]")])
+        self.assertEqual(calls, [("repos/scylla/db/commits/abc/status?per_page=100", True, prv.STATUS_ITEMS),
+                                 ("repos/scylla/db/commits/abc/check-runs?per_page=100", True, prv.CHECK_RUN_ITEMS)])
+
+    @unittest.skipUnless(shutil.which("jq"), "needs jq")
+    def test_check_reads_keep_only_the_fields_the_card_uses(self):
+        replies = {"status": {"statuses": [{"context": "ci", "state": "failure", "description": "d",
+                                            "target_url": "https://ci/1", "creator": {"login": "bot"}}]},
+                   "check-runs": {"check_runs": [{"name": "build", "status": "completed", "conclusion": "success",
+                                                  "html_url": "https://gh/2", "app": {"slug": "actions"},
+                                                  "output": {"title": "t", "text": "x" * 70_000}}]}}
+        sizes = []
+
+        def api(path, paginate=False, jq_items=".[]"):
+            reply = next(value for key, value in replies.items() if f"/{key}?" in path)
+            out = subprocess.run(["jq", "-c", jq_items], input=json.dumps(reply), capture_output=True, text=True,
+                                 check=True).stdout
+            sizes.append(len(out))
+            return [json.loads(line) for line in out.splitlines()]
+        checks, error, denied = prv.gh_checks(api, "o", "r", "abc")
+        expected = [{"name": "ci", "state": "failure", "description": "d", "url": "https://ci/1"},
+                    {"name": "build", "state": "success", "description": "t", "url": "https://gh/2"}]
+        self.assertEqual((checks, error, denied), (expected, "", ""))
+        self.assertLess(max(sizes), 200)  # gh drops the 70 KB output text before prv reads it
+
+    def test_a_source_the_token_may_not_read_is_denied_not_failed(self):
+        answers = {"status": "HTTP 502: Bad Gateway", "check-runs": "Resource not accessible by integration (HTTP 403)"}
+
+        def api(path, paginate=False, jq_items=".[]"):
+            raise OSError(f"gh api {path}: {next(answer for key, answer in answers.items() if f'/{key}?' in path)}")
+        _, error, denied = prv.gh_checks(api, "o", "r", "abc")
+        self.assertTrue(error.startswith("statuses: ") and "502" in error, error)
+        self.assertEqual(denied, "check runs")
+        answers["status"] = "Resource protected by organization SAML enforcement. You must grant your token access."
+        # The card reads "The GitHub token may not read the statuses and check runs."
+        self.assertEqual(prv.gh_checks(api, "o", "r", "abc")[1:], ("", "statuses and check runs"))
 
     def test_github_json_of_an_older_prv_still_loads_and_bad_status_fields_do_not(self):
         pr = {"number": 1, "title": "", "url": "", "state": "", "user": "", "head": "", "body": ""}
@@ -2882,6 +3372,10 @@ class NewReviewTest(unittest.TestCase):
         self.assertEqual((r["before"], r["after"], r["backup"]), (self.p1, p2, None))
         self.assertEqual((self.head(), repo.base, repo.base_label), ((p2, "pr7"), self.c1, "upstream/master"))
         github.start.assert_called()
+        github.note_push("before", "an earlier push")
+        github.unreported_head = "an earlier push"
+        changes.pull(busy)
+        self.assertEqual((github.push_heads, github.unreported_head), (None, None))  # the pulled head is GitHub's
         # Force-pushed onto a newer master: the old tip is kept, and the range starts at the new fork point,
         # so master's new commit stays out of it.
         self.git(self.up, "checkout", "-q", "master")
@@ -4413,6 +4907,8 @@ class ChangesTest(unittest.TestCase):
         self.assertEqual((st["target"], st["url"]), ("me/fork:feat", "https://github.com/me/fork.git"))
         self.assertTrue(self.changes.push(self.c1, c2)["pushed"])
         self.assertEqual(self.on_github(), c2)
+        # Kept until a read reports a head other than the one before the push.
+        self.assertEqual(self.github.push_heads, (self.c1, c2))
 
     def test_rewrite_is_a_force_push_and_lists_the_dropped_commits(self):
         self.run_git("commit", "-q", "--amend", "-m", "c1 v2")
@@ -4718,6 +5214,23 @@ function toggleTips(){ log.push('tips'); S.tips = {list: []}; }
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(out, ["load", "load", "tips", "load", "load"])  # a closed list stays closed
 
+    def test_open_tips_list_reloads_after_a_reread_that_ran_between_two_polls(self):
+        # prv read GitHub again by itself, and the read started and ended between two polls.
+        stubs = r"""
+const log = [], replies = [{fetching: false, reread_pending: true, fetched: 1},
+                           {fetching: false, reread_pending: true, fetched: 1},
+                           {fetching: false, reread_pending: false, fetched: 2}];
+const S = {view: 'all', seq: 1, tips: {list: []}};
+async function api(){ return replies.shift(); }
+function renderGitHub(){} function setTimeout(){}
+function toggleTips(){ log.push('tips'); S.tips = {list: []}; }
+"""
+        load_github = re.search(r"^async function loadGitHub\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = (stubs + load_github + "(async () => { for (let i = 0; i < 3; i++) { await loadGitHub(); log.push('load'); }"
+                  " process.stdout.write(JSON.stringify(log)); })();")
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, ["load", "load", "tips", "load"])
+
     def test_menu_stays_amber_while_prv_cannot_be_reached_after_a_partial_github_read(self):
         # The comment read failed (HTTP 502), then two polls cannot reach prv.
         stubs = r"""
@@ -4753,6 +5266,73 @@ async function api(){ const reply = replies.shift(); if (reply instanceof Error)
                                       " cards.push({html: $('#ghcard').innerHTML, hidden: $('#ghcard').hidden, menu: !$('#menu').hidden}); }"
                                       " process.stdout.write(JSON.stringify(cards)); })();")
         return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_page_keeps_polling_while_prv_will_read_again_by_itself(self):
+        # GitHub still reports the head before a push; prv reads again in a few seconds, and the card must follow.
+        stubs = r"""
+const S = {view: 'all', seq: 1}, polls = [];
+const replies = [{fetching: false, reread_pending: true}, {fetching: false, reread_pending: false}];
+async function api(){ return replies.shift(); }
+function renderGitHub(){} function setTimeout(){ polls.push(S.gh.reread_pending); return 1; }
+"""
+        load_github = re.search(r"^async function loadGitHub\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = stubs + load_github + ("(async () => { await loadGitHub(); S.ghtimer = null; await loadGitHub();"
+                                        " process.stdout.write(JSON.stringify(polls)); })();")
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [True])  # polls while pending, then stops
+
+    def test_an_idle_page_asks_again_while_it_shows_the_old_head_note(self):
+        # prv hides the note PUSH_LAG_LIMIT after the push; the page must ask to see that, but not poll once it is gone.
+        stubs = r"""
+const S = {view: 'all', seq: 1}, delays = [];
+const replies = [{fetching: false, reread_pending: false, unreported_head: 'abc'},
+                 {fetching: false, unreported_head: null}];
+async function api(){ return replies.shift(); }
+function renderGitHub(){} function setTimeout(callback, delay){ delays.push(delay); return 1; }
+"""
+        load_github = re.search(r"^async function loadGitHub\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = stubs + load_github + ("(async () => { await loadGitHub(); S.ghtimer = null; await loadGitHub();"
+                                        " process.stdout.write(JSON.stringify(delays)); })();")
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [30000])
+
+    def test_a_page_that_cannot_reach_prv_stops_asking_about_the_old_head_note(self):
+        # The page keeps the last reply's note when prv does not answer, so it would poll a stopped prv forever.
+        stubs = r"""
+const S = {view: 'all', seq: 1}, delays = [];
+const replies = [{fetching: false, reread_pending: false, unreported_head: 'abc'}];
+async function api(){ if (!replies.length) throw new Error('connection refused'); return replies.shift(); }
+function renderGitHub(){} function setTimeout(callback, delay){ delays.push(delay); return 1; }
+"""
+        load_github = re.search(r"^async function loadGitHub\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = stubs + load_github + ("(async () => { await loadGitHub(); S.ghtimer = null; await loadGitHub();"
+                                        " process.stdout.write(JSON.stringify(delays)); })();")
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [30000])
+
+    def test_a_read_started_while_the_slow_poll_waits_is_polled_every_2_seconds(self):
+        # Read GitHub again, pressed as the old-head note says: the 30 s poll must not hold back the read's result.
+        stubs = r"""
+const S = {view: 'all', seq: 1}, delays = [], cleared = [];
+const replies = [{fetching: false, reread_pending: false, unreported_head: 'abc'},
+                 {fetching: true, unreported_head: 'abc'}];
+async function api(){ return replies.shift(); }
+function renderGitHub(){} function setTimeout(callback, delay){ delays.push(delay); return delays.length; }
+function clearTimeout(timer){ cleared.push(timer); }
+"""
+        load_github = re.search(r"^async function loadGitHub\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = stubs + load_github + ("(async () => { await loadGitHub(); await loadGitHub();"
+                                        " process.stdout.write(JSON.stringify({delays, cleared})); })();")
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"delays": [30000, 2000], "cleared": [1]})
+
+    def test_github_card_gives_no_pr_hint_after_a_read_that_failed(self):
+        # The read failed, so it does not know whether a PR exists: "start prv with --pr N" would be wrong advice.
+        failed, no_pr = self.github_cards("[{pr: null, error: 'prv failed reading GitHub: bug', fetched: 1},"
+                                         " {pr: null, fetched: 2, fresh: true}]")
+        self.assertIn("GitHub: prv failed reading GitHub: bug", failed["html"])
+        self.assertNotIn("No GitHub pull request found", failed["html"])
+        self.assertIn("No GitHub pull request found", no_pr["html"])
 
     def test_github_card_does_not_claim_a_last_read_when_prv_fails_before_the_first_read(self):
         # prv fails on the page's first load, or while its first read of GitHub still runs.
@@ -4801,7 +5381,11 @@ class MenuStateTest(unittest.TestCase):
         menu_state = re.search(r"^function menuState\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
         failed, passed = [{"state": "failure"}], [{"state": "success"}]
         reads = [{"fresh": True, "checks": failed},
-                 {"fresh": True, "checks": passed, "checks_error": "check runs: HTTP 403"},
+                 {"fresh": True, "checks": passed, "checks_error": "check runs: HTTP 502"},
+                 # a source the token may not read is a setting, so an amber ☰ again means a read failed
+                 {"fresh": True, "checks": passed, "checks_denied": "check runs"},
+                 {"fresh": True, "checks": passed, "checks_denied": "check runs",
+                  "error": "HTTP 502"},
                  {"fresh": True, "checks": passed, "error": "HTTP 502"},
                  {"fresh": False, "checks": failed, "error": "HTTP 502"},  # github.json of an earlier run
                  # prv cannot be reached after a complete read: the server is down, GitHub was read in full
@@ -4812,8 +5396,8 @@ class MenuStateTest(unittest.TestCase):
         script = menu_state + f"process.stdout.write(JSON.stringify({json.dumps(reads)}.map(menuState)));"
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual([(state["failed"], state["partial"]) for state in out],
-                         [(True, False), (False, True), (False, True), (False, False), (False, False), (False, True),
-                          (False, True)])
+                         [(True, False), (False, True), (False, False), (False, True), (False, True), (False, False),
+                          (False, False), (False, True), (False, True)])
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
@@ -4867,6 +5451,26 @@ function render(github){ S.gh = github; renderStatus(); return {head: parts['.sh
         self.assertNotIn("backport/none", before_pr["body"])  # the labels of an earlier read
         for card in (complete, partial, partial_offline):
             self.assertIn('<span class="chip">backport/none</span>', card["body"])  # read with the PR
+
+    def test_card_says_github_still_reports_the_old_head_after_a_push(self):
+        pr = {**self.OPEN_PR, "reviews": {}}
+        stale, reading, caught_up = self.render({"pr": pr, "fresh": True, "unreported_head": "0123456789abcdef"},
+                                                {"pr": pr, "fresh": True, "unreported_head": "0123456789abcdef",
+                                                 "fetching": True},
+                                                {"pr": pr, "fresh": True, "unreported_head": None})
+        self.assertIn("GitHub still reports the old head; prv pushed 0123456789. Read GitHub again", stale["head"])
+        [pending] = self.render({"pr": pr, "fresh": True, "unreported_head": "0123456789abcdef",
+                                 "reread_pending": True})
+        self.assertIn("prv pushed 0123456789. prv reads GitHub again shortly.", pending["head"])
+        self.assertIn("prv pushed 0123456789. Reading GitHub again…", reading["head"])  # a reread on a slow network
+        self.assertNotIn("old head", caught_up["head"])
+
+    def test_a_check_source_the_token_may_not_read_is_named_without_a_warning(self):
+        [denied] = self.render({"pr": {**self.OPEN_PR, "reviews": {}}, "fresh": True, "checks": [],
+                                 "checks_denied": "check runs"})
+        self.assertIn('<div class="muted">The GitHub token may not read the check runs.</div>', denied["body"])
+        self.assertNotIn('class="warn"', denied["body"])
+        self.assertIn("<b>Checks:</b> unknown", denied["body"])  # the statuses alone cannot say none
 
     def test_merge_state_shows_in_words_or_as_github_wrote_it(self):
         blocked, constructor = self.render(*({"pr": {**self.OPEN_PR, "merge_state": state, "reviews": {}}, "fresh": True}

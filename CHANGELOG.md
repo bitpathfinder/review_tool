@@ -2,6 +2,20 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-14
+
+- PR status: after a Push, the card says when GitHub still reports the old head. prv then reads GitHub
+  again by itself 5 seconds later and, if GitHub still lags, 20 seconds after that.
+- PR status: a check source the token may not read is a plain note and no longer turns the ☰ amber, so
+  an amber ☰ again means a read failed. Check reads no longer load each check run's full output text
+  into prv.
+- On a hung network, a GitHub read ends in about 2 minutes instead of up to 3: after one gh call times
+  out, the read skips the checks and the resolved state of threads. A timeout in one of those calls
+  still shows the PR, its comments and reviews.
+- After a read that failed, the GitHub card no longer suggests `--pr N`.
+- A bug in a GitHub read shows its error on the GitHub card, and a read asked for meanwhile still runs.
+  A failed thread start shows its error and no longer leaves "reading GitHub…" forever.
+
 ## 2026-12-13
 
 - Lower cost: prv's `claude -p` runs can no longer start subagents; `--allowedTools` did not stop
