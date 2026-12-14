@@ -69,7 +69,7 @@ skill_ours() {
         [ -f "$skill_dst/$skill_mark" ]
     fi
 }
-# Install and uninstall replace or remove PRV_HOME/prv.py and PRV_HOME/vendor, which may be this checkout's own.
+# Install and uninstall replace or remove PRV_HOME/prv.py, writing-rules.md and vendor, which may be this checkout's own.
 if home_real=$(cd "$PRV_HOME" 2>/dev/null && pwd -P); then
     case $SRC/ in "${home_real%/}"/*) die "PRV_HOME $PRV_HOME holds this checkout; pick another one" ;; esac
 fi
@@ -86,7 +86,7 @@ if [ "$uninstall" = 1 ]; then
     fi
     # Only prv's own files, so a wrong PRV_HOME never loses anything else.
     if [ -f "$PRV_HOME/prv.py" ]; then
-        rm -rf -- "$PRV_HOME/prv.py" "$PRV_HOME/vendor"
+        rm -rf -- "$PRV_HOME/prv.py" "$PRV_HOME/writing-rules.md" "$PRV_HOME/vendor"
         say "removed prv from $PRV_HOME"
         rmdir -- "$PRV_HOME" 2>/dev/null || say "kept $PRV_HOME: it holds other files"
     fi
@@ -181,7 +181,7 @@ install_deps() {
         curl -fsSL https://claude.ai/install.sh | bash || say "warning: the Claude Code installer failed"
     fi
 }
-[ -f "$SRC/prv.py" ] && [ -d "$SRC/vendor" ] || die "run install.sh from the prv checkout"
+[ -f "$SRC/prv.py" ] && [ -f "$SRC/writing-rules.md" ] && [ -d "$SRC/vendor" ] || die "run install.sh from the prv checkout"
 # Before the tools: a link in the way must stop the install before any package is installed.
 if [ -e "$link" ] && [ ! -L "$link" ]; then
     die "$link exists and is not a link; move it away first"
@@ -235,6 +235,7 @@ else
     mkdir -p "$PRV_HOME"
     rm -rf -- "$PRV_HOME/vendor"
     cp "$SRC/prv.py" "$PRV_HOME/prv.py"
+    cp "$SRC/writing-rules.md" "$PRV_HOME/writing-rules.md"
     cp -R "$SRC/vendor" "$PRV_HOME/vendor"
     target="$PRV_HOME/prv.py"
 fi
