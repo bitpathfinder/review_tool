@@ -275,6 +275,14 @@ that reply to its thread; the other pending comments wait for the review. A comm
 hunk of the PR's diff, as GitHub requires, so lines that only "Whole file" or the unfold buttons show
 take none.
 
+A click on a pending comment in the **Review** list opens the view that shows it, marks its lines and
+scrolls to it; a pending reply goes to its thread's line, and turns off **Hide GitHub** when Hide
+GitHub hides the thread. When no view can show it, a note says why. Scrolling, clicking or typing
+before the jump starts stops the click; the same input during the jump keeps the click from scrolling
+on to the comment. The click closes the card so it does not cover the code, and **Review** brings it
+back with the summary and the chosen verdict kept. While a review posts, the card stays open to show
+the outcome. **← Back** returns to where you were when the click stays in the same view.
+
 A comment written in a commit's view goes on that commit, as in GitHub's commit-by-commit review. It
 shows in that commit's view, and in "All changes" unless a later commit changes its lines; GitHub then marks
 it outdated. A GitHub review goes to one commit, so the head's review carries the summary and the event,

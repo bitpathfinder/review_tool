@@ -3602,14 +3602,723 @@ def node_json(name, *args, deps=()):
     return node_eval(f"{name}(...{json.dumps(list(args))})", (*deps, name))
 
 
+def page_source(names):
+    """The source of the page's top-level functions and consts named in names, in that order."""
+    # One-line functions first: the multi-line pattern would run on to the next function's closing brace.
+    return "".join(re.search(rf"^((?:async )?function {re.escape(name)}\([^\n]*}}\n"
+                             rf"|(?:async )?function {re.escape(name)}\(.*?\n}}\n|const {re.escape(name)} = [^\n]*\n)",
+                             prv.PAGE, re.S | re.M).group(0)
+                   for name in names)
+
+
 def node_eval(expr, names):
     """The JSON value of the JS expression expr, after the page's top-level functions and consts names."""
-    # One-line functions first: the multi-line pattern would run on to the next function's closing brace.
-    fns = [re.search(rf"^(function {re.escape(f)}\([^\n]*}}\n|function {re.escape(f)}\(.*?\n}}\n|const {re.escape(f)} = [^\n]*\n)",
-                     prv.PAGE, re.S | re.M).group(0)
-           for f in names]
-    js = "".join(fns) + f"process.stdout.write(JSON.stringify({expr}));"
+    js = page_source(names) + f"process.stdout.write(JSON.stringify({expr}));"
     return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class ReviewDraftLinkTest(unittest.TestCase):
+    HEAD = "h" * 40
+    NAMES = ["headDrafts", "draftLines", "canShowDraft", "pageHasUnsavedText", "showDraft",
+             "lineDraftPlace", "replyPlace", "revealWhenDrawn", "revealDraft", "setGhHidden"]
+    # A line draft written in commit "c1" whose lines a later commit does not change, so "All changes" shows it too.
+    ON_COMMIT = {"id": "d1", "body": "on c1", "path": "a.py", "head": HEAD, "commit": "c1", "on": "c1",
+                 "cstart": {"side": "new", "line": 3}, "cend": {"side": "new", "line": 4},
+                 "start": {"side": "new", "line": 13}, "end": {"side": "new", "line": 14},
+                 "shown": {"path": "a.py", "start": {"side": "new", "line": 13}, "end": {"side": "new", "line": 14}}}
+    REPLY = {"id": "r1", "body": "reply", "reply_to": 5}
+    # goPlace() switches views at once; the view's GitHub read ends 300 ms later.
+    SLOW_READ = """
+async function goPlace(place){ S.seq++; S.view = place.view; setTimeout(() => { S.gh.view = S.view; }, 300); return true; }
+function draftElement(id){ return drawn(id); }
+"""
+    # openReview() and what it calls, for the markup of the Review card's list.
+    CARD_STUBS = """
+const store = {};
+function $(selector){ return store[selector] ||= {hidden: true, style: {}}; }
+function esc(text){ return String(text); } function growTextarea(){} function previewOpen(){ return false; }
+"""
+    CARD_NAMES = ["lineRef", "rangeRef", "headDrafts", "canShowDraft", "openReview"]
+
+    def act_during_slow_read(self, act, before=""):
+        """The drafts scrolled to when act runs 100 ms into a click on ON_COMMIT from commit c2."""
+        return self.run_page(f"S.view = 'c2'; S.gh = {{view: 'c2', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                             f" {before} const click = showDraft('d1'); await new Promise(resolve => setTimeout(resolve, 100));"
+                             f" {act} await click; return scrolled;", self.NAMES + ["countUserAct"], self.SLOW_READ)
+
+    def run_page(self, body, names, setup=""):
+        """Runs the async JS body after the page functions in names; returns its JSON result. S is in "All changes" of
+        a range of commits c1, c2 and HEAD, with its diff drawn. Function declarations in setup replace the stubs below."""
+        functions = page_source(names)
+        # The page around showDraft(): Back, the jump queue, Hide GitHub, notes, the Review card and the window.
+        page = """
+let navQueue = Promise.resolve(), ghhide = '0';
+const backs = [], notes = [], scrolled = [];
+const ls = {set(key, value){ if (key.startsWith('prv:ghhide:')) ghhide = value; }};
+var document = {querySelectorAll(){ return []; }};
+function ghHidden(){ return ghhide === '1'; } function ghFoldLabel(){}
+function backFrom(){ return {seq: S.seq}; } function pushBack(from){ backs.push(from); }
+function navNote(text){ notes.push(text); } function flashRow(){} function clearNavMarks(){} function hideSrc(){}
+function viewLabel(view){ return view; }
+function $(selector){ return {hidden: true}; }
+async function api(path){ throw new Error('no api in this test: ' + path); }
+async function loadGitHub(){}
+// A pending comment drawn in the diff; closest: {selector: the element it finds}.
+function drawn(id, closest = {}){
+  return {closest(selector){ return closest[selector] || null; }, scrollIntoView(){ scrolled.push(id); }};
+}
+"""
+        commits = json.dumps([{"sha": "c1"}, {"sha": "c2"}, {"sha": self.HEAD}])
+        script = (f"const SINCE = 'since:', S = {{view: 'all', seq: 1, diff: {{}}, meta: {{root: '/r', commits: {commits}}},"
+                  " gh: {}};"
+                  + page + setup + functions + f"(async () => {{ const result = await (async () => {{ {body} }})();"
+                  " process.stdout.write(JSON.stringify(result)); })();")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def click(self, view, draft, setup="", threads=(), read_for=None):
+        """{"place": what goPlace() got, "scrolled": whether the draft was scrolled to, "backs": Back entries,
+        "notes": navNote() texts, "view": the view after} after a click on draft from view. read_for: the view
+        whose GitHub read S.gh holds, view by default."""
+        stubs = """
+const places = [];
+// Another view renumbers S.seq, as setView() does, and its GitHub read ends at once.
+async function goPlace(place){
+  places.push(place);
+  if (place.view !== S.view) S.seq++;
+  S.view = S.gh.view = place.view;
+  return true;
+}
+function draftElement(id){ return drawn(id); }
+""" + setup
+        return self.run_page(f"S.view = {json.dumps(view)}; S.gh = {{view: {json.dumps(read_for or view)},"
+                             f" threads: {json.dumps(list(threads))}, drafts: [{json.dumps(draft)}]}};"
+                             f" await showDraft({json.dumps(draft['id'])});"
+                             " return {place: places[0] || null, scrolled: scrolled.length > 0, backs: backs.length,"
+                             " notes, view: S.view};", self.NAMES, stubs)
+
+    def test_a_click_stays_in_the_view_that_shows_the_draft(self):
+        out = self.click("all", self.ON_COMMIT)
+        place = out["place"]
+        self.assertEqual((place["view"], place["path"], place["line"], place["end"], out["scrolled"]),
+                         ("all", "a.py", 13, 14, True))
+
+    def test_a_click_opens_the_drafts_commit_when_this_view_does_not_show_it(self):
+        later_commit_changed_it = {**self.ON_COMMIT, "shown": None}
+        for view, draft in (("all", later_commit_changed_it), ("c2", self.ON_COMMIT)):
+            with self.subTest(view=view):
+                out = self.click(view, draft)
+                self.assertEqual((out["place"]["view"], out["place"]["line"], out["place"]["end"], out["scrolled"]),
+                                 ("c1", 3, 4, True))
+
+    def test_a_click_on_a_draft_without_a_commit_opens_all_changes_from_its_removed_line(self):
+        # An older draft without "on" has the head's lines, which only "All changes" shows. Its range starts on a
+        # removed line, which showPlace() gets as rangeStart.
+        draft = {"id": "d2", "body": "on head", "path": "b.py", "head": self.HEAD,
+                 "start": {"side": "old", "line": 7}, "end": {"side": "new", "line": 9}}
+        place = self.click("c2", draft)["place"]
+        self.assertEqual((place["view"], place["side"], place["line"], place["end"], place["rangeStart"]),
+                         ("all", "new", 9, 9, {"side": "old", "line": 7}))
+
+    def test_a_click_on_a_draft_whose_commit_left_the_range_says_so(self):
+        draft = {**self.ON_COMMIT, "commit": "gone", "on": "gone", "shown": None}
+        out = self.click("all", draft)
+        self.assertEqual((out["place"], out["scrolled"], len(out["notes"])), (None, False, 1))
+        self.assertIn("left the range", out["notes"][0])
+
+    def test_only_a_click_that_stays_in_the_view_adds_back(self):
+        # As after a link: Back returns to where the reviewer was. Another view drops Back, as setView() does.
+        self.assertEqual(self.click("all", self.ON_COMMIT)["backs"], 1)
+        self.assertEqual(self.click("c2", self.ON_COMMIT)["backs"], 0)
+
+    def test_a_reply_goes_to_its_threads_line(self):
+        # The line opens a file marked Viewed or too large to show at first, as a line draft's does.
+        thread = {"id": 5, "anchor": {"path": "x.py", "side": "new", "line": 30}}
+        place = self.click("all", self.REPLY, threads=[thread])["place"]
+        self.assertEqual((place["view"], place["path"], place["line"], place["end"]), ("all", "x.py", 30, 30))
+
+    def test_a_reply_in_a_commit_view_asks_for_all_changes_threads_before_it_leaves(self):
+        # A commit view gets only the threads on its own lines from prv, so the list here is empty.
+        setup = """
+async function api(path){ return path === '/api/github?view=all' ? {threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}]} : null; }
+"""
+        out = self.click("c1", self.REPLY, setup)
+        self.assertEqual((out["place"]["view"], out["place"]["line"], out["view"]), ("all", 30, "all"))
+
+    def test_a_reply_whose_thread_github_does_not_list_stays_in_the_view(self):
+        # The thread was deleted on GitHub: switching to "All changes" would show nothing.
+        setup = "async function api(path){ return {threads: []}; }"
+        out = self.click("c1", self.REPLY, setup)
+        self.assertEqual((out["place"], out["view"], out["scrolled"], len(out["notes"])), (None, "c1", False, 1))
+
+    def test_an_outdated_reply_opens_all_changes(self):
+        # An outdated thread has no line; the GitHub card of "All changes" lists it.
+        setup = """
+async function api(path){ return {threads: [{id: 5, anchor: null}]}; }
+async function setView(view){ S.seq++; S.view = S.gh.view = view; S.diff = {}; }
+function draftElement(id){ return S.view === 'all' ? drawn(id) : null; }
+"""
+        out = self.click("c1", self.REPLY, setup)
+        self.assertEqual((out["place"], out["view"], out["scrolled"]), (None, "all", True))
+
+    def test_an_outdated_reply_hides_the_note_of_an_earlier_click(self):
+        # A note from an earlier click, such as "left the range", would stay over a reply that shows. navJump()
+        # hides it when a place lands; an outdated thread has no place.
+        setup = """
+const navnote = {hidden: false};
+function $(selector){ return selector === '#navnote' ? navnote : {hidden: true}; }
+async function api(path){ return {threads: [{id: 5, anchor: null}]}; }
+async function setView(view){ S.seq++; S.view = S.gh.view = view; S.diff = {}; }
+function draftElement(id){ return drawn(id); }
+"""
+        # In "All changes" the click stays; a commit view lists no outdated thread, so the click opens "All changes".
+        for view, threads in (("all", [{"id": 5, "anchor": None}]), ("c1", [])):
+            with self.subTest(view=view):
+                out = self.run_page(f"S.view = {json.dumps(view)}; S.gh = {{view: {json.dumps(view)},"
+                                    f" threads: {json.dumps(threads)}, drafts: [{json.dumps(self.REPLY)}]}};"
+                                    " await showDraft('r1');"
+                                    " return [navnote.hidden, scrolled];", self.NAMES, setup)
+                self.assertEqual(out, [True, ["r1"]])
+
+    def test_a_view_that_fails_to_load_hides_the_note_of_an_earlier_click(self):
+        # The jump to commit c1 ends without a note of its own; the earlier note would read as the cause.
+        setup = """
+const navnote = {hidden: false};
+function $(selector){ return selector === '#navnote' ? navnote : {hidden: true}; }
+async function goPlace(place){ S.seq++; S.view = place.view; S.diff = null; }
+"""
+        out = self.run_page(f"S.view = 'c2'; S.gh = {{view: 'c2', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                            " await showDraft('d1'); return [navnote.hidden, notes, S.view];", self.NAMES, setup)
+        self.assertEqual(out, [True, [], "c1"])
+
+    def test_a_note_shown_while_a_jump_runs_outlives_the_jump(self):
+        # The jump of an earlier link hides the note when it lands, so the click's own note waits for it.
+        setup = """
+const navnote = {hidden: true};
+function $(selector){ return selector === '#navnote' ? navnote : {hidden: true}; }
+function navNote(text){ notes.push(text); navnote.hidden = false; }
+navQueue = new Promise(resolve => setTimeout(() => { navnote.hidden = true; resolve(true); }, 50));
+"""
+        out = self.run_page("S.gh = {view: 'all', threads: [], drafts: []}; await showDraft('d1'); await navQueue;"
+                            " return [navnote.hidden, notes];", self.NAMES, setup)
+        self.assertEqual(out[0], False)
+        self.assertEqual(len(out[1]), 1)
+        self.assertIn("no longer pending", out[1][0])
+
+    def test_an_outdated_reply_closes_the_source_popup_of_an_earlier_place(self):
+        # prv goto showed a line "All changes" does not change in a popup, which would cover the GitHub card.
+        setup = """
+let popupsClosed = 0;
+function hideSrc(){ popupsClosed++; }
+function draftElement(id){ return drawn(id); }
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [{{id: 5, anchor: null}}], drafts: [{json.dumps(self.REPLY)}]}};"
+                            " await showDraft('r1'); return [popupsClosed, scrolled];", self.NAMES, setup)
+        self.assertEqual(out, [1, ["r1"]])
+
+    def test_a_later_click_in_the_last_wait_gets_no_note_of_the_earlier_one(self):
+        # The later click comes during the last 100 ms of the 15 s wait; a note then would cover its own.
+        setup = """
+let waits = 0;
+async function goPlace(place){ return true; }
+function draftElement(id){ return null; }
+function setTimeout(callback){ if (++waits === 150) S.draftN++; callback(); }
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                            " await showDraft('d1'); return [waits, notes];", self.NAMES, setup)
+        self.assertEqual(out, [150, []])
+
+    def test_a_hidden_reply_opens_its_file_and_turns_off_hide_github(self):
+        # The reply's thread is inline in a file marked Viewed, with Hide GitHub on: both hide the reply.
+        setup = """
+const file = {removed: [], classList: {remove(name){ file.removed.push(name); }}};
+function draftElement(id){ return drawn(id, {'.file': file, 'tr.ghrow:not(.ghdraft)': {}}); }
+"""
+        out = self.run_page("ghhide = '1'; S.gh = {view: 'all', threads: [{id: 5}], drafts: [" + json.dumps(self.REPLY) + "]};"
+                            " await showDraft('r1'); return [file.removed, ghhide, scrolled];", self.NAMES, setup)
+        self.assertEqual(out, [["collapsed"], "0", ["r1"]])
+
+    def test_a_later_click_stops_an_earlier_one(self):
+        # The reply waits for "All changes" to draw its outdated thread; the reviewer clicks a line draft meanwhile.
+        setup = """
+let threadsDrawn = false;
+async function api(path){ return {threads: [{id: 5, anchor: null}]}; }
+async function setView(view){ S.seq++; S.view = S.gh.view = view; S.diff = {}; }
+async function goPlace(place){ return true; }
+function draftElement(id){ return id === 'r1' && !(S.view === 'all' && threadsDrawn) ? null : drawn(id); }
+"""
+        out = self.run_page(f"S.view = 'c1'; S.gh = {{view: 'c1', threads: [], drafts: [{json.dumps(self.REPLY)}, {json.dumps(self.ON_COMMIT)}]}};"
+                            " const first = showDraft('r1'); await new Promise(resolve => setTimeout(resolve, 150));"
+                            " await showDraft('d1'); threadsDrawn = true; await first; return scrolled;", self.NAMES, setup)
+        self.assertEqual(out, ["d1"])
+
+    def test_prv_goto_stops_a_click_that_waits(self):
+        # prv goto lands while the reply waits for its thread to be drawn.
+        setup = """
+let threadsDrawn = false;
+function draftElement(id){ return threadsDrawn ? drawn(id) : null; }
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [{{id: 5}}], drafts: [{json.dumps(self.REPLY)}]}};"
+                            " const first = showDraft('r1'); await new Promise(resolve => setTimeout(resolve, 150));"
+                            " S.navN = (S.navN || 0) + 1; threadsDrawn = true; await first; return scrolled;", self.NAMES, setup)
+        self.assertEqual(out, [])
+
+    def test_a_reply_click_waits_for_a_jump_still_running(self):
+        # A link's lines need a "Whole file" fetch; the reviewer clicks a reply in the same view meanwhile.
+        setup = """
+const order = [];
+function goPlace(place){
+  navQueue = new Promise(resolve => setTimeout(() => { order.push('lines ' + place.path); resolve(true); }, 100));
+  return navQueue;
+}
+function draftElement(id){ return {closest(){ return null; }, scrollIntoView(){ order.push(id); }}; }
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [{{id: 5}}], drafts: [{json.dumps(self.REPLY)}]}};"
+                            " const link = goPlace({path: 'a.py'}); await showDraft('r1'); await link; return order;",
+                            self.NAMES, setup)
+        self.assertEqual(out, ["lines a.py", "r1"])
+
+    def test_a_view_picked_while_all_changes_loads_ends_a_reply_click(self):
+        # The reviewer picks commit c2, where the reply's thread is inline, before "All changes" has loaded.
+        setup = """
+async function api(path){ return {threads: [{id: 5, anchor: null}]}; }
+async function setView(view){ S.seq++; S.view = view; await null; S.seq++; S.view = 'c2'; S.diff = {}; }
+function draftElement(id){ return S.view === 'c2' ? drawn(id) : null; }
+"""
+        out = self.run_page(f"S.view = 'c1'; S.gh = {{view: 'c1', threads: [], drafts: [{json.dumps(self.REPLY)}]}};"
+                            " await showDraft('r1'); return scrolled;", self.NAMES, setup)
+        self.assertEqual(out, [])
+
+    def test_moving_on_during_the_thread_read_ends_a_reply_click(self):
+        # The read of the threads of "All changes" is slow; the reviewer picks commit c2, or a link lands, meanwhile.
+        # Neither the jump to "All changes" nor a note about the read may follow.
+        thread = "{threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}]}"
+        for moved_on, answer in (("S.seq++; S.view = 'c2';", f"return {thread};"),
+                                 ("S.navN = (S.navN || 0) + 1;", f"return {thread};"),
+                                 ("S.seq++; S.view = 'c2';", "throw new Error('timed out');")):
+            with self.subTest(moved_on=moved_on, answer=answer):
+                out = self.click("c1", self.REPLY, f"async function api(path){{ {moved_on} {answer} }}")
+                self.assertEqual((out["place"], out["scrolled"], out["notes"]), (None, False, []))
+
+    def test_a_link_clicked_while_a_reply_waits_for_a_jump_replaces_the_reply(self):
+        # The reply waits for an earlier jump; a link clicked meanwhile queues behind the same jump and is newer.
+        setup = """
+const places = [];
+let finish;
+navQueue = new Promise(resolve => { finish = resolve; });
+async function goPlace(place){ places.push(place); return true; }
+function draftElement(id){ return drawn(id); }
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [{{id: 5, anchor: {{path: 'x.py', side: 'new', line: 30}}}}],"
+                            f" drafts: [{json.dumps(self.REPLY)}]}};"
+                            " const first = showDraft('r1'); S.navN = (S.navN || 0) + 1; finish(true); await first;"
+                            " return [places, scrolled];", self.NAMES, setup)
+        self.assertEqual(out, [[], []])
+
+    def test_a_reply_clicked_before_the_views_github_read_ends_reads_the_threads(self):
+        # S.gh still holds the threads of the view the reviewer left, placed on that view's lines. The click reads
+        # this view's own threads, and leaves a commit view for "All changes" only when the commit does not list it.
+        left_view = [{"id": 5, "anchor": {"path": "x.py", "side": "new", "line": 30}}]
+        for view, listed_here, place in (("c1", True, ("c1", 40)), ("c1", False, ("all", 50)),
+                                         ("since:abc", True, ("since:abc", 40))):
+            with self.subTest(view=view, listed_here=listed_here):
+                here = "[{id: 5, anchor: {path: 'x.py', side: 'new', line: 40}}]" if listed_here else "[]"
+                setup = (f"async function api(path){{ return path === '/api/github?view=' + encodeURIComponent('{view}')"
+                         f" ? {{threads: {here}}} : path === '/api/github?view=all'"
+                         " ? {threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 50}}]} : null; }")
+                out = self.click(view, self.REPLY, setup, threads=left_view, read_for="c2")
+                self.assertEqual((out["place"]["view"], out["place"]["line"]), place)
+
+    def test_a_reply_uses_the_threads_of_the_views_last_read(self):
+        # loadGitHub() read the threads placed on commit c1's lines: the click uses them and reads nothing more.
+        setup = """
+const reads = [], places = [];
+async function api(path){ reads.push(path); return {threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}]}; }
+function renderGitHub(){}
+async function goPlace(place){ places.push(place); return true; }
+function draftElement(id){ return drawn(id); }
+"""
+        out = self.run_page(f"S.view = 'c1'; await loadGitHub(); S.gh.drafts = [{json.dumps(self.REPLY)}];"
+                            " await showDraft('r1'); return [places.map(place => [place.view, place.line]), reads];",
+                            self.NAMES + ["loadGitHub"], setup)
+        self.assertEqual(out, [[["c1", 30]], ["/api/github?view=c1"]])
+
+    def test_in_a_truncated_commit_list_only_a_draft_with_on_opens_its_unlisted_commit(self):
+        # The page lists only the newest commits of a long range; the draft's commit c0 is older but in the range.
+        draft = {**self.ON_COMMIT, "commit": "c0", "on": "c0", "shown": None}
+        out = self.click("all", draft, "S.meta.truncated = true;")
+        place = out["place"] or {}
+        self.assertEqual((place.get("view"), place.get("line"), out["notes"]), ("c0", 3, []))
+        # A draft from before "on" keeps a commit that may have left the range: "All changes" shows it.
+        older = {key: value for key, value in self.ON_COMMIT.items() if key != "on"}
+        out = self.click("c2", {**older, "commit": "c0"}, "S.meta.truncated = true;")
+        self.assertEqual(out["place"]["view"], "all")
+
+    def test_a_click_on_a_draft_the_card_lists_but_cannot_show_says_why(self):
+        # The card is not redrawn on every GitHub read: the draft was posted, deleted or failed to move meanwhile.
+        for name, drafts, note in (("gone", [], "no longer pending"),
+                                   ("moved", [{**self.ON_COMMIT, "move_error": "the lines changed"}], "the lines changed")):
+            with self.subTest(name):
+                out = self.run_page(f"S.gh = {{view: 'all', threads: [], drafts: {json.dumps(drafts)}}};"
+                                    " await showDraft('d1'); return notes;", self.NAMES)
+                self.assertEqual(len(out), 1)
+                self.assertIn(note, out[0])
+
+    def test_unsaved_text_stops_only_a_click_that_changes_the_view(self):
+        # setView() redraws the page and drops an open box; a click that stays in the view keeps it.
+        setup = "var document = {querySelectorAll(){ return [{value: 'half a comment'}]; }};"
+        for view, expect_place in (("c2", False), ("all", True)):
+            with self.subTest(view=view):
+                out = self.click(view, self.ON_COMMIT, setup)
+                self.assertEqual((out["place"] is not None, len(out["notes"])), (expect_place, 0 if expect_place else 1))
+
+    def test_a_reply_in_a_since_view_goes_to_its_line_in_all_changes(self):
+        # A since view gives a thread no line when the lines did not change since; "All changes" has it.
+        setup = """
+async function api(path){ return path === '/api/github?view=all' ? {threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}]} : null; }
+"""
+        out = self.click("since:abc", self.REPLY, setup, threads=[{"id": 5, "anchor": None}])
+        self.assertEqual((out["place"]["view"], out["place"]["line"]), ("all", 30))
+
+    def test_a_reply_in_a_since_view_whose_thread_is_inline_stays(self):
+        # "All changes" has the thread too, on its own line numbers: the click keeps the view the reviewer is in.
+        setup = "async function api(path){ return {threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}]}; }"
+        out = self.click("since:abc", self.REPLY, setup, threads=[{"id": 5, "anchor": {"path": "x.py", "side": "new", "line": 8}}])
+        self.assertEqual((out["place"]["view"], out["place"]["line"]), ("since:abc", 8))
+
+    def test_the_comment_is_not_shown_before_the_views_github_read_ends(self):
+        # A large file draws its rows from the last view's threads at once; the new view's read redraws them.
+        out = self.run_page(f"S.view = 'c2'; S.gh = {{view: 'c2', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                            " const click = showDraft('d1'); await new Promise(resolve => setTimeout(resolve, 150));"
+                            " const early = scrolled.length; await click; return [early, scrolled.length];",
+                            self.NAMES, self.SLOW_READ)
+        self.assertEqual(out, [0, 1])
+
+    def test_an_outdated_reply_clears_the_last_clicks_marks(self):
+        setup = """
+let cleared = 0;
+function clearNavMarks(){ cleared++; }
+function draftElement(id){ return drawn(id); }
+"""
+        out = self.run_page(f"S.view = 'all'; S.gh = {{view: 'all', threads: [{{id: 5, anchor: null}}],"
+                            f" drafts: [{json.dumps(self.REPLY)}]}}; await showDraft('r1'); return [cleared, scrolled.length];",
+                            self.NAMES, setup)
+        self.assertEqual(out, [1, 1])
+
+    def test_a_view_that_fails_to_load_ends_a_reply_click(self):
+        # No diff: setView() showed its error; waiting 15 s for the comment would end in a wrong note.
+        setup = """
+async function api(path){ return {threads: [{id: 5, anchor: null}]}; }
+async function setView(view){ S.seq++; S.view = view; S.diff = null; }
+"""
+        out = self.run_page(f"S.view = 'c1'; S.gh = {{view: 'c1', threads: [], drafts: [{json.dumps(self.REPLY)}]}};"
+                            " const start = Date.now(); await showDraft('r1'); return [notes, Date.now() - start < 1000];",
+                            self.NAMES, setup)
+        self.assertEqual(out, [[], True])
+
+    def test_an_outdated_reply_in_a_view_without_a_diff_loads_the_view(self):
+        # A since view of a sha with no shared history: prv lists its threads but not its diff, so setView() never
+        # read GitHub for it. Waiting for that read would end in a wrong "still reading GitHub" note.
+        setup = """
+const views = [];
+async function api(path){ return {threads: [{id: 5, anchor: null}]}; }
+async function setView(view){ views.push(view); S.seq++; S.view = view; S.diff = null; }
+function draftElement(id){ return null; }
+function setTimeout(callback){ callback(); }
+"""
+        out = self.run_page(f"S.view = 'since:abc'; S.diff = null; S.gh = {{view: 'c1', threads: [], drafts: [{json.dumps(self.REPLY)}]}};"
+                            " await showDraft('r1'); return [views, notes];", self.NAMES, setup)
+        self.assertEqual(out, [["since:abc"], []])
+
+    def test_a_reply_in_a_view_prv_cannot_read_goes_to_all_changes(self):
+        # A since view of a sha missing from the checkout: prv refuses the view, but "All changes" has the thread.
+        setup = """
+async function api(path){
+  if (path !== '/api/github?view=all') throw new Error('no commit in this checkout');
+  return {threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}]};
+}
+"""
+        out = self.click("since:abc", self.REPLY, setup, read_for="c1")
+        self.assertEqual(((out["place"] or {}).get("view"), (out["place"] or {}).get("line"), out["notes"]),
+                         ("all", 30, []))
+
+    def test_a_poll_for_a_typed_short_sha_does_not_replace_the_views_read(self):
+        # A poll started before setView() wrote the full sha answers last. Its threads are for the same commit, but
+        # S.gh.view would never equal S.view, and a click would wait 15 s for the view's read.
+        setup = """
+let answerShort;
+async function api(path){
+  return path.endsWith('abc1234') ? new Promise(resolve => { answerShort = resolve; }) : {threads: []};
+}
+function renderGitHub(){}
+"""
+        out = self.run_page("S.view = 'abc1234'; const poll = loadGitHub(); S.view = 'abc1234' + 'f'.repeat(33);"
+                            " await loadGitHub(); answerShort({threads: []}); await poll; return S.gh.view === S.view;",
+                            ["loadGitHub"], setup)
+        self.assertTrue(out)
+
+    def test_a_card_closed_while_its_review_posts_opens_fresh(self):
+        # The reviewer closes the card while the review posts. The posted summary and verdict must not come back on
+        # the next Review press, or Submit would post them again.
+        setup = """
+const store = {}, opened = [];
+function $(selector){ return store[selector] ||= {hidden: false, dataset: {}, value: 'APPROVE', innerHTML: ''}; }
+function confirm(){ return true; } function ext(url){ return ''; } async function loadGitHub(){}
+function openReview(keep){ opened.push(keep); $('#reviewcard').hidden = false; }
+async function api(path){ $('#reviewcard').hidden = true; return {review: '', replies: 0, errors: []}; }
+"""
+        out = self.run_page("S.gh = {pr: {number: 1}, drafts: []}; await submitReview({}); toggleReview(); return opened;",
+                            ["toggleReview", "submitReview"], setup)
+        self.assertEqual(out, [False])
+
+    def test_a_click_in_the_card_closes_it_and_review_reopens_it_as_it_was(self):
+        setup = """
+const store = {}, opened = [];
+function $(selector){ return store[selector] ||= {hidden: false, dataset: {}}; }
+function openReview(keep){ opened.push(keep); $('#reviewcard').hidden = false; }
+async function showDraft(id){}
+"""
+        out = self.run_page("showDraftFromCard('d1'); const closed = $('#reviewcard').hidden; toggleReview();"
+                            " $('#reviewcard').hidden = true; toggleReview(); return [closed, opened];",
+                            ["showDraftFromCard", "toggleReview"], setup)
+        # Hidden another way, as Close does, the card opens fresh on the next Review press.
+        self.assertEqual(out, [True, [True, False]])
+
+    def test_a_reply_after_a_failed_github_read_reads_the_threads_again(self):
+        # A read prv did not answer keeps the drafts but no threads; that is no proof the thread is gone.
+        setup = "async function api(path){ return {threads: [{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}]}; }"
+        out = self.run_page(f"S.gh = {{view: 'all', prv_error: 'down', drafts: [{json.dumps(self.REPLY)}]}};"
+                            " await showDraft('r1'); return [notes, scrolled];", self.NAMES,
+                            setup + "async function goPlace(place){ return true; } function draftElement(id){ return drawn(id); }")
+        self.assertEqual(out, [[], ["r1"]])
+
+    def test_a_reply_in_a_view_whose_last_read_failed_shows_once_prv_answers(self):
+        # The click's own read finds the thread, but the page draws threads only from loadGitHub(), which stopped
+        # polling after the failure. Waiting for a read that never comes would end in a wrong "still reading GitHub" note.
+        thread = "{id: 5, anchor: {path: 'x.py', side: 'new', line: 30}}"
+        setup = f"""
+async function api(path){{ return {{threads: [{thread}], drafts: [{json.dumps(self.REPLY)}]}}; }}
+function renderGitHub(){{}}
+async function goPlace(place){{ return true; }}
+function draftElement(id){{ return S.gh.threads?.length ? drawn(id) : null; }}
+function setTimeout(callback){{ callback(); }}
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', prv_error: 'down', drafts: [{json.dumps(self.REPLY)}]}};"
+                            " await showDraft('r1'); return [notes, scrolled];", self.NAMES + ["loadGitHub"], setup)
+        self.assertEqual(out, [[], ["r1"]])
+
+    def test_a_reply_whose_thread_all_changes_lacks_says_so_after_an_earlier_failed_read(self):
+        # prv refuses the since view, then "All changes" answers without the thread: GitHub does not list it, and
+        # "Cannot read the GitHub threads" would send the reviewer after the wrong cause.
+        setup = """
+async function api(path){
+  if (path !== '/api/github?view=all') throw new Error('no commit in this checkout');
+  return {threads: []};
+}
+"""
+        notes = self.click("since:abc", self.REPLY, setup, read_for="c1")["notes"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("not in what prv last read", notes[0])
+
+    def test_a_double_clicks_second_press_does_not_end_the_click(self):
+        # The first press closes the card, so the second lands on the page while the view loads. A press that
+        # starts a new click does end it.
+        for detail, shown in ((2, ["d1"]), (1, [])):
+            with self.subTest(detail=detail):
+                self.assertEqual(self.act_during_slow_read(f"countUserAct({{type: 'mousedown', detail: {detail}}});"), shown)
+
+    def test_scrolling_that_runs_on_just_after_the_click_does_not_end_it(self):
+        # A touchpad sends wheel events for a moment after the reviewer stops; a key press is a new act.
+        for event, shown in (("wheel", ["d1"]), ("keydown", [])):
+            with self.subTest(event=event):
+                self.assertEqual(self.act_during_slow_read(f"countUserAct({{type: '{event}'}});",
+                                                           before="S.draftClickAt = performance.now();"), shown)
+
+    def test_a_comment_that_does_not_show_in_time_names_the_cause(self):
+        # setTimeout() runs at once, so the 15 s wait takes no time. The change comes during the click's own jump,
+        # after showDraft() looked the draft up, so only the wait sees it.
+        setup = """
+let during = () => {};
+async function goPlace(place){ during(); return true; }
+function draftElement(id){ return null; }
+function setTimeout(callback){ callback(); }
+"""
+        for name, during, note in (("slow read", "S.gh.view = 'c2';", "still reading GitHub"),
+                                   ("deleted", "S.gh.drafts = [];", "no longer pending"),
+                                   ("prv down", "S.gh.prv_error = 'connection refused';", "connection refused"),
+                                   ("head moved", "S.gh.drafts[0].head = 'o'.repeat(40);", "HEAD moved"),
+                                   ("lines not drawn", "", "does not draw the lines")):
+            with self.subTest(name):
+                out = self.run_page(f"S.gh = {{view: 'all', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                                    f" during = () => {{ {during} }}; await showDraft('d1'); return notes;", self.NAMES, setup)
+                self.assertEqual(len(out), 1)
+                self.assertIn(note, out[0])
+
+    def test_a_click_while_the_review_posts_keeps_the_card_open(self):
+        # The card shows the outcome of the post; closed, it would lose it.
+        setup = """
+const store = {};
+function $(selector){ return store[selector] ||= {hidden: false, dataset: {}}; }
+async function showDraft(id){}
+"""
+        out = self.run_page("S.reviewPosting = true; showDraftFromCard('d1');"
+                            " return [$('#reviewcard').hidden, $('#reviewcard').dataset];", ["showDraftFromCard"], setup)
+        self.assertEqual(out, [False, {}])
+
+    def test_a_card_reopened_while_the_review_posts_keeps_submit_disabled(self):
+        # Close then Review while the review posts redraws the card, as does a "post now" that prv refuses. The new
+        # card keeps Submit disabled, or the review would post twice, and a list click keeps it open for the outcome.
+        setup = self.CARD_STUBS + "async function showDraft(id){}"
+        out = self.run_page("S.reviewPosting = true; S.gh = {pr: {number: 1, title: 't'}, threads: [], drafts: []};"
+                            " Object.assign($('#reviewcard'), {hidden: true, dataset: {}}); toggleReview();"
+                            " const submit = /data-rsubmit disabled/.test($('#reviewcard').innerHTML);"
+                            " showDraftFromCard('d1'); return [submit, $('#reviewcard').hidden];",
+                            self.CARD_NAMES + ["toggleReview", "showDraftFromCard"], setup)
+        self.assertEqual(out, [True, False])
+
+    def test_submit_stays_disabled_through_the_github_read_after_the_post(self):
+        # A list click while the review posts keeps the card open. Cleared before loadGitHub() ends, the flag would
+        # let the click hide the card and the outcome of the post.
+        setup = """
+const button = {disabled: false}, seen = [], rout = {innerHTML: ''};
+const card = {hidden: false, dataset: {}};
+function $(selector){ return {'#reviewcard': card, '.rout': rout, '#statuscard': {}}[selector]
+  || (selector.startsWith('input[name=rev]') ? {value: 'COMMENT'} : selector === '.rbody' ? {value: 'ok'} : null); }
+function confirm(){ return true; } function ext(url){ return url; } function esc(text){ return text; }
+async function api(){ return {review: 'https://example.invalid/r', replies: 0, errors: []}; }
+async function loadGitHub(){ seen.push(button.disabled, S.reviewPosting); }
+function openReview(){}
+"""
+        out = self.run_page("S.gh = {pr: {number: 1}, drafts: []}; S.meta.commits = [{sha: 'h'}];"
+                            " await submitReview(button); return [seen, button.disabled, S.reviewPosting];",
+                            ["submitReview"], setup)
+        self.assertEqual(out, [[True, True], False, False])
+
+    def test_a_redrawn_github_card_keeps_the_lists_that_were_open(self):
+        # A since view folds the outdated threads; a Review card click opened them, then a poll redraws the card.
+        setup = """
+function list(fold, open){ return {dataset: {fold}, open, opened: false, setAttribute(){ this.opened = true; }}; }
+const lists = [list('loose', true), list('conv', false)], fresh = {loose: list('loose', false), conv: list('conv', false)};
+const card = {querySelectorAll(){ return lists; }, querySelector(selector){ return fresh[/"(\\w+)"/.exec(selector)[1]]; }};
+"""
+        out = self.run_page("writeKeepingFolds(card, '<new>'); return [fresh.loose.opened, fresh.conv.opened, card.innerHTML];",
+                            ["writeKeepingFolds"], setup)
+        self.assertEqual(out, [True, False, "<new>"])
+
+    def test_a_modifier_key_alone_does_not_end_a_waiting_click(self):
+        # Alt+Tab to another window, or Shift before a click: no act on the page.
+        for key, shown in (("Alt", ["d1"]), ("j", [])):
+            with self.subTest(key=key):
+                self.assertEqual(self.act_during_slow_read(f"countUserAct({{type: 'keydown', key: '{key}'}});"), shown)
+
+    def test_back_returns_from_a_click_whose_comment_never_shows(self):
+        # The lines showed, then the wait for the comment ran out: the page still moved.
+        setup = """
+async function goPlace(place){ return true; }
+function draftElement(id){ return null; }
+function setTimeout(callback){ callback(); }
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                            " await showDraft('d1'); return [backs.length, notes.length];", self.NAMES, setup)
+        self.assertEqual(out, [1, 1])
+
+    def test_back_returns_from_a_click_the_reviewer_stopped_during_the_jump(self):
+        # The reviewer scrolls while "Whole file" loads: the jump still moves the page, but the comment is not
+        # scrolled to.
+        setup = """
+async function goPlace(place){ S.userActs = (S.userActs || 0) + 1; return true; }
+function draftElement(id){ return drawn(id); }
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                            " await showDraft('d1'); return [backs.length, scrolled];", self.NAMES, setup)
+        self.assertEqual(out, [1, []])
+
+    def test_a_comment_posted_during_the_wait_says_so_at_once(self):
+        setup = "async function goPlace(place){ return true; } function draftElement(id){ return null; }"
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                            " const start = Date.now(), click = showDraft('d1');"
+                            " setTimeout(() => { S.gh.drafts = []; }, 150); await click;"
+                            " return [notes, Date.now() - start < 2000];", self.NAMES, setup)
+        self.assertEqual(len(out[0]), 1)
+        self.assertIn("no longer pending", out[0][0])
+        self.assertTrue(out[1])
+
+    def test_the_reviewers_own_scrolling_ends_a_waiting_click(self):
+        # The view's GitHub read is slow; the reviewer scrolls or clicks elsewhere meanwhile.
+        self.assertEqual(self.act_during_slow_read("S.userActs = 1;"), [])
+
+    def test_a_view_picked_while_a_jump_runs_ends_a_line_draft_click(self):
+        # An earlier link's "Whole file" fetch holds the jump queue; the reviewer picks commit c2 meanwhile.
+        setup = """
+const places = [];
+async function goPlace(place){ places.push(place); return true; }
+// The pick is a click in the side panel, which the page counts in S.userActs.
+navQueue = new Promise(resolve => setTimeout(() => { S.userActs = 1; S.seq++; S.view = 'c2'; resolve(true); }, 50));
+"""
+        out = self.run_page(f"S.gh = {{view: 'all', threads: [], drafts: [{json.dumps(self.ON_COMMIT)}]}};"
+                            " await showDraft('d1'); return [places, S.view];", self.NAMES, setup)
+        self.assertEqual(out, [[], "c2"])
+
+    def test_a_place_from_claude_during_an_outdated_replys_view_switch_wins(self):
+        # Claude's place lands (S.navN) while setView() loads "All changes" for the outdated thread.
+        setup = """
+async function setView(view){ S.seq++; S.view = S.gh.view = view; S.navN = (S.navN || 0) + 1; }
+function draftElement(id){ return drawn(id); }
+"""
+        out = self.run_page(f"S.view = 'c1'; S.gh = {{view: 'c1', threads: [], drafts: [{json.dumps(self.REPLY)}]}};"
+                            " api = async () => ({threads: [{id: 5, anchor: null}]});"
+                            " await showDraft('r1'); return scrolled;", self.NAMES, setup)
+        self.assertEqual(out, [])
+
+    def test_a_draft_on_another_head_than_the_page_says_so_in_the_card(self):
+        # A pull or a commit moved HEAD; the page or the drafts may be the older side.
+        html = self.run_page(f"S.gh = {{pr: {{number: 1, title: 't'}}, threads: [],"
+                             f" drafts: [{json.dumps({**self.ON_COMMIT, 'head': 'o' * 40})}]}}; openReview(false);"
+                             " return $('#reviewcard').innerHTML;", self.CARD_NAMES, self.CARD_STUBS)
+        self.assertIn("another head than the page shows; reload the page", html)
+
+    def test_every_draft_the_page_may_show_is_a_link(self):
+        # A reply is a link even when this view does not list its thread: the click finds it or says why.
+        drafts = [self.ON_COMMIT, {**self.ON_COMMIT, "id": "moved", "move_error": "the lines changed"},
+                  {**self.ON_COMMIT, "id": "old", "head": "o" * 40},
+                  self.REPLY, {**self.REPLY, "id": "r2", "reply_to": 6}]
+        html = self.run_page(f"S.gh = {{pr: {{number: 1, title: 't'}}, threads: [{{id: 5, path: 'x.py'}}],"
+                             f" drafts: {json.dumps(drafts)}}}; openReview(false); return $('#reviewcard').innerHTML;",
+                             self.CARD_NAMES, self.CARD_STUBS)
+        self.assertEqual(re.findall(r'data-rdraft="(\w+)"', html), ["d1", "r1", "r2"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class ShowLineTest(unittest.TestCase):
+    """The page's showLine() in node on a file whose hunks show lines 1-3 and whose "Whole file" shows 1-20."""
+
+    def show_line(self, call, whole_button=True):
+        """[what the showLine() call returned, how many times it loaded "Whole file"]."""
+        page = """
+const S = {seq: 1, diff: {files: [{new_path: 'a.txt', status: 'M', flat: [1, 2, 3].map(number => ({t: ' ', o: number, n: number}))}]}};
+const toggled = [], innerHeight = 900, document = {getElementById: () => ({classList: {remove(){}}})};
+function ensureTable(){} function scrollBy(){} function flashRow(){}
+function $(selector){
+  if (selector.startsWith('[data-whole')) return WHOLE_BUTTON ? {} : null;
+  return {closest(){ return {}; }, getBoundingClientRect(){ return {top: 0}; }};
+}
+async function toggleWhole(i){ toggled.push(i); S.diff.files[i].whole = true; S.diff.files[i].flat = Array.from({length: 20}, (_, k) => ({t: ' ', o: k + 1, n: k + 1})); }
+""".replace("WHOLE_BUTTON", "true" if whole_button else "false")
+        script = (page + page_source(["filePath", "lineAt", "showLine"])
+                  + f"(async () => {{ const shown = await {call}; process.stdout.write(JSON.stringify([shown, toggled.length])); }})();")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_a_range_that_ends_past_the_hunks_loads_whole_file(self):
+        # A pending comment's row sits at its range's end, which only "Whole file" shows.
+        self.assertEqual(self.show_line("showLine('a.txt', 2, 20)"), [True, 1])
+
+    def test_a_line_in_the_hunks_needs_no_whole_file(self):
+        self.assertEqual(self.show_line("showLine('a.txt', 2)"), [True, 0])
+        self.assertEqual(self.show_line("showLine('a.txt', 2, 3)"), [True, 0])
+
+    def test_without_a_whole_file_button_only_lines_in_the_hunks_show(self):
+        self.assertEqual(self.show_line("showLine('a.txt', 2, 20)", whole_button=False), [True, 0])
+        self.assertEqual(self.show_line("showLine('a.txt', 9)", whole_button=False), [False, 0])
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
@@ -5305,22 +6014,26 @@ function setTimeout(){}
         self.assertEqual(out, [{"failed": False, "partial": True, "error": "HTTP 502", "prv_error": None}]
                          + [{"failed": False, "partial": True, "error": "HTTP 502", "prv_error": "Failed to fetch"}] * 2)
 
-    def github_cards(self, replies):
-        """The GitHub card after each loadGitHub(); replies is JavaScript, an Error stands for prv not answering."""
+    def github_cards(self, replies, overrides=""):
+        """The GitHub card after each loadGitHub(), and the rows drawn under diff lines (lowestRow() in overrides);
+        replies is JavaScript, an Error stands for prv not answering. overrides: JavaScript functions that replace the
+        stubs and page functions of the same name."""
         stubs = r"""
 const S = {view: 'all', seq: 1, diff: {files: []}, meta: {commits: []}}, SINCE = 'since:', cards = [];
 const parts = {}, document = {querySelectorAll: () => []};
-function $(selector){ return parts[selector] ||= {innerHTML: '', hidden: false, classList: {toggle(){}}}; }
+function $(selector){ return parts[selector] ||= {innerHTML: '', hidden: false, classList: {toggle(){}},
+                                              querySelectorAll: () => [], querySelector: () => null}; }
 function setMenu(){} function renderStatus(){} function setTitle(){} function ghFoldLabel(){} function setTimeout(){}
 function ghFoldMap(){ return {}; } function headDrafts(){ return []; } function ghThreadHtml(){ return ''; }
 const replies = REPLIES;
 async function api(){ const reply = replies.shift(); if (reply instanceof Error) throw reply; return reply; }
 """.replace("REPLIES", replies)
-        functions = "".join(re.search(rf"^((async )?function {name}\(.*?\n}}\n|const {name} = [^\n]*\n)", prv.PAGE, re.S | re.M).group(0)
-                            for name in ("esc", "ext", "menuState", "statusPr", "loadGitHub", "renderGitHub", "drawGitHub"))
-        script = stubs + functions + ("(async () => { while (replies.length) { await loadGitHub();"
-                                      " cards.push({html: $('#ghcard').innerHTML, hidden: $('#ghcard').hidden, menu: !$('#menu').hidden}); }"
-                                      " process.stdout.write(JSON.stringify(cards)); })();")
+        functions = page_source(["esc", "ext", "menuState", "statusPr", "loadGitHub", "renderGitHub", "writeKeepingFolds",
+                                 "drawGitHub"])
+        script = stubs + functions + overrides + ("(async () => { while (replies.length) { await loadGitHub();"
+                                                  " cards.push({html: $('#ghcard').innerHTML, hidden: $('#ghcard').hidden,"
+                                                  " menu: !$('#menu').hidden, rows: $('#rows').innerHTML}); }"
+                                                  " process.stdout.write(JSON.stringify(cards)); })();")
         return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
 
     def test_page_keeps_polling_while_prv_will_read_again_by_itself(self):
@@ -5381,6 +6094,19 @@ function clearTimeout(timer){ cleared.push(timer); }
                                         " process.stdout.write(JSON.stringify({delays, cleared})); })();")
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(out, {"delays": [30000, 2000], "cleared": [1]})
+
+    def test_a_pending_comment_row_names_its_file_and_range(self):
+        overrides = r"""
+function headDrafts(drafts){ return drafts; }
+function draftLines(draft){ return {path: 'src/a.py', end: {side: 'new', line: 21}}; }
+function lineK(){ return ['a.py', 7]; } function colCount(){ return 3; } function rangeRef(){ return '20-21'; }
+function lowestRow(){ return {insertAdjacentHTML(where, html){ $('#rows').innerHTML += html; }}; }
+function ghDraftHtml(draft){ return draft.body; }
+"""
+        card = self.github_cards("[{pr: null, fetched: 1, fresh: true, threads: [], drafts: [{id: 'd1', body: 'my comment'}]}]",
+                                 overrides)[0]
+        self.assertIn("GitHub · a.py:20-21", card["rows"])
+        self.assertIn("my comment", card["rows"])
 
     def test_github_card_gives_no_pr_hint_after_a_read_that_failed(self):
         # The read failed, so it does not know whether a PR exists: "start prv with --pr N" would be wrong advice.
@@ -5731,15 +6457,24 @@ let showLine = async (path, line) => { log.push(`show:${line}`); return true; };
 const place = (line, more) => ({path: 'a.txt', line, end: line, view: 'all', side: 'new', head: 'c'.repeat(40), ...more});
 """
 
-    def run_js(self, body):
-        names = ["filePath", "lineAt", "navLabel", "navAsk", "headSha", "goPlace", "navJump", "showPlace"]
-        # One-line functions first: the multi-line pattern would run on to the next function's closing brace.
-        fns = "".join(re.search(rf"^(?:async )?function {n}\([^\n]*}}\n|^(?:async )?function {n}\(.*?\n}}\n",
-                                prv.PAGE, re.S | re.M).group(0) for n in names)
+    # Pending comment d1 on head line 3, which only "All changes" draws; revealWhenDrawn() logs "reveal".
+    CARD_CLICK_STUBS = r"""
+function backFrom(){ return null; } function pushBack(){} async function revealWhenDrawn(){ log.push('reveal'); }
+S.gh = {view: 'all', drafts: [{id: 'd1', path: 'a.txt', head: 'c'.repeat(40), start: {side: 'new', line: 3},
+                               end: {side: 'new', line: 3}}]};
+"""
+    CARD_CLICK_NAMES = ["headDrafts", "draftLines", "canShowDraft", "lineDraftPlace", "showDraft"]
+
+    def run_js(self, body, more_names=(), more_stubs=""):
+        """{"log", "marked"} after body runs behind STUBS, more_stubs, the page functions goPlace() needs and
+        more_names. The page functions come last, so more_stubs cannot replace one."""
+        names = ["filePath", "lineAt", "navLabel", "navAsk", "headSha",
+                 "pageHasUnsavedText", "goPlace", "navJump", "clearNavMarks", "showPlace", *more_names]
+        fns = page_source(names)
         lets = "".join(re.findall(r"^let nav\w+ = .*\n", prv.PAGE, re.M))
-        js = (self.STUBS + lets + fns + "(async () => { try {" + body + "} catch(e){ log.push('error:' + e.message); }"
-              "await tick(100); process.stdout.write(JSON.stringify({log, marked: marked()})); })();")
-        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+        script = (self.STUBS + more_stubs + lets + fns + "(async () => { try {" + body + "} catch(e){ log.push('error:' + e.message); }"
+                  "await tick(100); process.stdout.write(JSON.stringify({log, marked: marked()})); })();")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
 
     def test_a_place_in_the_view_being_loaded_waits_for_its_diff(self):
         # At page start, or after Refresh: S.view is set, S.diff is still null.
@@ -5756,6 +6491,62 @@ const place = (line, more) => ({path: 'a.txt', line, end: line, view: 'all', sid
         r = self.run_js("composers = [{value: ' '}]; await goPlace(place(2, {view: 'c'.repeat(40)}));"
                         "composers = [{value: 'x'}]; await goPlace(place(3, {view: 'c'.repeat(40)}));")
         self.assertEqual(r["log"], ["view:c", "show:2", "note:Claude: a.txt:2", "show:3", "note:Claude: a.txt:3"])
+
+    def test_a_range_from_removed_to_added_lines_marks_every_row_between(self):
+        # A draft from removed line 2 to added line 3: the rows of the removed lines and of added line 2 are part of it.
+        r = self.run_js("S.diff = {files: [{new_path: 'a.txt', status: 'M', flat: [{t: ' ', o: 1, n: 1}, {t: '-', o: 2},"
+                        " {t: '-', o: 3}, {t: '+', n: 2}, {t: '+', n: 3}, {t: ' ', o: 4, n: 4}]}]};"
+                        " await showPlace(place(3, {rangeStart: {side: 'old', line: 2}}));")
+        self.assertEqual(sorted(r["marked"]), ["0:1", "0:2", "0:3", "0:4"])
+
+    def test_a_draft_from_a_context_line_to_a_removed_line_shows_its_rows(self):
+        # gh_range() stores such a draft of "All changes" with the context line's old number as its start.
+        flat = ("S.diff = {files: [{new_path: 'a.txt', status: 'M', flat: [{t: ' ', o: 1, n: 1}, {t: '-', o: 2, n: null},"
+                " {t: '-', o: 3, n: null}, {t: '+', o: null, n: 2}, {t: ' ', o: 4, n: 3}]}]};")
+        result = self.run_js(flat + "log.push('shown:' + await showPlace(place(1, {side: 'old', end: 3,"
+                             " rangeStart: {side: 'old', line: 1}, endMustShow: true, link: true})));")
+        self.assertEqual(result["log"], ["shown:true"])
+        self.assertEqual(sorted(result["marked"]), ["0:0", "0:1", "0:2"])
+        # The same lines in a commit's view, where the draft keeps the page's start on the new side.
+        result = self.run_js(flat + "log.push('shown:' + await showPlace(place(3, {side: 'old', end: 3,"
+                             " rangeStart: {side: 'new', line: 1}, endMustShow: true, link: true})));")
+        self.assertEqual(result["log"], ["shown:true"])
+        self.assertEqual(sorted(result["marked"]), ["0:0", "0:1", "0:2"])
+
+    def test_a_review_card_click_during_a_jump_survives_only_the_jumps_own_view_switch(self):
+        # A link's jump to a commit runs when the reviewer clicks a pending comment that only "All changes" shows.
+        # The jump's own view switch keeps the click. A view picked during the jump ends it, also within the 600 ms
+        # after the click in which countUserAct() counts no click.
+        click = "const jump = goPlace(place(2, {view: 'c'.repeat(40), link: true})); const click = showDraft('d1');"
+        result = self.run_js(click + " await jump; await click;", self.CARD_CLICK_NAMES, self.CARD_CLICK_STUBS)
+        self.assertEqual(result["log"], ["view:c", "show:2", "view:a", "show:3", "reveal"])
+        result = self.run_js(click + " await tick(1); setView('d'.repeat(40)); await jump; await click;", self.CARD_CLICK_NAMES, self.CARD_CLICK_STUBS)
+        self.assertEqual(result["log"], ["view:c", "view:d"])
+
+    def test_a_view_picked_before_a_jumps_own_switch_ends_a_review_card_click(self):
+        # The jump's later switch replaces the reviewer's pick, yet the pick still ends the click.
+        # A jump in this view holds the queue in its "Whole file" fetch; a jump to a commit waits behind it.
+        result = self.run_js("showLine = async (path, line) => { log.push(`show:${line}`); await tick(30); return true; };"
+                             " const first = goPlace(place(2, {link: true})); await tick(1);"
+                             " const second = goPlace(place(2, {view: 'e'.repeat(40), link: true}));"
+                             " const click = showDraft('d1'); await tick(1); setView('d'.repeat(40));"
+                             " await first; await second; await click;", self.CARD_CLICK_NAMES, self.CARD_CLICK_STUBS)
+        self.assertEqual(result["log"], ["show:2", "view:d", "view:e", "show:2"])
+        # Claude's place after a commit reloads "All changes" once loadMeta() ends; the reviewer picks commit d
+        # before that.
+        result = self.run_js("loadMeta = async () => { await tick(3); };"
+                             " const jump = goPlace(place(2, {head: 'd'.repeat(40)})); const click = showDraft('d1');"
+                             " await tick(1); setView('d'.repeat(40)); await jump; await click;", self.CARD_CLICK_NAMES, self.CARD_CLICK_STUBS)
+        self.assertEqual(result["log"], ["view:d", "view:a", "show:2", "note:Claude: a.txt:2"])
+
+    def test_only_a_draft_range_asks_showline_for_its_end(self):
+        # A pending comment's row sits at the range's end; showLine() loads "Whole file" when only that is missing.
+        # Other places, such as a prv goto range, show the hunks they need and leave "Whole file" alone.
+        show = "showLine = async (path, line, through) => { log.push(`show:${line}-${through}`); return true; };"
+        result = self.run_js(show + "await goPlace(place(1, {end: 3, endMustShow: true}));")
+        self.assertIn("show:1-3", result["log"])
+        result = self.run_js(show + "await goPlace(place(1, {end: 3}));")
+        self.assertIn("show:1-1", result["log"])
 
     def test_a_later_place_wins_over_a_slower_earlier_one(self):
         # The first jump's "Whole file" fetch ends after the second jump.

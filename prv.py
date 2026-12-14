@@ -8166,7 +8166,7 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 .thread.gh.draft{border-left-color:var(--accent)}
 .thread.gh.folded>:not(.thead){display:none}
 .thread.gh.folded>.m.gh.draft{display:block}.thread.gh.folded>.ghcomposer{display:flex}
-.m.gh.draft{background:var(--bg2)}
+.m.gh.draft{background:var(--bg2)}.m.gh.draft.flash{background:var(--sel)}
 .m.gh a[data-ghedit],.m.gh a[data-ghdel],.m.gh a[data-ghpost],.ghact a,#reviewcard a[data-ghdel]{cursor:pointer;color:var(--accent)}
 .ghact{padding:4px 10px;font-size:12px}
 .ghcomposer{padding:6px 10px;display:flex;flex-direction:column;gap:6px}
@@ -8175,7 +8175,7 @@ header .ghlinks:empty,header .prtitle:empty{display:none}
 .mdpreview .muted{color:var(--muted)}
 [data-previewtoggle]{cursor:pointer;color:var(--accent);align-self:center}
 .ghcomposer textarea,#reviewcard textarea{width:100%;min-height:64px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:6px}
-#reviewcard ul{margin:6px 0;padding-left:18px}#reviewcard .warn{color:var(--warn)}#reviewcard label{display:inline-flex;gap:4px;align-items:center}
+#reviewcard ul{margin:6px 0;padding-left:18px}#reviewcard a[data-rdraft]{cursor:pointer;color:var(--accent)}#reviewcard a[data-rdraft]:hover{text-decoration:underline}#reviewcard .warn{color:var(--warn)}#reviewcard label{display:inline-flex;gap:4px;align-items:center}
 button{font:inherit;font-size:13px;padding:4px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);cursor:pointer}
 button:hover{background:var(--bg2)}
 button.primary{background:#1f883d;border-color:#1f883d;color:#fff}
@@ -9041,6 +9041,13 @@ function lowestRow(fi, a, b){
 function lineRef(p){ return `${p.side === 'old' ? 'L-' : 'L'}${p.line}`; }
 // The line drafts numbered for head. A draft with move_error may keep head when only the base moved.
 function headDrafts(drafts, head){ return drafts.filter(draft => draft.path && draft.head === head && !draft.move_error); }
+function draftLines(draft, view){
+  // Where view shows a draft from headDrafts(): {path, start, end}, or null. A draft written in a commit's view
+  // shows there, and in "All changes" on the same lines at the head unless a later commit changes them. An older
+  // draft (no draft.on) has the head's lines.
+  if (draft.commit === view) return {path: draft.cpath || draft.path, start: draft.cstart, end: draft.cend};
+  return view === 'all' ? (draft.on ? draft.shown || null : draft) : null;
+}
 function rangeRef(a){
   return a.start.side === a.end.side && a.start.line === a.end.line ? lineRef(a.end) : `${lineRef(a.start)}–${lineRef(a.end)}`;
 }
@@ -9742,9 +9749,13 @@ async function loadGitHub(){
                   'fetched', 'fresh', 'error', 'disabled'];
     g = {...Object.fromEntries(kept.map(key => [key, S.gh?.[key]])), prv_error: e.message};
   }
-  if (S.seq !== seq) return;
+  // S.view changes within one seq only when setView() writes a typed short sha in full, and setView() then reads
+  // GitHub again.
+  if (S.seq !== seq || S.view !== v) return;
   // A read prv started by itself can run and end between two polls, so it shows only as a new read time.
   const ended = !g.fetching && (S.gh?.fetching || (S.gh?.reread_pending && g.fetched !== S.gh.fetched));
+  // The view the threads are placed for: S.gh outlives a view switch until the new view's read ends.
+  g.view = v;
   S.gh = g;
   renderGitHub();
   // The fetch may have read a new PR head or review, or pinned the reviewed commit: an open tips list reads them.
@@ -9825,16 +9836,13 @@ function drawGitHub(){
     const row = lowestRow(at[0], at[1], at[1]);
     row.insertAdjacentHTML('afterend', `<tr class="trow ghrow" data-gh="${ti}"><td colspan="${colCount(row)}">${ghThreadHtml(t, ti, `GitHub · ${esc(t.path.split('/').pop())}:${lineRef(t.anchor)}`, fm)}</td></tr>`);
   });
-  // A draft written in a commit's view shows there, on the commit's lines, and in "All changes" on the same
-  // lines at the head unless a later commit changes them. An older draft (no d.on) has the head's lines.
   // The server renumbers a draft written on another HEAD or base for this one; only the Review card lists one it cannot move.
   for (const d of headDrafts(g.drafts || [], S.meta?.commits.at(-1)?.sha)) {
-    const r = d.commit === S.view ? {path: d.cpath || d.path, start: d.cstart, end: d.cend}
-      : S.view === 'all' ? (d.on ? d.shown : d) : null;
-    const at = r && lineK({path: r.path, side: r.end.side, line: r.end.line});
+    const lines = draftLines(d, S.view);
+    const at = lines && lineK({path: lines.path, side: lines.end.side, line: lines.end.line});
     if (!at) continue;
     const row = lowestRow(at[0], at[1], at[1]);
-    row.insertAdjacentHTML('afterend', `<tr class="trow ghrow ghdraft"><td colspan="${colCount(row)}"><div class="thread gh draft"><div class="thead"><span>GitHub · ${esc(r.path.split('/').pop())}:${rangeRef(r)}</span></div>${ghDraftHtml(d)}</div></td></tr>`);
+    row.insertAdjacentHTML('afterend', `<tr class="trow ghrow ghdraft"><td colspan="${colCount(row)}"><div class="thread gh draft"><div class="thead"><span>GitHub · ${esc(lines.path.split('/').pop())}:${rangeRef(lines)}</span></div>${ghDraftHtml(d)}</div></td></tr>`);
   }
   ghFoldLabel();
   // A commit view gets only the threads on its own lines, inline; the card belongs to the PR's views.
@@ -9854,18 +9862,26 @@ function drawGitHub(){
   if (g.fetching) parts.push('<span class="spin">Reading GitHub</span>');
   else if (g.fetched) parts.push('read ' + esc(new Date(g.fetched * 1000).toLocaleString()));
   h += `<div class="xmeta"><span>${parts.join(' · ')}</span><span class="sp"></span>${g.fetching ? '' : '<button data-ghrefresh>Read GitHub again</button>'}</div>`;
-  if (loose.length) h += `<details ${S.view === 'all' ? 'open' : ''}><summary>Review threads not beside the diff (${loose.length}): outdated, or on lines this diff does not show</summary>${loose.map(ti => {
+  if (loose.length) h += `<details data-fold="loose" ${S.view === 'all' ? 'open' : ''}><summary>Review threads not beside the diff (${loose.length}): outdated, or on lines this diff does not show</summary>${loose.map(ti => {
     const t = threads[ti];
     return ghThreadHtml(t, ti, `${esc(t.path)}:${t.line ?? t.original_line ?? ''}${t.line == null ? ' · outdated' : ''}`, fm,
       `<pre class="ghhunk">${esc(t.hunk.split('\n').slice(-6).join('\n'))}</pre>`);
   }).join('')}</details>`;
-  if (conv.length) h += `<details><summary>Conversation (${conv.length})</summary>${conv.map((c, ci) => `<div class="thread gh"><div class="thead"><span>@${esc(c.user)}</span><span class="sp"></span><a data-ghconv="${ci}">Discuss with Claude</a></div>${ghComments([c])}</div>`).join('')}</details>`;
+  if (conv.length) h += `<details data-fold="conv"><summary>Conversation (${conv.length})</summary>${conv.map((c, ci) => `<div class="thread gh"><div class="thead"><span>@${esc(c.user)}</span><span class="sp"></span><a data-ghconv="${ci}">Discuss with Claude</a></div>${ghComments([c])}</div>`).join('')}</details>`;
   // Polls rebuild the same card; skip the write so open <details> and a text selection survive.
-  if (el._html !== h) { el.innerHTML = h; el._html = h; }
+  if (el._html !== h) writeKeepingFolds(el, h);
   el.hidden = false;
+}
+function writeKeepingFolds(card, html){
+  // A changed card keeps the lists the reviewer, or a Review card click, opened: a since view folds them at first.
+  const opened = [...card.querySelectorAll('details[data-fold]')].filter(list => list.open).map(list => list.dataset.fold);
+  card.innerHTML = html;
+  card._html = html;
+  for (const fold of opened) card.querySelector(`details[data-fold="${fold}"]`)?.setAttribute('open', '');
 }
 // GitHub threads hidden beside the diff, per browser and repository, as the hidden Claude threads.
 function ghHidden(){ return !!S.meta && ls.get('prv:ghhide:' + S.meta.root) === '1'; }
+function setGhHidden(hidden){ ls.set('prv:ghhide:' + S.meta.root, hidden ? '1' : '0'); ghFoldLabel(); }
 function ghFoldLabel(){
   const hidden = ghHidden();
   document.body.classList.toggle('ghhide', hidden);
@@ -9913,8 +9929,7 @@ $('#ghresolved').addEventListener('click', () => {
 });
 $('#ghfold').addEventListener('click', () => {
   const a = S.diff && pageAnchor();
-  ls.set('prv:ghhide:' + S.meta.root, ghHidden() ? '0' : '1');
-  ghFoldLabel();
+  setGhHidden(!ghHidden());
   if (a) keepAnchor(a);
 });
 function ghDraftHtml(d){
@@ -9967,27 +9982,210 @@ function openReview(keep){
   const body = keep ? $('.rbody', c)?.value || '' : '', ev = keep ? $('input[name=rev]:checked', c)?.value : 'COMMENT';
   const preview = keep && previewOpen(c), height = keep && $('.rbody', c)?.style.height;
   const where = d => (d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`)
-    + (d.move_error ? ` <span class="warn">cannot move: ${esc(d.move_error)}</span>` : '');
+    + (d.move_error ? ` <span class="warn">cannot move: ${esc(d.move_error)}</span>`
+      : d.path && !canShowDraft(d) ? ' <span class="warn">placed on another head than the page shows; reload the page</span>' : '');
+  const listItem = draft => {
+    const label = `${where(draft)}: ${esc(draft.body.split('\n')[0].slice(0, 120))}`;
+    const entry = canShowDraft(draft)
+      ? `<a data-rdraft="${esc(draft.id)}" title="Show this comment and its lines">${label}</a>` : label;
+    return `<li>${entry} <a data-ghdel="${esc(draft.id)}">delete</a></li>`;
+  };
   $('#pushcard').hidden = $('#pullcard').hidden = true;
   if (!keep) $('#statuscard').hidden = true;  // keep: a redraw after a draft change leaves the status card over Review
   c.innerHTML = `<div><b>Review of PR #${g.pr.number}</b> ${esc(g.pr.title)}</div>`
-    + (ds.length ? `<ul>${ds.map(d => `<li>${where(d)}: ${esc(d.body.split('\n')[0].slice(0, 120))} <a data-ghdel="${esc(d.id)}">delete</a></li>`).join('')}</ul>`
+    + (ds.length ? `<ul>${ds.map(listItem).join('')}</ul>`
       : `<div class="muted">No pending comments. You can still ${g.own ? 'comment on' : 'comment on, approve or request changes to'} the PR as a whole.</div>`)
     + `<textarea class="rbody" placeholder="Summary (optional when there are line comments)">${esc(body)}</textarea>`
     // GitHub refuses Approve and Request changes from the PR's author.
     + `<div class="row">${[['COMMENT', 'Comment'], ...(g.own ? [] : [['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']])].map(([v, l]) => `<label><input type="radio" name="rev" value="${v}" ${v === ev ? 'checked' : ''}> ${l}</label>`).join('')}`
-    + `<span class="sp"></span><a data-previewtoggle>Preview</a><button data-rclose>Close</button><button class="primary" data-rsubmit>Submit review</button></div><div class="rout"></div>`;
+    + `<span class="sp"></span><a data-previewtoggle>Preview</a><button data-rclose>Close</button><button class="primary" data-rsubmit${S.reviewPosting ? ' disabled' : ''}>Submit review</button></div><div class="rout"></div>`;
   c.hidden = false;
   if (height) $('.rbody', c).style.height = height;
   growTextarea($('.rbody', c));  // after the card shows: a hidden box has no height to measure
   if (preview) setPreview(c, true);
 }
-$('#ghreview').addEventListener('click', () => {
+function canShowDraft(draft){
+  // A line draft prv placed on this head, or a reply. Whether a view shows it is decided on click, so the card's
+  // links do not depend on the view or the last GitHub read.
+  return draft.reply_to != null || headDrafts([draft], S.meta?.commits.at(-1)?.sha).length > 0;
+}
+function pageHasUnsavedText(){ return [...document.querySelectorAll('#main textarea')].some(box => box.value.trim()); }
+async function showDraft(id){
+  // A click in the Review card's list: shows the pending comment and marks its lines.
+  // A later click, a place from a link or from Claude, or the reviewer's own scrolling, clicking or typing stops
+  // this click.
+  const clickN = S.draftN = (S.draftN || 0) + 1, from = backFrom(), navAtClick = S.navN, actsAtClick = S.userActs;
+  const seqAtClick = S.seq, jumpSwitchesAtClick = S.jumpSwitches || 0;
+  // goPlace() numbers its own jump in S.navN, so after it only a newer click or the reviewer's own acts end this one.
+  const clickStands = () => S.draftN === clickN && S.userActs === actsAtClick;
+  const stopped = () => !clickStands() || S.navN !== navAtClick;
+  // Wait for a running jump, which would otherwise scroll after this click. A view the reviewer picks meanwhile
+  // ends this click, also within the 600 ms in which countUserAct() counts no click; a jump's own switch does not.
+  // Each setView() adds one to S.seq, so any step a jump's switch does not account for is another switch.
+  await navQueue;
+  if (stopped() || S.seq - seqAtClick !== (S.jumpSwitches || 0) - jumpSwitchesAtClick) return;
+  // After the wait: a running jump that lands hides the note, and a poll may have changed the drafts meanwhile.
+  const draft = (S.gh?.drafts || []).find(pending => pending.id === id);
+  if (!draft) return navNote('This comment is no longer pending; press Review for the current list');
+  if (!canShowDraft(draft))
+    return navNote(draft.move_error ? `This comment cannot move to the new diff: ${draft.move_error}`
+      : 'This comment is on another head than the page shows; reload the page');
+  const seq = S.seq, movedOn = () => stopped() || S.seq !== seq;
+  const target = draft.reply_to == null ? lineDraftPlace(draft) : await replyPlace(draft, movedOn);
+  if (!target || movedOn()) return;
+  const {view, place} = target;
+  if (view !== S.view && pageHasUnsavedText())
+    return navNote(`A box on the page has text that a switch to ${viewLabel(view)} would drop; save or cancel it first`);
+  // An earlier note would stay when the jump ends without one, as when the view fails to load. navJump() also
+  // hides it when a place lands.
+  $('#navnote').hidden = true;
+  if (place) {
+    const landed = await goPlace(place, true);
+    // The jump moved the page even when the reviewer's input meanwhile stops the click: Back returns, as after a link.
+    if (landed && from && S.seq === from.seq) pushBack(from);
+    if (!landed || !clickStands()) return;
+  } else {
+    // An outdated thread has no lines: the last place's marks, and its source popup, which navJump() hides when
+    // a place lands, would point elsewhere.
+    clearNavMarks();
+    hideSrc();
+    // No diff: the view still loads or its diff failed, and setView() reads GitHub only after the diff.
+    if (view !== S.view || !S.diff) {
+      // setView() numbers the view before its fetch, so a view the reviewer picks meanwhile ends the click.
+      const switching = setView(view), viewSeq = S.seq;
+      await switching;
+      if (S.seq !== viewSeq || stopped() || !S.diff) return;
+    }
+    // As after a link, Back returns here even when the comment never shows.
+    if (from && S.seq === from.seq) pushBack(from);
+  }
+  // The view's last read failed, so no thread is drawn, and a failed read stops the polls: read again for the reply.
+  if (draft.reply_to != null && S.gh?.view === S.view && S.gh.prv_error) loadGitHub();
+  await revealWhenDrawn(id, clickStands);
+}
+function lineDraftPlace(draft){
+  // The current view when draftLines() finds the draft there, else the draft's commit while in the range, else
+  // "All changes"; null after a note. A truncated range lists only its newest commits; a draft with "on" has its
+  // commit in the range, while an older draft's commit may have left it.
+  const inRange = !!draft.commit && (S.meta.commits.some(commit => commit.sha === draft.commit)
+    || !!S.meta.truncated && !!draft.on);
+  const view = draftLines(draft, S.view) ? S.view : inRange ? draft.commit : 'all';
+  const lines = draftLines(draft, view);
+  if (!lines) {
+    navNote(`No view shows the lines of this comment: commit ${draft.commit.slice(0, 7)} left the range`);
+    return null;
+  }
+  const {path, start, end} = lines;
+  // showPlace() marks line..end on one side; rangeStart adds the rows a range starting on the other side begins with.
+  // endMustShow: the draft's row sits at the range's end, which can lie past the hunks of a commit's view.
+  return {view, place: {view, path, side: end.side, line: start.side === end.side ? start.line : end.line,
+                        end: end.line, rangeStart: start, endMustShow: true, link: true}};
+}
+async function replyPlace(draft, movedOn){
+  // {view, place} at the reply's thread line; place is null for an outdated thread, which the GitHub card of
+  // view lists. Null after a note, or when movedOn() says the reviewer moved on during a read.
+  const find = threads => (threads || []).find(candidate => candidate.id === draft.reply_to);
+  // S.gh keeps the threads of the view the reviewer left, on that view's lines, until this view's read ends.
+  // A failed read keeps no threads.
+  let view = S.view;
+  const haveViewThreads = S.gh?.view === view && !S.gh.prv_error, readViews = haveViewThreads ? [] : [view];
+  let thread = haveViewThreads ? find(S.gh.threads) : undefined;
+  // A commit view lists only the threads on its lines, and a since view gives most threads no line; "All
+  // changes" has them on their lines.
+  if (view !== 'all') readViews.push('all');
+  let readError;
+  for (const readView of readViews) {
+    if (readView === 'all' && thread?.anchor) break;
+    let threads;
+    try { threads = (await api('/api/github?view=' + encodeURIComponent(readView))).threads; }
+    catch(e){
+      if (movedOn()) return null;
+      // prv refuses a since view of a sha missing here, yet "All changes" may still place the thread.
+      readError = e;
+      continue;
+    }
+    // The reviewer picked a view, or a link or prv goto landed, during the read: the jump would undo it.
+    if (movedOn()) return null;
+    // A read that answers clears an earlier failure: "All changes", read last, lists every thread, so a thread it
+    // lacks is not in prv's last GitHub read.
+    readError = undefined;
+    const found = find(threads);
+    if (found && (!thread || found.anchor)) { thread = found; view = readView; }
+  }
+  if (!thread) {
+    navNote(readError ? `Cannot read the GitHub threads: ${readError.message}`
+      : 'The thread of this reply is not in what prv last read from GitHub; Read GitHub again');
+    return null;
+  }
+  // goPlace() opens the thread's file even when it is marked Viewed or too large to show at first.
+  const anchor = thread.anchor;
+  return {view, place: anchor && {view, path: anchor.path, side: anchor.side, line: anchor.line, end: anchor.line,
+                                  link: true}};
+}
+async function revealWhenDrawn(id, clickStands){
+  const seq = S.seq, nav = S.navN;
+  // A new view draws its drafts and threads once its own GitHub read ends: poll every 100 ms for up to 15 s.
+  for (let tries = 0; tries < 150; tries++) {
+    if (S.seq !== seq || S.navN !== nav || !clickStands()) return;
+    if (!(S.gh?.drafts || []).some(pending => pending.id === id)) break;  // posted or deleted meanwhile
+    const element = S.gh?.view === S.view && draftElement(id);
+    if (element) return revealDraft(element);
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  // The last wait ends the loop without the check at its top.
+  if (S.seq !== seq || S.navN !== nav || !clickStands()) return;
+  const draft = (S.gh?.drafts || []).find(pending => pending.id === id);
+  if (!draft) navNote('This comment is no longer pending; press Review for the current list');
+  else if (S.gh.prv_error) navNote(`The comment did not show: cannot read from prv: ${S.gh.prv_error}`);
+  else if (!canShowDraft(draft)) navNote('The comment did not show: HEAD moved meanwhile; reload the page');
+  else if (S.gh.view !== S.view)
+    navNote('The comment did not show: prv is still reading GitHub for this view; click it again in a moment');
+  else navNote('The comment did not show: this view does not draw the lines it is on');
+}
+function revealDraft(element){
+  // An outdated thread is in the GitHub card's folded "not beside the diff" list.
+  element.closest('details')?.setAttribute('open', '');
+  // A reply's thread row is hidden in a file marked Viewed, and by Hide GitHub.
+  element.closest('.file')?.classList.remove('collapsed');
+  if (ghHidden() && element.closest('tr.ghrow:not(.ghdraft)')) setGhHidden(false);
+  element.scrollIntoView({block: 'center'});
+  flashRow(element);
+}
+function draftElement(id){ return document.querySelector(`#main .m.gh.draft[data-draft="${CSS.escape(id)}"]`); }
+function countUserAct(e){
+  // Counts the reviewer's own scrolling, clicking and typing, which stops a Review card click that still waits.
+  // Input other than a key press within 600 ms of the click, as a touchpad's scrolling that runs on, and a
+  // double-click's second press are the same click; a modifier key alone, as in Alt+Tab, is no act on the page.
+  if (e.type === 'keydown' && ['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) return;
+  const settling = e.type !== 'keydown' && performance.now() - (S.draftClickAt ?? -Infinity) < 600;
+  if (!settling && (e.type !== 'mousedown' || e.detail <= 1)) S.userActs = (S.userActs || 0) + 1;
+}
+for (const type of ['wheel', 'keydown', 'mousedown', 'touchstart'])
+  addEventListener(type, countUserAct, {capture: true, passive: true});
+function showDraftFromCard(id){
+  // The card would cover the code; Review reopens it with the summary as it was. While a review posts, the card
+  // stays open to show the outcome.
   const card = $('#reviewcard');
-  if (card.hidden) openReview(false);
+  S.draftClickAt = performance.now();
+  if (!S.reviewPosting) {
+    card.hidden = true;
+    card.dataset.keep = '1';
+  }
+  return showDraft(id);
+}
+function toggleReview(){
+  const card = $('#reviewcard');
+  if (card.hidden) {
+    // A click in its list set data-keep: keep the summary and verdict. A card closed another way opens fresh.
+    // openReview(true) leaves the status card.
+    openReview(card.dataset.keep === '1');
+    delete card.dataset.keep;
+    $('#statuscard').hidden = true;
+  }
   else if (!$('#statuscard').hidden) $('#statuscard').hidden = true;  // the status card covered Review, which now shows
   else card.hidden = true;
-});
+}
+$('#ghreview').addEventListener('click', toggleReview);
 async function submitReview(b){
   const c = $('#reviewcard'), ev = $('input[name=rev]:checked', c).value, body = $('.rbody', c).value, g = S.gh;
   const ds = g?.drafts || [], nl = ds.filter(d => d.path).length, nr = ds.length - nl;
@@ -9996,7 +10194,8 @@ async function submitReview(b){
     .filter(Boolean).join(', ') || 'no text';
   const label = {COMMENT: 'Comment', APPROVE: 'Approve', REQUEST_CHANGES: 'Request changes'}[ev];
   if (!confirm(`Post to GitHub PR #${g.pr.number} as "${label}": ${what}?`)) return;
-  b.disabled = true;
+  // reviewPosting, not the button: Close then Review, or a refused "post now", redraws the card meanwhile.
+  b.disabled = S.reviewPosting = true;
   const out = $('.rout', c);
   out.innerHTML = '<span class="spin">Posting to GitHub</span>';
   let posted = false;  // the review, with its summary and event
@@ -10006,8 +10205,9 @@ async function submitReview(b){
     out.innerHTML = `<div>Posted ${done.join(' and ')}.</div>` + r.errors.map(x => `<div class="warn">Still pending: ${esc(x)}</div>`).join('');
     posted = r.review != null;
   } catch(e){ out.innerHTML = `<div class="warn">${esc(e.message)}</div>`; }
-  b.disabled = false;
   await loadGitHub();
+  // After the GitHub read, so a list click meanwhile keeps the card open; before openReview() draws Submit.
+  b.disabled = S.reviewPosting = false;
   // Posted drafts leave the list; a posted review's summary and event reset, so Submit cannot repeat them.
   const res = out.innerHTML;
   // openReview(true) would leave the status card over Review; hide it so the outcome shows.
@@ -10047,6 +10247,8 @@ document.addEventListener('click', async e => {
     return loadGitHub();
   }
   if (e.target.closest('#reviewcard [data-rclose]')) { $('#reviewcard').hidden = true; return; }
+  const draftLink = e.target.closest('#reviewcard [data-rdraft]');
+  if (draftLink) return showDraftFromCard(draftLink.dataset.rdraft);
   const sb = e.target.closest('#reviewcard [data-rsubmit]');
   if (sb && !sb.disabled) return submitReview(sb);
 });
@@ -10735,21 +10937,21 @@ function defPop(e, html){
   p.style.left = Math.max(8, Math.min(e.clientX, innerWidth - p.offsetWidth - 8)) + 'px';
   p.style.top = (e.clientY + 16 + p.offsetHeight < innerHeight ? e.clientY + 16 : Math.max(8, e.clientY - p.offsetHeight - 8)) + 'px';
 }
-async function showLine(path, line){
-  // A new-side line of a file in this view; "Whole file" when the hunks do not show it. False when it cannot show it.
+async function showLine(path, line, through = line){
+  // Shows a new-side line of a file in this view, loading "Whole file" when the hunks miss line or through, the
+  // range's end where a pending comment's row sits. False when it cannot show line.
   const i = S.diff.files.findIndex(f => filePath(f) === path && f.status !== 'D');
   if (i < 0) return false;
   const f = S.diff.files[i], el = document.getElementById('f' + i), seq = S.seq;
   el.classList.remove('collapsed');
   ensureTable(i);
-  const find = () => f.flat ? f.flat.findIndex(l => lineAt(l, 'new', line)) : -1;
-  let k = find();
-  if (k < 0 && !f.whole) {
-    const btn = $(`[data-whole="${i}"]`, el);
-    if (!btn) return false;
+  const find = target => f.flat ? f.flat.findIndex(entry => lineAt(entry, 'new', target)) : -1;
+  let k = find(line);
+  const btn = !f.whole && (k < 0 || find(through) < 0) && $(`[data-whole="${i}"]`, el);
+  if (btn) {
     await toggleWhole(i, btn);
     if (S.seq !== seq) return true;  // another view: nothing of this one to show
-    k = find();
+    k = find(line);
   }
   const td = k >= 0 && $(`#f${i} td.code[data-k="${k}"]`);
   if (!td) return false;
@@ -11372,9 +11574,12 @@ async function navJump(p, force, n){
     if (S.navN !== n) return;
     if (!viewOk(p.view)) return navNote(`${navAsk(p)} ${navLabel(p)} in a view this page does not have; refresh`);
     // Switching views drops the composers; keep a text being written.
-    if (!force && [...document.querySelectorAll('#main textarea')].some(t => t.value.trim()))
+    if (!force && pageHasUnsavedText())
       return navNote(`${navAsk(p)} ${navLabel(p)} in ${viewLabel(p.view)}`, p);
-    await setView(p.view);
+    // S.jumpSwitches counts this switch: showDraft() keeps a Review card click that waited only for jumps' switches.
+    const switching = setView(p.view);
+    S.jumpSwitches = (S.jumpSwitches || 0) + 1;
+    await switching;
     if (S.navN !== n || S.view !== p.view || !S.diff) return;
   }
   const seq = S.seq, ok = await showPlace(p);
@@ -11396,26 +11601,39 @@ async function navJump(p, force, n){
   return false;
 }
 let navMarked = [];
-async function showPlace(p){
-  // Scrolls to the place and marks its lines. False when this view's diff cannot show it.
+function clearNavMarks(){
   navMarked.forEach(tr => tr.classList.remove('navhl'));
   navMarked = [];
+}
+async function showPlace(p){
+  // Scrolls to the place and marks its lines. False when this view's diff cannot show it.
+  clearNavMarks();
   const i = S.diff.files.findIndex(f => filePath(f) === p.path && (p.side === 'old' || f.status !== 'D'));
   if (i < 0) return false;
   const f = S.diff.files[i], seq = S.seq;
-  const row = ln => { const k = f.flat ? f.flat.findIndex(l => lineAt(l, p.side, ln)) : -1;
-                      return k >= 0 ? $(`#f${i} td.code[data-k="${k}"]`)?.closest('tr') : null; };
-  if (p.side === 'old') {  // removed lines are always in the hunks
+  const rowOfEntry = k => $(`#f${i} td.code[data-k="${k}"]`)?.closest('tr');
+  // gh_range() stores a draft from a context line to a removed line with the context line's old number, as
+  // GitHub takes it; lineAt() finds old numbers only on removed rows.
+  const isLine = (entry, side, line) => side === 'old' ? entry.t !== '+' && entry.o === line : lineAt(entry, side, line);
+  const rowOfLine = line => { const k = f.flat ? f.flat.findIndex(entry => isLine(entry, p.side, line)) : -1;
+                              return k >= 0 ? rowOfEntry(k) : null; };
+  if (p.side === 'old') {  // removed lines, and a draft's context lines, are always in the hunks
     document.getElementById('f' + i).classList.remove('collapsed');
     ensureTable(i);
-    const tr = row(p.line);
+    const tr = rowOfLine(p.line);
     if (!tr) return false;
     scrollBy(0, tr.getBoundingClientRect().top - innerHeight / 3);
     flashRow(tr);
-  } else if (!await showLine(p.path, p.line) || S.seq !== seq) return false;
-  for (let ln = p.line; ln <= Math.min(p.end, p.line + 500); ln++) {
-    const tr = row(ln);
-    if (tr) { tr.classList.add('navhl'); navMarked.push(tr); }
+  } else if (!await showLine(p.path, p.line, p.endMustShow ? p.end : p.line) || S.seq !== seq) return false;
+  const mark = row => { if (row && !navMarked.includes(row)) { row.classList.add('navhl'); navMarked.push(row); } };
+  for (let line = p.line; line <= Math.min(p.end, p.line + 500); line++) mark(rowOfLine(line));
+  // rangeStart: a range from removed to added lines, or in a commit's view from a context line to removed ones;
+  // mark every row between them.
+  if (p.rangeStart && p.rangeStart.side !== p.side && f.flat) {
+    const first = f.flat.findIndex(entry => isLine(entry, p.rangeStart.side, p.rangeStart.line));
+    const last = f.flat.findIndex(entry => isLine(entry, p.side, p.end));
+    if (first >= 0)
+      for (let k = first; k <= Math.min(last, first + 500); k++) mark(rowOfEntry(k));
   }
   return true;
 }

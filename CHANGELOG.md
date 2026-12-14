@@ -2,6 +2,15 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-15
+
+- **Review** card: a click on a pending comment shows it and marks its lines, in the view that has
+  them. A pending reply goes to its thread's line, and turns off **Hide GitHub** when Hide GitHub
+  hides the thread. The click closes the card so it does not cover the code; **Review** brings it
+  back with the summary and the chosen verdict kept. **← Back** returns to where you were when the
+  click stays in the same view. Scrolling, clicking or typing before the jump starts stops the click;
+  the same input during the jump keeps the click from scrolling on to the comment.
+
 ## 2026-12-14
 
 - In a commit's view, **Ask about this view** asks about that commit again. Its **Whole PR** box
