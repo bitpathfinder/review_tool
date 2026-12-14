@@ -4,6 +4,9 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-14
 
+- The header shows what Claude's runs for this checkout cost in all, at list price, and their
+  tokens. Hover over it for the tokens by type and the cost of each kind of run. Thread answers
+  and the explanation, review and call paths cards do not show a cost of their own.
 - PR status: after a Push, the card says when GitHub still reports the old head. prv then reads GitHub
   again by itself 5 seconds later and, if GitHub still lags, 20 seconds after that.
 - PR status: a check source the token may not read is a plain note and no longer turns the ☰ amber, so
