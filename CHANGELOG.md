@@ -4,6 +4,8 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-14
 
+- The page has an icon: diff lines on a blue tile. It shows in the browser tab and before the repo name
+  in the page header.
 - PR status: after a Push, the card says when GitHub still reports the old head. prv then reads GitHub
   again by itself 5 seconds later and, if GitHub still lags, 20 seconds after that.
 - PR status: a check source the token may not read is a plain note and no longer turns the ☰ amber, so
