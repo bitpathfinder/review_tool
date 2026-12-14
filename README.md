@@ -10,8 +10,8 @@ to answer.
   streams in, and the thread is saved in `<git-dir>/prv/threads.json`. **hide** on a thread shrinks
   it to a one-line header; **Hide threads** in the header shrinks every thread in the view.
   In a commit's view, **Whole PR** in the question box asks about the whole PR instead of the commit:
-  Claude reads the PR's last commit and every commit in the range. The box starts checked and keeps
-  its last setting.
+  Claude reads the PR's last commit and every commit in the range. On a line question the box is
+  checked at first and then keeps its last setting; on **Ask about this view** it always starts unchecked.
 - **Batch questions.** **Add to batch** in the question box saves the question instead of asking it. When
   you are done, **Process N questions** in the header asks them one at a time, in the order you added them;
   press it again to stop. An "Allow edits" question waits while another thread edits the working tree.

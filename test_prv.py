@@ -3755,6 +3755,62 @@ class PageScriptTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
+class ScopeBoxTest(unittest.TestCase):
+    def boxes(self, remembered):
+        """{"view", "line"}: whether Whole PR starts checked in a commit view's view question and line question."""
+        page = prv.PAGE
+        functions = "".join(re.search(rf"^function {name}\(.*?\n}}\n", page, re.S | re.M).group(0)
+                            for name in ("composerHtml", "scopeBox", "openViewComposer"))
+        stubs = r"""
+const S = {view: 'abcdef1', gh: {pr: {}}, meta: {}}, ASK_PH = '', remembered = %s;
+const ls = {get: key => key === 'prv:askscope' ? remembered : null};
+function modelSelect(){ return ''; } function clearSel(){} function esc(text){ return text; }
+function viewLabel(view){ return view; } function isCommit(view){ return true; }
+let html = '';
+const thread = {scrollIntoView(){}, _anchor: null};
+function $(selector){
+  if (selector === '#conv') return {insertAdjacentHTML(where, text){ html = text; }};
+  if (selector === '#conv .thread.new') return thread;
+  return {focus(){}};
+}
+""" % json.dumps(remembered)
+        script = stubs + functions + (
+            "openViewComposer(); const line = composerHtml(false, false, false, true);"
+            " const checked = text => /class=\"scope\"[^>]*checked/.test(text);"
+            " process.stdout.write(JSON.stringify({view: checked(html), line: checked(line)}));")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_ask_about_this_view_in_a_commit_starts_with_whole_pr_unchecked(self):
+        # "Ask about this view" on a commit asked about the whole PR unless Whole PR was last unchecked.
+        for remembered in (None, "pr", "commit"):
+            with self.subTest(remembered=remembered):
+                self.assertFalse(self.boxes(remembered)["view"])
+
+    def test_a_line_question_keeps_the_last_whole_pr_setting(self):
+        self.assertEqual([self.boxes(remembered)["line"] for remembered in (None, "pr", "commit")], [True, True, False])
+
+    def test_whole_pr_on_a_view_question_is_not_remembered(self):
+        # Checking Whole PR for one view question must not make later line questions whole-PR ones.
+        listener = re.search(r"^document\.addEventListener\('change', [^\n]*'scope'[^\n]*\n", prv.PAGE, re.M).group(0)
+        box = re.search(r"^function scopeBox\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
+        script = r"""
+const S = {gh: {pr: {}}}, writes = [], handlers = {};
+const ls = {get(){ return null; }, set(key, value){ writes.push([key, value]); }};
+const document = {addEventListener(type, handler){ handlers[type] = handler; }};
+""" + box + listener + r"""
+// A checkbox as the browser builds it from scopeBox()'s markup, then checked by the reviewer.
+const target = html => ({checked: true, classList: {contains: name => name === 'scope'},
+                         dataset: /data-viewquestion/.test(html) ? {viewquestion: ''} : {}});
+handlers.change({target: target(scopeBox(true))});
+const view = writes.length;
+handlers.change({target: target(scopeBox(false))});
+process.stdout.write(JSON.stringify({view, line: writes.slice(view)}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"view": 0, "line": [["prv:askscope", "pr"]]})
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
 class ChangeNavTest(unittest.TestCase):
     def target(self, tops, dir, cur=-1, y0=300, edge=False):
         return node_call("changeTarget", tops, y0, dir, cur, edge)

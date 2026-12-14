@@ -9058,18 +9058,21 @@ function composerHtml(running, gh, waiting, scope){
   // gh: lines of "All changes" or of a commit in a PR, where the text can also become a pending GitHub comment;
   // 'stale' when the reviewed head is not the PR's head on GitHub, whose line numbers then differ.
   // waiting: the thread waits for the batch, or its question is in the AI console; it takes no question and has no Stop.
-  // scope: a new thread of a commit view, which can ask about the whole range instead of the commit.
+  // scope: truthy in a new thread of a commit view, which then gets the Whole PR box; 'view' for Ask about this view,
+  // whose box starts unchecked and is not remembered.
   const busy = running || waiting;
   const off = gh === 'stale' ? ' disabled title="The reviewed head is not the PR\'s head on GitHub, so the line numbers differ; pull first"' : '';
   const modes = gh ? `<div class="modes"><button class="mode" data-mode="claude">Ask Claude</button><button class="mode" data-mode="gh"${off}>GitHub comment</button></div>` : '';
   return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea>
-    <div class="row">${modelSelect()}<label title="Let Claude edit files in the working tree (no commits)"><input type="checkbox" class="edits"> Allow edits</label>${scope ? scopeBox() : ''}
+    <div class="row">${modelSelect()}<label title="Let Claude edit files in the working tree (no commits)"><input type="checkbox" class="edits"> Allow edits</label>${scope ? scopeBox(scope === 'view') : ''}
     <span class="sp"></span>${gh ? '<a data-previewtoggle>Preview</a>' : ''}<button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.console ? '<button class="tocon" title="Open the AI console; while it shows the review session, Ask sends the question to that claude">To console</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
 }
 
-function scopeBox(){
-  const what = S.gh?.pr ? 'PR' : 'range';
-  return `<label title="Answer for the whole ${what} at its last commit, not only for this commit"><input type="checkbox" class="scope" ${ls.get('prv:askscope') === 'commit' ? '' : 'checked'}> Whole ${what}</label>`;
+function scopeBox(viewQuestion){
+  // A question with no lines in a commit's view is about that commit, so its box starts unchecked, and
+  // data-viewquestion keeps its setting out of prv:askscope. A line question starts from the remembered setting.
+  const what = S.gh?.pr ? 'PR' : 'range', checked = !viewQuestion && ls.get('prv:askscope') !== 'commit';
+  return `<label title="Answer for the whole ${what} at its last commit, not only for this commit"><input type="checkbox" class="scope"${viewQuestion ? ' data-viewquestion' : ''} ${checked ? 'checked' : ''}> Whole ${what}</label>`;
 }
 function isCommit(v){ return /^[0-9a-f]{7,40}$/.test(v); }
 // Comment and question boxes grow with their text, up to most of the window (less in the review card, whose
@@ -9114,7 +9117,7 @@ document.addEventListener('click', e => {
   setPreview(box, on);
   if (!on) { $('textarea', box).focus(); growTextarea($('textarea', box)); }
 });
-document.addEventListener('change', e => { if (e.target.classList.contains('scope')) ls.set('prv:askscope', e.target.checked ? 'pr' : 'commit'); });
+document.addEventListener('change', e => { if (e.target.classList.contains('scope') && !('viewquestion' in e.target.dataset)) ls.set('prv:askscope', e.target.checked ? 'pr' : 'commit'); });
 function withScope(th, body){
   // The box exists only in a new thread of a commit view; the server ignores scope elsewhere.
   const box = $('.scope', th);
@@ -9514,7 +9517,7 @@ function ghLines(){
 function openViewComposer(){
   clearSel();
   const anchor = {view:S.view, path:null};
-  $('#conv').insertAdjacentHTML('beforeend', `<div class="thread new"><div class="thead"><span>${esc(viewLabel(S.view))}</span></div>${composerHtml(false, false, false, isCommit(S.view))}</div>`);
+  $('#conv').insertAdjacentHTML('beforeend', `<div class="thread new"><div class="thead"><span>${esc(viewLabel(S.view))}</span></div>${composerHtml(false, false, false, isCommit(S.view) && 'view')}</div>`);
   const th = $('#conv .thread.new'); th._anchor = anchor; th.scrollIntoView({block:'center'}); $('textarea', th).focus();
   return th;
 }
