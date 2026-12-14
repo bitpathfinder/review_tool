@@ -4,6 +4,11 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-14
 
+- `prv -h` lists every command, `prv new_review` included, and the help texts match what prv does:
+  where `prv explain --commits` writes its notes, how `--max-budget-usd` counts with `--commits`, what
+  `--no-github` turns off and what `--with-ai-console` starts. `prv new_review -h` explains `--host`,
+  `--port` and `--open`, and `--view` of `prv goto` and `prv draft` takes any commit name, such as
+  `HEAD~2`. README points to `prv -h`.
 - PR status: after a Push, the card says when GitHub still reports the old head. prv then reads GitHub
   again by itself 5 seconds later and, if GitHub still lags, 20 seconds after that.
 - PR status: a check source the token may not read is a plain note and no longer turns the ☰ amber, so
