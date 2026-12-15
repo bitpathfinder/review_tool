@@ -11166,6 +11166,19 @@ class ConsoleAskTest(unittest.TestCase):
         self.wait_for(lambda: self.state(whole)[0] is None)
         self.assertEqual(self.console.sent, ["the whole PR: Is it ready?" + prv.PAGE_VIEW_NOTE])
 
+    def test_a_whole_pr_question_on_a_commits_lines_says_so(self):
+        # The page labels the thread "whole PR"; a heading naming only the commit made Claude answer for the commit.
+        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
+        sha = "c" * 40
+        for scope, heading in (("pr", f"calc.py:1-2 in commit {sha[:10]}, about the whole PR"),
+                               (None, f"calc.py:1-2 in commit {sha[:10]}")):
+            with self.subTest(scope=scope):
+                self.console.sent = []
+                question = self.thread("Is it ready?", view=sha, scope=scope)
+                self.asker.ask(question)
+                self.wait_for(lambda: self.state(question)[0] is None)
+                self.assertEqual(self.console.sent, [f"{heading}: Is it ready?" + prv.PAGE_QUESTION_NOTE])
+
     def test_not_ready_names_why_a_question_would_wait(self):
         self.assertIsNone(self.asker.not_ready())
         self.console.screen = claude_screen(status="esc to interrupt")

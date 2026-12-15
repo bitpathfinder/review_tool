@@ -416,7 +416,8 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   digest.
 - **Ask in the console:** while the panel shows the review session, **Ask** in a line's box sends the
   question to that claude as `place: question` (`calc.py:9-10: why sum?`), and the answer also shows in
-  the thread on the page. The question tells claude that the page already shows those lines, so claude
+  the thread on the page. In a commit's view with **Whole PR** checked, the place adds
+  `, about the whole PR`. The question tells claude that the page already shows those lines, so claude
   runs `prv goto` only when the question asks to show a place. prv sends only when claude is idle, its
   input box is empty, the pane is not in tmux copy mode, and no other question from the page is in the
   console. Otherwise the line's box says why and offers two buttons: **Send when it is ready** waits,

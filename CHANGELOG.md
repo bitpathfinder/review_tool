@@ -4,6 +4,9 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-15
 
+- AI console: a question on a commit's lines with **Whole PR** checked tells the review session it is
+  about the whole PR. Before, the heading named only the commit, so the review session answered for
+  the commit.
 - **Review** card: a click on a pending comment shows it and marks its lines, in the view that has
   them. A pending reply goes to its thread's line, and turns off **Hide GitHub** when Hide GitHub
   hides the thread. The click closes the card so it does not cover the code; **Review** brings it

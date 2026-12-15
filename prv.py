@@ -3929,12 +3929,15 @@ def _view_name(view):
 
 
 def _question_heading(anchor):
-    """Where a prv question was asked. A question with no lines asks about its view, or with scope "pr" about the
-    whole PR, as anchor_context() tells Claude."""
+    """Where a prv question was asked: its lines, or with no lines its view. With scope "pr" the heading also
+    names the whole PR, as anchor_context() does: the review session answers for what the heading names."""
     view = anchor["view"]
     if anchor.get("path"):
         label = _line_range_label(anchor["path"], anchor["start"], anchor["end"])
-        return label if view == "all" else f"{label} in {_view_name(view)}"
+        if view == "all":
+            return label
+        suffix = ", about the whole PR" if anchor.get("scope") == "pr" else ""
+        return f"{label} in {_view_name(view)}{suffix}"
     return "the whole PR" if view == "all" or anchor.get("scope") == "pr" else f"{_view_name(view)} as a whole"
 
 
