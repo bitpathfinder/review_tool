@@ -4289,6 +4289,66 @@ function draftElement(id){ return drawn(id); }
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
+class ViewedBoxTest(unittest.TestCase):
+    """setViewed() and toggleFile(): folding a file by its Viewed boxes or its name."""
+    # A file whose top is fileTop px from the viewport's top once it folds; the page header ends at 45 px.
+    STUBS = r"""
+const stored = {}, scrolled = [], tables = [];
+const ls = {set(key, value){ stored[key] = value; }, del(key){ delete stored[key]; }};
+function ensureTable(i){ tables.push(i); }
+function scrollBy(x, y){ scrolled.push(y); }
+function $(selector){ return {getBoundingClientRect: () => ({bottom: 45})}; }
+const classes = new Set(), grown = [];
+function growTextarea(area){ grown.push(area); }
+const document = {getElementById: id => id === 'f3' ? file : null};
+const file = {dataset: {f: '3'}, classList: {toggle(name, on = !classes.has(name)){ on ? classes.add(name) : classes.delete(name); return on; }},
+              getBoundingClientRect: () => ({top: fileTop}),
+              querySelectorAll: selector => selector === '[data-viewed]' ? [head, foot] : ['textarea']};
+const makeBox = () => ({dataset: {viewed: 'k'}, checked: false, closest: selector => selector === '.file' ? file : null});
+const head = makeBox(), foot = makeBox();
+"""
+
+    def run_js(self, body, file_top):
+        # The page functions read ls, $, document, ensureTable, scrollBy and growTextarea as globals, so the stubs are globals too.
+        js = (page_source(["setViewed", "toggleFile", "keepFoldedFileInView"]) + f"const fileTop = {file_top};" + self.STUBS + body
+              + "process.stdout.write(JSON.stringify({stored, scrolled, tables, collapsed: classes.has('collapsed'),"
+              " boxes: [head.checked, foot.checked], grown}));")
+        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+    def test_the_box_after_the_last_line_marks_the_file_and_scrolls_its_header_into_view(self):
+        # The reader is at the file's end, so the folded file's header lies above the page header.
+        out = self.run_js("foot.checked = true; setViewed(foot);", -800)
+        self.assertEqual(out, {"stored": {"k": "1"}, "scrolled": [-845], "tables": [], "collapsed": True,
+                               "boxes": [True, True], "grown": []})
+
+    def test_the_header_box_mid_file_scrolls_the_folded_header_into_view(self):
+        # Mid-file the header is stuck. Folded, it goes back to the file's top, above the window: without the
+        # scroll, a later file would fill the view.
+        out = self.run_js("head.checked = true; setViewed(head);", -800)
+        self.assertEqual(out["scrolled"], [-845])
+        self.assertEqual(out["boxes"], [True, True])
+
+    def test_the_header_box_of_a_file_starting_in_view_marks_it_without_scrolling(self):
+        out = self.run_js("head.checked = true; setViewed(head);", 300)
+        self.assertEqual(out["scrolled"], [])
+        self.assertEqual(out["boxes"], [True, True])
+
+    def test_a_click_on_the_name_mid_file_scrolls_the_folded_header_into_view(self):
+        out = self.run_js("toggleFile(3);", -800)
+        self.assertEqual((out["collapsed"], out["scrolled"], out["stored"]), (True, [-845], {}))
+
+    def test_a_click_on_the_name_of_a_folded_file_opens_it_without_scrolling(self):
+        out = self.run_js("classes.add('collapsed'); toggleFile(3);", 100)
+        self.assertEqual((out["collapsed"], out["scrolled"], out["tables"], out["grown"]), (False, [], [3], ["textarea"]))
+
+    def test_unmarking_clears_both_boxes_and_draws_the_file(self):
+        out = self.run_js("head.checked = foot.checked = true; stored.k = '1'; classes.add('collapsed');"
+                          " head.checked = false; setViewed(head);", 100)
+        self.assertEqual(out, {"stored": {}, "scrolled": [], "tables": [3], "collapsed": False,
+                               "boxes": [False, False], "grown": []})
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
 class ShowLineTest(unittest.TestCase):
     """The page's showLine() in node on a file whose hunks show lines 1-3 and whose "Whole file" shows 1-20."""
 

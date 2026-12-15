@@ -8210,7 +8210,8 @@ main{padding:16px;min-width:0}
 .fhead .path{font-family:ui-monospace,monospace;font-size:12px;font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
 .fhead label{font-size:12px;color:var(--muted)}
 .fhead .whole{font-size:11px;padding:1px 6px}
-.file.collapsed .hunk,.file.collapsed .note,.file.collapsed .fsum{display:none}
+.file.collapsed .hunk,.file.collapsed .note,.file.collapsed .fsum,.file.collapsed .ffoot{display:none}
+.ffoot{display:flex;justify-content:flex-end;padding:4px 10px;background:var(--bg2);border-top:1px solid var(--border);border-radius:0 0 6px 6px;font-size:12px;color:var(--muted)}
 table.diff{width:100%;border-collapse:collapse;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;table-layout:fixed}
 table.diff td{padding:0 8px;vertical-align:top}
 td.no{width:50px;text-align:right;color:var(--muted);cursor:pointer;user-select:none}
@@ -8731,26 +8732,41 @@ function renderMain(){
     // Added and deleted files already show every line.
     const whole = f.hunks.length && !f.binary && f.status !== 'A' && f.status !== 'D'
       ? `<button class="whole" data-whole="${i}" title="Show the whole file around the changes">${f.whole ? 'Changes only' : 'Whole file'}</button>` : '';
+    const viewedBox = `<label><input type="checkbox" data-viewed="${esc(vkey)}" ${viewed ? 'checked' : ''}> Viewed</label>`;
     h += `<div class="file ${viewed ? 'collapsed' : ''}" id="f${i}" data-f="${i}">
       <div class="fhead"><span class="st ${f.status}">${f.status}</span><span class="path" data-toggle="${i}">${name}</span>
-      <span class="cnt">+${f.add} −${f.del}</span>${whole}<label><input type="checkbox" data-viewed="${esc(vkey)}" ${viewed ? 'checked' : ''}> Viewed</label></div>
+      <span class="cnt">+${f.add} −${f.del}</span>${whole}${viewedBox}</div>
       ${f.binary ? '<div class="note">Binary file</div>' : !f.hunks.length ? '<div class="note">No textual changes (mode or rename only)</div>'
         : big ? `<div class="note">Large diff (${lines} lines). <button data-load="${i}">Load diff</button></div><div class="slot"></div>`
         : fileTable(f, i)}
+      ${f.hunks.length && !f.binary ? `<div class="ffoot">${viewedBox}</div>` : ''}
     </div>`;
   });
   $('#main').innerHTML = h;
   placeThreads();
 }
 
-$('#main').addEventListener('change', e => {
-  const k = e.target.dataset.viewed; if (!k) return;
+function setViewed(box){
+  const file = box.closest('.file');
   // Removed, not set to '0': each diff fingerprint is a new key, so dead ones would pile up.
-  if (e.target.checked) ls.set(k, '1'); else ls.del(k);
-  const file = e.target.closest('.file');
-  file.classList.toggle('collapsed', e.target.checked);
-  if (!e.target.checked) ensureTable(+file.dataset.f);
-});
+  if (box.checked) ls.set(box.dataset.viewed, '1'); else ls.del(box.dataset.viewed);
+  // The boxes in the header and after the last line share one key, so they show one state.
+  file.querySelectorAll('[data-viewed]').forEach(fileBox => { fileBox.checked = box.checked; });
+  file.classList.toggle('collapsed', box.checked);
+  if (box.checked) keepFoldedFileInView(file); else ensureTable(+file.dataset.f);
+}
+function toggleFile(i){
+  const file = document.getElementById('f' + i);
+  if (file.classList.toggle('collapsed')) keepFoldedFileInView(file);
+  else { ensureTable(i); file.querySelectorAll('.composer textarea').forEach(growTextarea); }
+}
+function keepFoldedFileInView(file){
+  // Folded from the box after its last line, or from its stuck header, the file's top lies above the page
+  // header. Scroll the file's top to just below the page header, so its folded header and the next file show.
+  const offset = file.getBoundingClientRect().top - $('header').getBoundingClientRect().bottom;
+  if (offset < 0) scrollBy(0, offset);
+}
+$('#main').addEventListener('change', e => { if (e.target.dataset.viewed) setViewed(e.target); });
 
 // The commits of an earlier tip against the current ones, from git range-diff.
 const RD_MARK = {'=': ['eq', '=', 'unchanged'], '!': ['ne', '≠', 'changed'], '>': ['new', '+', 'new'], '<': ['gone', '−', 'dropped']};
@@ -9465,7 +9481,7 @@ $('#main').addEventListener('click', e => {
   const ld = e.target.closest('[data-load]');
   if (ld) { ensureTable(+ld.dataset.load); return; }
   const tg = e.target.closest('[data-toggle]');
-  if (tg) { const el = document.getElementById('f' + tg.dataset.toggle); el.classList.toggle('collapsed'); if (!el.classList.contains('collapsed')) { ensureTable(+tg.dataset.toggle); el.querySelectorAll('.composer textarea').forEach(growTextarea); } return; }
+  if (tg) { toggleFile(+tg.dataset.toggle); return; }
   const td = e.target.closest('td.no');
   if (td) { const tr = td.closest('tr.ln'); if (tr && td.dataset.k) selectLine(+tr.dataset.f, +td.dataset.k, e.shiftKey); return; }
   const th = e.target.closest('.thread');

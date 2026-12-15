@@ -4,6 +4,10 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-15
 
+- Each file with textual changes has a second **Viewed** box after its last line, so a file read to
+  its end is marked without scrolling back up. When a Viewed box or a click on the file name folds
+  a file whose top has scrolled behind the page header, the page scrolls back to the file's header,
+  with the next file below it.
 - AI console: a question on a commit's lines with **Whole PR** checked tells the review session it is
   about the whole PR. Before, the heading named only the commit, so the review session answered for
   the commit.

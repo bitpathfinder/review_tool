@@ -68,10 +68,11 @@ to answer.
   list, those in the clicked file first. **← Back** in the header (key `b`) returns to where you clicked.
   Found with [Universal Ctags](https://ctags.io/) (`ctags`). Ctrl-click works in the source popup too,
   but finds only definitions in the files of the view.
-- Split or unified diff, whole-file view, Viewed marks, light and dark themes. **↑** and **↓** in the
-  header (keys `p` and `n`) jump to the previous or next change shown, across files and inside a whole file.
-  Drag the edge of the side panel or of the notes column to change that panel's width; a double-click
-  on the edge restores the default.
+- Split or unified diff, whole-file view, light and dark themes. A **Viewed** box in each file's header,
+  and after the last line of a file with textual changes, marks the file viewed and folds it. **↑**
+  and **↓** in the header (keys `p` and `n`) jump to the previous or next change shown, across files
+  and inside a whole file. Drag the edge of the side panel or of the notes column to change that
+  panel's width; a double-click on the edge restores the default.
 
 ## Screenshots
 
