@@ -4,6 +4,13 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-16
 
+- AI console: when the review claude exits while agents or shell tasks still run, Claude Code moves
+  the conversation into a background job with a new session id. Before, **Review session** always
+  resumed the job, even after you had gone on in the original conversation. The resumed
+  conversation then missed the turns you added there. Now **Review session** refuses while the job or
+  another claude outside prv holds the conversation, and the error names that claude's session and
+  pid. Otherwise it resumes the session where you typed a prompt last, or for a tie the one with the
+  later reply.
 - AI console: a box above the panel's terminal shows the whole error when prv cannot load the
   terminal, start the review session, list the tmux panes or attach to a pane. Before, only the
   status line showed the error, cut short. The box stays until you close it or a pane attaches.

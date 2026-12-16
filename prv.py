@@ -3473,6 +3473,112 @@ def proc_start_time(pid):
         return None
 
 
+def claude_process_runs(pid, started):
+    """Whether pid still runs the claude that wrote its sessions file; started is that file's procStart. A crashed
+    claude leaves its file behind and another process may reuse the pid. Without a procStart, or off Linux, prv
+    can only check that the pid exists."""
+    if started is not None and os.path.isdir("/proc/self"):
+        return str(started) == proc_start_time(pid)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):  # OverflowError: a pid past the C int range, from a bad sessions file
+        return False
+    return True
+
+
+def forked_ids(pid):
+    """The ids that the --resume options of process pid's command line name when it has --fork-session; none off
+    Linux. A plain --resume keeps the id, which a /clear later replaces. Claude Code starts a background job with
+    --resume <transcript path>, so a path to a .jsonl file counts as its file name's id."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            args = fh.read().decode("utf-8", "replace").split("\0")
+    except OSError:
+        return []
+    if "--fork-session" not in args:
+        return []
+    values = [args[i + 1] for i in range(len(args) - 1) if args[i] in ("--resume", "-r")]
+    values += [arg[len("--resume="):] for arg in args if arg.startswith("--resume=")]
+    return [os.path.basename(value)[:-len(".jsonl")] if value.endswith(".jsonl") else value for value in values]
+
+
+def typed_prompt(entry):
+    """Whether an entry is a prompt the user typed. Claude Code 2.1.3xx marks typed prompts, slash commands and pastes
+    with origin.kind "human", and writes a prompt typed while claude works as a queued_command attachment. Without
+    origin, prv skips meta entries, compaction summaries and text that starts with "<", such as the /exit echo."""
+    if entry.get("type") == "attachment":
+        attachment = entry.get("attachment")
+        if not isinstance(attachment, dict):
+            return False
+        origin = attachment.get("origin")
+        return (attachment.get("type") == "queued_command" and attachment.get("commandMode") == "prompt"
+                and isinstance(origin, dict) and origin.get("kind") == "human")
+    origin = entry.get("origin")
+    if isinstance(origin, dict):
+        return origin.get("kind") == "human"
+    return (not entry.get("isMeta") and not entry.get("isCompactSummary")
+            and bool(_prompt_text(entry.get("message"))))
+
+
+def last_turns(path, block=1 << 20):
+    """(time of the last prompt the user typed, time of the last assistant reply) in the transcript at path, as
+    Claude Code writes them (ISO 8601 UTC), "" for none. Claude writes user entries on its own too, such as the
+    echo of /exit, a task notification on resume or a compaction's summary; typed_prompt() skips those."""
+    prompt = reply = ""
+    with open(path, "rb") as fh:
+        end = fh.seek(0, os.SEEK_END)
+        cut = []  # pieces of a line cut by block edges, last piece first; joined once, as a line may span many blocks
+        while end > 0 and not (prompt and reply):
+            start = max(0, end - block)
+            fh.seek(start)
+            lines = fh.read(end - start).split(b"\n")
+            if len(lines) == 1 and start:
+                cut.append(lines[0])
+                end = start
+                continue
+            lines[-1] += b"".join(reversed(cut))
+            cut = [lines.pop(0)] if start else []
+            for raw in reversed(lines):
+                if b'"user"' not in raw and b'"assistant"' not in raw and b'"queued_command"' not in raw:
+                    continue
+                try:
+                    ev = _loads(raw)
+                except ValueError:
+                    continue
+                if not (isinstance(ev, dict) and isinstance(ev.get("timestamp"), str)) or ev.get("isSidechain"):
+                    continue
+                if not reply and ev.get("type") == "assistant":
+                    reply = ev["timestamp"]
+                elif not prompt and ev.get("type") in ("user", "attachment") and typed_prompt(ev):
+                    prompt = ev["timestamp"]
+                if prompt and reply:
+                    break
+            end = start
+    return prompt, reply
+
+
+def transcript_forks(path):
+    """{session id: time of the record, "" without one} for the continued-in records in the transcript at path. Claude
+    Code writes one when the session's claude exits with tasks running and a background job takes the conversation
+    over."""
+    forks = {}
+    with open(path, "rb") as fh:
+        for raw in fh:
+            if b"continued-in" not in raw:  # skips parsing the multi-megabyte tool results
+                continue
+            try:
+                ev = _loads(raw)
+            except ValueError:
+                continue
+            fork = ev.get("continuedInSessionId") if isinstance(ev, dict) and ev.get("type") == "continued-in" else None
+            if isinstance(fork, str) and SESSION_ID_RE.match(fork):
+                forked_at = ev.get("timestamp")
+                forks.setdefault(fork, forked_at if isinstance(forked_at, str) else "")
+    return forks
+
+
 def prv_tmux_socket():
     """The socket path of prv's own tmux server; $PRV_TMUX_SOCKET overrides it, for tests."""
     return os.environ.get("PRV_TMUX_SOCKET") or tmux_socket(PRV_TMUX_NAME)
@@ -3788,7 +3894,7 @@ class ConsoleAsk:
         turn = current["turn"]
         was_started = turn.started
         path = self.console.review_transcript()
-        if path != current["tail"].path:  # a /clear or a compaction continued the session in a new transcript
+        if path != current["tail"].path:  # console.json names another session now
             current["tail"] = TranscriptTail(path, 0)
         for entry in current["tail"].read():
             turn.feed(entry)
@@ -4550,29 +4656,68 @@ class Console:
         return None
 
     def _review_sid(self):
-        """(session id, whether it has a transcript to resume). The id is kept in console.json; a /clear or a
-        compaction continues the conversation in a new session, which the transcript names."""
+        """(session id, whether it has a transcript to resume). console.json keeps the id and the conversation's
+        first session id. Of the first session, the saved one and the background jobs forked from them, returns
+        the one where the user typed a prompt last, since the original or a job may have gone on after the fork.
+        Raises ValueError while a running claude holds one of them."""
         path = os.path.join(self.git_dir, "prv", "console.json")
-        first = self._saved_review_sid()
-        sid, found = self._latest_session(first or str(uuid.uuid4()))
+        saved, saved_conversation = self._saved_review_ids()
+        # A console.json from before prv kept the first id may name a job that prv resumed: find the
+        # conversation's first session.
+        conversation = saved_conversation or (self._first_session_of(saved) if saved else None)
+        # The first and the saved session both seed the walk: a job's transcript does not name its parent, and
+        # the first session's transcript may be gone.
+        sessions, reached = self._conversation_sessions(conversation, saved) if saved else ({}, set())
+        holder = self._claude_holding(reached)
+        if holder:
+            held, pid, kind, resumed = holder
+            where = f"(pid {pid}, resumed from session {resumed[:8]})" if resumed else f"(pid {pid})"
+            # A background job keeps running after its work is done, so it gets attach and stop advice, not /exit.
+            if kind == "bg":
+                raise ValueError(f"the review conversation still runs in Claude Code's background job {held[:8]} "
+                                 f"{where}, which may hold a result or a question for you: open it with `claude attach "
+                                 f"{held[:8]}`. To continue in this panel, stop it with `claude stop {held[:8]}`, "
+                                 "then press Review session")
+            if kind == "headless":  # claude -p has no prompt to type /exit in
+                raise ValueError(f"the review conversation still runs in a headless claude -p, session {held[:8]} "
+                                 f"{where}: wait for it to end or stop it with `kill {pid}`, then press Review session")
+            raise ValueError(f"the review conversation still runs in another claude, session {held[:8]} {where}: "
+                             "type /exit there, then press Review session")
+        if sessions:
+            # The user's last prompt picks the session. Replies break a tie, as a job copies the prompts and then
+            # works alone; a full tie keeps the saved session. A transcript without a turn ranks last.
+            sid = max(sessions, key=lambda session: (*sessions[session][1], session == saved))
+        else:
+            sid = saved or str(uuid.uuid4())
+        found = sessions[sid][0] if sid in sessions else self._transcript_path(sid)
         # claude refuses --session-id for an id whose transcript exists even when empty, and console.json keeps it.
         if not found and any(os.path.exists(os.path.join(d, sid + ".jsonl")) for d in claude_projects_dirs(self.root)):
             sid = str(uuid.uuid4())
-        if sid != first:  # a new id, one continued in, or a missing or bad file
+        # Another session of the conversation, a new id (a missing or bad file, an empty transcript), or a
+        # console.json without "conversation".
+        if sid != saved or not saved_conversation:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path + ".tmp", "w") as fh:
-                json.dump({"session_id": sid}, fh)
+                json.dump({"session_id": sid, "conversation": conversation if sid in sessions else sid}, fh)
             os.replace(path + ".tmp", path)
         return sid, bool(found)
 
     def _saved_review_sid(self):
         """The session id console.json keeps, or None for a missing file or a bad id."""
+        return self._saved_review_ids()[0]
+
+    def _saved_review_ids(self):
+        """(session id, first session id of its conversation) that console.json keeps, (None, None) for a
+        missing file or a bad id. The first id is None in a console.json from before prv kept it."""
         try:
             with open(os.path.join(self.git_dir, "prv", "console.json")) as fh:
-                sid = json.load(fh).get("session_id")
+                stored = json.load(fh)
+            sid, conversation = stored.get("session_id"), stored.get("conversation")
         except (OSError, ValueError, AttributeError):
-            return None
-        return sid if isinstance(sid, str) and SESSION_ID_RE.match(sid) else None
+            return None, None
+        if not (isinstance(sid, str) and SESSION_ID_RE.match(sid)):
+            return None, None
+        return sid, conversation if isinstance(conversation, str) and SESSION_ID_RE.match(conversation) else None
 
     def _transcript_path(self, sid):
         """The path of session sid's transcript, or None while it has none or an empty one."""
@@ -4583,24 +4728,109 @@ class Console:
                     return path
         return None
 
-    def _latest_session(self, sid):
-        """(session id, its transcript or None): sid, or the session a /clear or a compaction continued it in."""
-        found, seen = self._transcript_path(sid), set()
-        while found and len(seen) < 100:
+    def _first_session_of(self, sid):
+        """The first session of sid's conversation: follows the continued-in records in the checkout's transcripts
+        from sid up to a session that no record names, sid itself when none names it. Reads every transcript."""
+        parents = {}
+        for folder in claude_projects_dirs(self.root):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                parent = name[:-len(".jsonl")]
+                if not (name.endswith(".jsonl") and SESSION_ID_RE.match(parent)):
+                    continue
+                with contextlib.suppress(OSError):
+                    for fork in transcript_forks(os.path.join(folder, name)):
+                        parents.setdefault(fork, parent)
+        seen = {sid}
+        while parents.get(sid) not in (None, *seen):
+            sid = parents[sid]
             seen.add(sid)
-            nxt = read_transcript(found, os.path.getsize(found)).get("continued_in")
-            if not (isinstance(nxt, str) and SESSION_ID_RE.match(nxt)) or nxt in seen or not self._transcript_path(nxt):
-                break
-            sid, found = nxt, self._transcript_path(nxt)
-        return sid, found
+        return sid
+
+    def _conversation_sessions(self, *seeds):
+        """({session id: (transcript path, (time of the last prompt, time of the last reply))}, every session id
+        reached) for the seeds and the jobs forked from them, recursively. A job's last-prompt time may come from
+        its parent: the parent's last prompt, capped at the fork's time. The dict holds only sessions with a
+        transcript; the set also holds ids without one, since a claude may already run a job that has not written
+        its transcript yet."""
+        transcripts, reached, todo, parents = {}, set(), list(seeds), {}
+        while todo:
+            current = todo.pop()
+            if current in reached:
+                continue
+            if len(reached) >= 100:  # a partial set could miss a running job and start a second claude next to it
+                console_json = os.path.join(self.git_dir, "prv", "console.json")
+                raise ValueError("the review conversation has more than 100 sessions, too many for prv to check that "
+                                 f"no claude runs one of them: delete {console_json} to start a new conversation")
+            reached.add(current)
+            path = self._transcript_path(current)
+            if not path:
+                continue
+            try:
+                transcripts[current] = (path, last_turns(path))
+                forks = transcript_forks(path)
+            except FileNotFoundError:  # removed since _transcript_path() found it; other errors reach the page
+                transcripts.pop(current, None)
+                continue
+            for fork, forked_at in forks.items():
+                parents.setdefault(fork, (current, forked_at))
+            todo.extend(forks)
+
+        def prompt_time(session, depth=0):
+            # A job's copy starts at the last compaction and may lack the prompts before it. So a job gets its parent's
+            # last prompt, capped at the fork's time: a prompt typed in the parent after the fork is not the job's.
+            own = transcripts[session][1][0]
+            parent, forked_at = parents.get(session, (None, ""))
+            if parent not in transcripts or not forked_at or depth > 100:
+                return own
+            return max(own, min(prompt_time(parent, depth + 1), forked_at))
+        turn_times = {session: (path, (prompt_time(session), turns[1]))
+                      for session, (path, turns) in transcripts.items()}
+        return turn_times, reached
+
+    def _claude_holding(self, session_ids):
+        """(its session id, pid, kind, resumed id) of a running claude whose <Claude Code config>/sessions/<pid>.json
+        names one of session_ids, or whose command line resumes one of them with --fork-session (forked_ids());
+        None for no such claude. kind is "bg" for a background job, "headless" for claude -p. resumed id is the id
+        of session_ids that its command line resumes, None when its own session id is in session_ids."""
+        folder = os.path.join(self._claude_config(), "sessions")
+        try:
+            names = sorted(os.listdir(folder)) if session_ids else []
+        except OSError:
+            return None
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(folder, name)) as fh:
+                    info = _load_json(fh)
+                sid, pid = info.get("sessionId"), int(info.get("pid"))
+            # TypeError: no pid. ValueError: a pid that is not a number, or bad JSON. AttributeError: not an object.
+            # OverflowError: "pid": Infinity.
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+                continue
+            if not (isinstance(sid, str) and pid > 0):  # a list as sessionId cannot be looked up in a set
+                continue
+            # `claude --resume ID --fork-session` works on the conversation under a new id that no transcript links to.
+            resumed = sid not in session_ids and next((arg for arg in forked_ids(pid) if arg in session_ids), None)
+            if (sid in session_ids or resumed) and claude_process_runs(pid, info.get("procStart")):
+                headless = info.get("kind") != "bg" and str(info.get("entrypoint", "")).startswith("sdk")
+                return sid, pid, "headless" if headless else info.get("kind"), resumed or None
+        return None
+
+    def _claude_config(self):
+        return claude_env(self.root).get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 
     def review_transcript(self):
-        """Where the review session writes its transcript: the file of its latest session id, which may not exist
-        yet. Raises ValueError without a session id or a transcript folder for the checkout."""
+        """Where the review session writes its transcript: the file of its session id, which may not exist yet.
+        Raises ValueError without a session id or a transcript folder for the checkout."""
         sid = self._saved_review_sid()
         if sid is None:
             raise ValueError("cannot find the review session's id in .git/prv/console.json")
-        sid, found = self._latest_session(sid)
+        found = self._transcript_path(sid)
         if found:
             return found
         folders = claude_projects_dirs(self.root)
@@ -4704,24 +4934,22 @@ class Console:
 
     def _pane_session_id(self, sock, pane):
         """The session id of the claude running in pane, from <Claude Code config>/sessions/<pid>.json, or None.
-        prv reads neither console.json's id, stale after a /clear or a background fork, nor the transcripts'
-        continued-in chain, which follows forks too: either can name a session that no claude runs."""
+        prv does not use console.json's id: the id is stale after a /clear, which starts a new session that no
+        transcript links to."""
         try:
             pid_text = self._run(sock, "display-message", "-p", "-t", pane, "#{pane_pid}").strip()
         except ValueError:
             return None
-        config = claude_env(self.root).get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
         try:
             pid = int(pid_text)
-            with open(os.path.join(config, "sessions", f"{pid}.json")) as fh:
+            with open(os.path.join(self._claude_config(), "sessions", f"{pid}.json")) as fh:
                 info = json.load(fh)
             sid, started = info.get("sessionId"), info.get("procStart")
         # ValueError: a pid that is not a number, or bad JSON. AttributeError: JSON that is not an object.
         except (OSError, ValueError, AttributeError):
             return None
-        # A crashed claude leaves its file behind, and the pane's process, such as a shell that did not exec claude,
-        # may reuse its pid. Claude Code keeps each process's start time to tell the two apart; off Linux, prv cannot.
-        if started is not None and os.path.isdir("/proc/self") and str(started) != proc_start_time(pid):
+        # The pane's process, such as a shell that did not exec claude, may reuse a crashed claude's pid.
+        if started is not None and not claude_process_runs(pid, started):
             return None
         return sid if isinstance(sid, str) and SESSION_ID_RE.match(sid) else None
 
@@ -8583,7 +8811,7 @@ const SESS_SHOWN = 20;
 function sessionRow(r, kind){
   const at = r.modified ?? r.created, when = at ? new Date(at * 1000).toLocaleString() : '';
   const tip = [r.title, r.label, r.prompt !== r.label && r.prompt, when, r.id,
-    r.continued_in && 'Continued in session ' + r.continued_in,
+    r.continued_in && 'Continued in a background job: session ' + r.continued_in,
     r.gone && 'Its transcript is gone, so Claude Code cannot resume it'].filter(Boolean).join('\n');
   let h = `<a class="item tip ${r.gone ? 'off' : ''} ${S.sessOpen === r.id ? 'active' : ''}" data-sess="${esc(r.id)}" title="${esc(tip)}"><span class="sha">${esc(kind)}</span> ${esc(r.title || r.label || r.prompt || r.id)}</a>`;
   if (S.sessOpen === r.id && !r.gone)

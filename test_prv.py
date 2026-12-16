@@ -7930,24 +7930,379 @@ class ConsoleTest(unittest.TestCase):
         panes = json.loads(self.get("/api/console/panes")[1])["panes"]
         self.assertEqual([p["pane"] for p in panes if p["review"]], ["%5"])
 
-    def test_review_session_resumes_the_newest_conversation_after_it_ended(self):
+    def fork_transcripts(self, original_last):
+        """console.json's session and a background job forked from it, as Claude Code writes them when the
+        review claude exits with tasks running. With original_last, the user resumed the original and typed
+        there; otherwise only the job went on, alone. After the fork, the session that stopped gets the later
+        mtime and only records that claude writes by itself: task notifications, an /exit echo, a compaction
+        summary, bookkeeping."""
         projects = self.review_env()
         os.makedirs(projects)
-        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        first, fork = str(uuid.uuid4()), str(uuid.uuid4())
         os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
         with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
             json.dump({"session_id": first}, fh)
-        with open(os.path.join(projects, first + ".jsonl"), "w") as fh:  # a /clear continued it in second
-            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": second}) + "\n")
-        with open(os.path.join(projects, second + ".jsonl"), "w") as fh:
-            fh.write(json.dumps({"type": "user", "cwd": self.work, "message": {"content": "hi"}}) + "\n")
+
+        def turn(kind, when, content):
+            return {"type": kind, "cwd": self.work, "timestamp": f"2026-12-{when}Z", "message": {"content": content}}
+        copied = [turn("user", "10T18:00:00.000", "hi"), turn("assistant", "10T18:01:00.000", "hello")]
+        typed_on = [turn("user", "10T20:00:00.000", "and then?"), turn("assistant", "10T20:01:00.000", "then this")]
+        # The job's report comes after the reply to typed_on: the last prompt picks the session, ahead of the last reply.
+        worked_alone = [turn("user", "10T18:40:00.000", [{"type": "tool_result", "content": "ok"}]),
+                        turn("assistant", "11T08:00:00.000", "the job's report")]
+        # Later than every turn above, so the stopped session would win if any of these counted.
+        by_itself = [turn("user", "11T09:00:00.000", "<task-notification>shell stopped</task-notification>"),
+                     dict(turn("user", "11T09:00:00.000", "caveat"), isMeta=True),
+                     dict(turn("user", "11T09:00:00.000", "agent"), isSidechain=True),
+                     dict(turn("assistant", "11T09:00:00.000", "agent's reply"), isSidechain=True),
+                     dict(turn("user", "11T09:00:30.000", "This session is being continued from a previous "
+                                                          "conversation"), isCompactSummary=True),
+                     turn("user", "11T09:01:00.000", "<command-name>/exit</command-name>"),
+                     turn("user", "11T09:01:00.000", [{"type": "text", "text": "<local-command-stdout>Bye!"}]),
+                     {"type": "cost-state"}]
+        fork_point = [{"type": "continued-in", "continuedInSessionId": fork}, {"type": "last-prompt"}]
+        original = copied + fork_point + (typed_on if original_last else by_itself)
+        job = copied + worked_alone + (by_itself if original_last else [])
+        for sid, entries in ((first, original), (fork, job)):
+            with open(os.path.join(projects, sid + ".jsonl"), "w") as fh:
+                fh.write("".join(json.dumps(entry) + "\n" for entry in entries))
+        went_on, stopped = (first, fork) if original_last else (fork, first)
+        os.utime(os.path.join(projects, went_on + ".jsonl"), (1000, 1000))
+        os.utime(os.path.join(projects, stopped + ".jsonl"), (2000, 2000))
+        return first, fork
+
+    def saved_review_sid(self):
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
+            return json.load(fh)["session_id"]
+
+    def test_review_session_resumes_the_original_session_when_it_went_on_after_a_background_fork(self):
+        first, _ = self.fork_transcripts(original_last=True)
         with mock.patch.dict(os.environ, {"FAKE_TMUX_HAS": "1"}):  # its tmux session holds other windows
             self.assertEqual(self.console.review_session(), {"socket": "/tmp/prv-test-own", "pane": "%8"})
         argv = self.calls("new-window")[0]["argv"]
         self.assertEqual(argv[argv.index("-t") + 1], f"=prv-review-{self.console.review_key()}:")
-        self.assertEqual(self.started()[0][-2:], ["--resume", second])
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+        self.assertEqual(self.saved_review_sid(), first)
+
+    def test_review_session_resumes_the_background_job_when_it_went_on_after_the_fork(self):
+        _, fork = self.fork_transcripts(original_last=False)
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", fork])
+        self.assertEqual(self.saved_review_sid(), fork)
+        self.assertEqual(self.console.review_transcript(), self.console._transcript_path(fork))
+
+    def test_review_session_refuses_while_a_background_job_holds_the_conversation(self):
+        if prv.proc_start_time(os.getpid()) is None:  # the crashed claude's file below needs procStart checks
+            self.skipTest("needs /proc")
+        first, fork = self.fork_transcripts(original_last=True)
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions)
+        with open(os.path.join(sessions, "1.json"), "w") as fh:  # a crashed claude's file: its pid runs another process
+            json.dump({"pid": os.getpid(), "sessionId": fork, "procStart": "1", "kind": "bg"}, fh)
+        with open(os.path.join(sessions, "2.json"), "w") as fh:  # another conversation's live claude
+            json.dump({"pid": os.getpid(), "sessionId": str(uuid.uuid4()),
+                       "procStart": prv.proc_start_time(os.getpid())}, fh)
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+        with open(os.path.join(sessions, "3.json"), "w") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": fork, "procStart": prv.proc_start_time(os.getpid()),
+                       "kind": "bg"}, fh)
+        # The review claude above ended: the fake tmux reports no review pane.
+        with self.assertRaisesRegex(ValueError, rf"still runs in Claude Code's background job {fork[:8]} \(pid "
+                                                rf"{os.getpid()}\), which may hold a result or a question for you: "
+                                                rf"open it with `claude attach {fork[:8]}`\. To continue in this panel, "
+                                                rf"stop it with `claude stop {fork[:8]}`, then press Review session"):
+            self.console.review_session()
+        self.assertEqual(len(self.started()), 1)
+        self.assertEqual(self.saved_review_sid(), first)
+
+    def test_review_session_skips_odd_session_files_and_refuses_for_a_fork_without_a_transcript(self):
+        first, fork = self.fork_transcripts(original_last=True)
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions)
+        odd = ['{"pid": Infinity, "sessionId": "%s"}' % first, '{"pid": %d, "sessionId": "%s"}' % (2 ** 70, first),
+               '{"pid": %d, "sessionId": []}' % os.getpid(), "[" * 100000, '["not an object"]', "{"]
+        for number, text in enumerate(odd, 1):
+            with open(os.path.join(sessions, f"{number}.json"), "w") as fh:
+                fh.write(text)
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+        # A session named by a second continued-in record, with no transcript yet, runs in an interactive claude.
+        job = str(uuid.uuid4())
+        with open(os.path.join(os.path.dirname(self.console._transcript_path(first)), first + ".jsonl"), "a") as fh:
+            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": job}) + "\n")
+        with open(os.path.join(sessions, "9.json"), "w") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": job, "procStart": prv.proc_start_time(os.getpid()),
+                       "kind": "interactive"}, fh)
+        with self.assertRaisesRegex(ValueError, rf"still runs in another claude, session {job[:8]} \(pid "
+                                                rf"{os.getpid()}\): type /exit there"):
+            self.console.review_session()
+        self.assertEqual(len(self.started()), 1)
+        self.assertEqual(self.saved_review_sid(), first)
+
+    def test_typed_prompt_trusts_the_origin_kind_and_filters_older_entries_without_one(self):
+        def user(content, **fields):
+            return {"type": "user", "message": {"content": content}, **fields}
+        human = {"kind": "human"}
+        self.assertTrue(prv.typed_prompt(user("<command-message>summary</command-message>", origin=human)))
+        self.assertTrue(prv.typed_prompt(user("<pasted_content id='1'>calc.py:2</pasted_content>", origin=human)))
+        self.assertFalse(prv.typed_prompt(user("why?", origin={"kind": "task-notification"})))
+        self.assertFalse(prv.typed_prompt(user("Another Claude session sent", origin={"kind": "peer"})))
+        self.assertTrue(prv.typed_prompt(user("why?")))
+        for entry in (user("<task-notification>done"), user("why?", isMeta=True),
+                      user("This session is being continued", isCompactSummary=True),
+                      user([{"type": "tool_result", "content": "ok"}])):
+            self.assertFalse(prv.typed_prompt(entry), entry)
+
+        def queued(origin, mode="prompt"):  # a prompt sent while claude works, as Claude Code 2.1.3xx writes it
+            return {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "and this",
+                                                         "commandMode": mode, "origin": origin}}
+        self.assertTrue(prv.typed_prompt(queued(human)))
+        for entry in (queued({"kind": "peer", "from": "a1"}), queued(None),
+                      queued({"kind": "task-notification"}, "task-notification"),
+                      {"type": "attachment", "attachment": {"type": "edited_text_file"}},
+                      {"type": "attachment", "attachment": "queued_command"}):
+            self.assertFalse(prv.typed_prompt(entry), entry)
+
+    def test_last_turns_reads_back_across_blocks_and_skips_entries_claude_writes_by_itself(self):
+        path = os.path.join(self.tmp, "turns.jsonl")
+        typed = {"type": "user", "timestamp": "2026-12-10T18:00:00.000Z", "message": {"content": "x" * 5000}}
+        reply = {"type": "assistant", "timestamp": "2026-12-10T18:01:00.000Z", "message": {"content": "y" * 3000}}
+        echo = {"type": "user", "timestamp": "2026-12-10T19:00:00.000Z", "message": {"content": "<command-name>/x"}}
+        with open(path, "w") as fh:
+            fh.write(json.dumps(typed) + "\n" + json.dumps(reply) + "\n" + json.dumps(echo) + "\n")
+            fh.write("".join(json.dumps({"type": "cost-state", "note": "user" * 300}) + "\n" for _ in range(20)))
+        expected = ("2026-12-10T18:00:00.000Z", "2026-12-10T18:01:00.000Z")
+        for block in (7, 1000, 1 << 20):  # lines longer than a block, and cut by its edges
+            self.assertEqual(prv.last_turns(path, block=block), expected)
+        with open(path, "w") as fh:
+            fh.write(json.dumps({"type": "summary"}) + "\n")
+        self.assertEqual(prv.last_turns(path, block=7), ("", ""))
+        with open(path, "wb") as fh:  # CRLF line ends, and a last line without one
+            fh.write(b'{"type": "assistant", "timestamp": "2026-12-10T18:00:00.000Z"}\r\n'
+                     b'{"type": "user", "timestamp": "2026-12-10T19:00:00.000Z", "message": {"content": "hi"}}')
+        for block in (16, 1 << 20):
+            self.assertEqual(prv.last_turns(path, block=block), ("2026-12-10T19:00:00.000Z", "2026-12-10T18:00:00.000Z"))
+
+    def test_review_session_follows_the_conversation_back_from_a_saved_job(self):
+        # After prv resumed the job, the user typed in the original again from a terminal.
+        first, fork = self.fork_transcripts(original_last=False)
+        self.console.review_session()
         with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
-            self.assertEqual(json.load(fh), {"session_id": second})
+            self.assertEqual(json.load(fh), {"session_id": fork, "conversation": first})
+        with open(self.console._transcript_path(first), "a") as fh:
+            fh.write(json.dumps({"type": "user", "timestamp": "2026-12-12T10:00:00.000Z",
+                                 "message": {"content": "back here"}}) + "\n")
+        self.console.review_session()
+        self.assertEqual(self.started()[1][-2:], ["--resume", first])
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
+            self.assertEqual(json.load(fh), {"session_id": first, "conversation": first})
+
+    def test_review_session_finds_the_original_of_a_job_an_older_prv_saved(self):
+        # An older prv, without the "conversation" field, saved the job it resumed; the user then typed in the original.
+        first, fork = self.fork_transcripts(original_last=True)
+        console_json = os.path.join(self.repo.git_dir, "prv", "console.json")
+        with open(console_json, "w") as fh:
+            json.dump({"session_id": fork}, fh)
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+        with open(console_json) as fh:
+            self.assertEqual(json.load(fh), {"session_id": first, "conversation": first})
+
+    def test_review_session_saves_the_original_of_a_job_an_older_prv_saved_when_the_job_went_on(self):
+        first, fork = self.fork_transcripts(original_last=False)
+        console_json = os.path.join(self.repo.git_dir, "prv", "console.json")
+        with open(console_json, "w") as fh:
+            json.dump({"session_id": fork}, fh)
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", fork])
+        with open(console_json) as fh:  # the same session id, now with its conversation's first one
+            self.assertEqual(json.load(fh), {"session_id": fork, "conversation": first})
+
+    def test_review_session_refuses_for_the_saved_job_when_the_original_transcript_is_gone(self):
+        if prv.proc_start_time(os.getpid()) is None:
+            self.skipTest("needs /proc")
+        first, fork = self.fork_transcripts(original_last=False)
+        console_json = os.path.join(self.repo.git_dir, "prv", "console.json")
+        with open(console_json, "w") as fh:
+            json.dump({"session_id": fork, "conversation": first}, fh)
+        os.remove(self.console._transcript_path(first))
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions)
+        with open(os.path.join(sessions, "1.json"), "w") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": fork, "procStart": prv.proc_start_time(os.getpid()),
+                       "kind": "bg"}, fh)
+        with self.assertRaisesRegex(ValueError, rf"background job {fork[:8]} "):
+            self.console.review_session()
+        self.assertEqual(self.started(), [])
+
+    def test_review_session_resumes_the_original_over_jobs_with_no_newer_turn(self):
+        first, fork = self.fork_transcripts(original_last=True)
+        projects = os.path.dirname(self.console._transcript_path(first))
+        # crashed: a job that died after its first bookkeeping record; its transcript is the newest file. The
+        # fork holds one user entry without a prompt, so it has no turn.
+        crashed = str(uuid.uuid4())
+        with open(os.path.join(projects, first + ".jsonl"), "a") as fh:
+            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": crashed}) + "\n")
+        with open(os.path.join(projects, fork + ".jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "user", "timestamp": "2026-12-10T19:00:00.000Z", "message": {}}) + "\n")
+        with open(os.path.join(projects, crashed + ".jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "custom-title", "customTitle": "prv review"}) + "\n")
+        os.utime(os.path.join(projects, first + ".jsonl"), (time.time() - 1000,) * 2)
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+        self.assertEqual(self.saved_review_sid(), first)
+
+    def write_fork(self, original_before, original_after, job):
+        """console.json's session with original_before, a continued-in record and original_after, and the job it
+        names with job, in the shape Claude Code 2.1.3xx writes. Returns (first, fork)."""
+        projects = self.review_env()
+        os.makedirs(projects)
+        first, fork = str(uuid.uuid4()), str(uuid.uuid4())
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
+            json.dump({"session_id": first}, fh)
+        fork_point = {"type": "continued-in", "continuedInSessionId": fork, "timestamp": "2026-12-10T18:30:00.000Z"}
+        for sid, entries in ((first, original_before + [fork_point] + original_after), (fork, job)):
+            with open(os.path.join(projects, sid + ".jsonl"), "w") as fh:
+                fh.write("".join(json.dumps(entry) + "\n" for entry in entries))
+        return first, fork
+
+    def entry(self, kind, clock, content="", **fields):
+        return {"type": kind, "cwd": self.work, "timestamp": f"2026-12-10T{clock}.000Z",
+                "message": {"content": content}, **fields}
+
+    def queued_prompt(self, clock):
+        return {"type": "attachment", "timestamp": f"2026-12-10T{clock}.000Z", "attachment": {
+            "type": "queued_command", "prompt": "and this", "commandMode": "prompt", "origin": {"kind": "human"}}}
+
+    def test_review_session_counts_a_prompt_typed_while_the_resumed_original_worked(self):
+        # The resumed original starts a turn on a task notification, and the user types while it runs: Claude Code
+        # writes that prompt only as a queued_command attachment. The job's later report must not win the tie.
+        human = {"kind": "human"}
+        copied = [self.entry("user", "18:00:00", "hi", origin=human), self.entry("assistant", "18:01:00", "hello"),
+                  self.queued_prompt("18:01:30"), self.entry("assistant", "18:02:00", "done")]
+        resumed = [self.entry("user", "18:34:00", "<task-notification>", origin={"kind": "task-notification"}),
+                   self.entry("assistant", "18:35:00", "the agent finished"), self.queued_prompt("18:35:30"),
+                   self.entry("assistant", "18:36:00", "sure")]
+        first, _ = self.write_fork(copied, resumed, copied + [self.entry("assistant", "19:00:00", "the job's report")])
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+
+    def compacted_fork(self, original_after, job_report_clock):
+        # An auto-compaction in the middle of a turn: the job's copy starts at the compaction, after the last prompt.
+        compacted = [{"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-10T18:20:00.000Z"},
+                     self.entry("user", "18:20:00", "This session is being continued", isCompactSummary=True),
+                     self.entry("assistant", "18:21:00", "going on")]
+        before = [self.entry("user", "18:00:00", "review it", origin={"kind": "human"}),
+                  self.entry("assistant", "18:01:00", "on it")] + compacted
+        return self.write_fork(before, original_after,
+                               compacted + [self.entry("assistant", job_report_clock, "the job's report")])
+
+    def test_review_session_resumes_a_job_that_went_on_when_its_copy_starts_after_the_last_prompt(self):
+        _, fork = self.compacted_fork([], "19:00:00")
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", fork])
+
+    def test_review_session_resumes_the_original_typed_in_after_the_fork_over_a_compacted_job(self):
+        # The job gets the original's prompts only up to the fork: the prompt typed after it stays the original's.
+        went_on = [self.entry("user", "20:00:00", "and then?", origin={"kind": "human"}),
+                   self.entry("assistant", "20:01:00", "then this")]
+        first, _ = self.compacted_fork(went_on, "21:00:00")
+        self.console.review_session()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+
+    def test_review_session_refuses_while_a_claude_resumed_a_fork_of_the_conversation(self):
+        # `claude --resume <job> --fork-session` works on the conversation under a new id that no transcript links to.
+        first, fork = self.fork_transcripts(original_last=True)
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions)
+        other = str(uuid.uuid4())
+        with open(os.path.join(sessions, "1.json"), "w") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": other, "procStart": prv.proc_start_time(os.getpid()),
+                       "kind": "interactive"}, fh)
+        with mock.patch.object(prv, "forked_ids", return_value=[str(uuid.uuid4())]):
+            self.console.review_session()  # resumed another conversation: not a holder
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+        # The error names the claude's own session, which the user sees in that claude, and the one it resumed.
+        with mock.patch.object(prv, "forked_ids", return_value=[fork]), \
+                self.assertRaisesRegex(ValueError, rf"still runs in another claude, session {other[:8]} \(pid "
+                                                   rf"{os.getpid()}, resumed from session {fork[:8]}\): type /exit"):
+            self.console.review_session()
+        self.assertEqual(len(self.started()), 1)
+
+    def test_forked_ids_reads_the_resume_options_of_a_process(self):
+        sid = str(uuid.uuid4())
+        parent, equals = str(uuid.uuid4()), str(uuid.uuid4())
+        # A background job's command line names its parent by transcript path.
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--fork-session",
+                                    "--resume", sid, "-r", "x",
+                                    "--resume", f"/home/user/.claude/projects/-work/{parent}.jsonl", f"--resume={equals}"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        if not os.path.isdir("/proc/self"):
+            self.skipTest("reads /proc")
+        def command_line(pid):
+            with open(f"/proc/{pid}/cmdline", "rb") as cmdline_file:
+                return cmdline_file.read().decode()
+
+        def wait_for_exec(pid):
+            # Popen returns when exec closes its error pipe, before the kernel sets the new command line: /proc
+            # shows an empty one for a moment.
+            deadline = time.monotonic() + 10
+            while sid not in command_line(pid) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIn(sid, command_line(pid))
+        wait_for_exec(sleeper.pid)
+        self.assertEqual(prv.forked_ids(sleeper.pid), [sid, "x", parent, equals])
+        self.assertEqual(prv.forked_ids(2 ** 22 + 12345), [])
+        plain = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "--resume", sid])
+        self.addCleanup(plain.wait)
+        self.addCleanup(plain.kill)
+        wait_for_exec(plain.pid)
+        self.assertEqual(prv.forked_ids(plain.pid), [])  # a plain --resume keeps the id, which a /clear replaces
+
+    def test_review_session_refuses_while_a_headless_claude_holds_the_conversation(self):
+        first, fork = self.fork_transcripts(original_last=True)
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions, exist_ok=True)
+        # claude -p writes kind "interactive" with an sdk entrypoint.
+        with open(os.path.join(sessions, "1.json"), "w") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": fork, "procStart": prv.proc_start_time(os.getpid()),
+                       "kind": "interactive", "entrypoint": "sdk-cli"}, fh)
+        with self.assertRaisesRegex(ValueError, rf"still runs in a headless claude -p, session {fork[:8]} "
+                                                rf"\(pid {os.getpid()}\): wait for it to end or stop it with "
+                                                rf"`kill {os.getpid()}`"):
+            self.console.review_session()
+        self.assertEqual(self.started(), [])
+
+    def test_review_session_raises_for_a_transcript_it_cannot_read(self):
+        first, fork = self.fork_transcripts(original_last=True)
+        real_forks = prv.transcript_forks
+        def unreadable(path):
+            if path == self.console._transcript_path(first):
+                raise PermissionError(13, "Permission denied", path)
+            return real_forks(path)
+        # Skipping the transcript would hide the jobs it names, and prv could start next to a running one.
+        with mock.patch.object(prv, "transcript_forks", unreadable), \
+                self.assertRaisesRegex(PermissionError, "Permission denied"):
+            self.console.review_session()
+        self.assertEqual(self.started(), [])
+
+    def test_review_session_refuses_a_conversation_with_more_than_100_sessions(self):
+        first, fork = self.fork_transcripts(original_last=True)
+        def add_jobs(count):
+            with open(self.console._transcript_path(first), "a") as fh:
+                fh.write("".join(json.dumps({"type": "continued-in", "continuedInSessionId": str(uuid.uuid4())})
+                                 + "\n" for _ in range(count)))
+        add_jobs(98)  # with first and fork, exactly 100 sessions
+        # first twice, as _review_sid() seeds (conversation, saved): the duplicate is popped after the 100th session.
+        self.assertEqual(len(self.console._conversation_sessions(first, first)[1]), 100)
+        add_jobs(1)
+        console_json = re.escape(os.path.join(self.console.git_dir, "prv", "console.json"))
+        with self.assertRaisesRegex(ValueError, rf"more than 100 sessions.*delete {console_json} to start"):
+            self.console.review_session()
+        self.assertEqual(self.started(), [])
 
     def test_review_session_starts_tmux_when_no_server_runs(self):
         self.review_env(FAKE_TMUX_NOSERVER="1")
@@ -7991,7 +8346,8 @@ class ConsoleTest(unittest.TestCase):
                 pass
             self.console.review_session()
             with open(path) as fh:  # or the next start makes yet another id, and never resumes
-                self.assertEqual(json.load(fh), {"session_id": self.started()[0][-1]}, bad)
+                new_id = self.started()[0][-1]
+                self.assertEqual(json.load(fh), {"session_id": new_id, "conversation": new_id}, bad)
 
     def test_review_session_gets_a_new_id_over_an_empty_transcript(self):
         # claude refuses --session-id when <id>.jsonl exists at all, and --resume finds nothing in an empty one.
@@ -8007,7 +8363,7 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(cmd[-2], "--session-id")
         self.assertNotEqual(cmd[-1], sid)
         with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
-            self.assertEqual(json.load(fh), {"session_id": cmd[-1]})
+            self.assertEqual(json.load(fh), {"session_id": cmd[-1], "conversation": cmd[-1]})
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_connecting_to_the_review_session_is_not_saved_as_a_pick(self):
@@ -11256,7 +11612,7 @@ class ConsoleAskTest(unittest.TestCase):
         self.wait_for(lambda: self.state(first)[0] is None)
         self.assertEqual(self.state(first)[1][0]["error"], "the review session ended before it answered")
 
-    def test_a_clear_continues_the_session_in_a_new_transcript(self):
+    def test_a_question_reads_a_new_review_transcript_from_its_start(self):
         first = self.thread("Why sum?")
         self.console.on_paste = lambda text: self.write(user_entry(text, "p1"))
         self.asker.ask(first)
@@ -11495,22 +11851,23 @@ class ReviewTranscriptTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.console = prv.Console(self.root, "claude", self.git_dir)
 
-    def test_finds_the_continued_session_without_writing_console_json(self):
+    def test_finds_the_saved_session_and_not_its_background_fork_without_writing_console_json(self):
         console_json = os.path.join(self.git_dir, "prv", "console.json")
         with self.assertRaisesRegex(ValueError, "session's id"):
             self.console.review_transcript()
         self.assertFalse(os.path.exists(console_json))
-        first, second = "11111111-2222-3333-4444-555555555555", "66666666-2222-3333-4444-555555555555"
+        first, fork = "11111111-2222-3333-4444-555555555555", "66666666-2222-3333-4444-555555555555"
         with open(console_json, "w") as fh:
             json.dump({"session_id": first}, fh)
         # Before claude's first message: the file it will write.
         self.assertEqual(self.console.review_transcript(), os.path.join(self.projects, first + ".jsonl"))
         os.makedirs(self.projects)
         with open(os.path.join(self.projects, first + ".jsonl"), "w") as fh:
-            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": second}) + "\n")
-        with open(os.path.join(self.projects, second + ".jsonl"), "w") as fh:
             fh.write(json.dumps(user_entry("hi", "p1")) + "\n")
-        self.assertEqual(self.console.review_transcript(), os.path.join(self.projects, second + ".jsonl"))
+            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": fork}) + "\n")
+        with open(os.path.join(self.projects, fork + ".jsonl"), "w") as fh:
+            fh.write(json.dumps(user_entry("hi", "p1")) + "\n")
+        self.assertEqual(self.console.review_transcript(), os.path.join(self.projects, first + ".jsonl"))
         with open(console_json) as fh:
             self.assertEqual(json.load(fh), {"session_id": first})
 

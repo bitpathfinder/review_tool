@@ -392,8 +392,13 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   keeps the system prompt it started with. After a prv upgrade, exit claude, press **Review session**,
   then run `/clear` to start a conversation with the new prompt. The claude session id is kept in
   `.git/prv/console.json`: once claude ends, opening the panel or **Review session** resumes the same
-  conversation, also after a reboot, and after a `/clear` the newest one. It is listed under prv's
-  sessions too.
+  conversation, also after a reboot. When claude exits while its agents or shell tasks still run,
+  Claude Code moves the conversation into a background job with a new session id. **Review session**
+  refuses while a claude outside prv's review session runs the conversation, such as that job or a
+  claude you resumed yourself. The error names that claude's session and pid, and for a job the
+  `claude attach` and `claude stop` commands. Otherwise prv resumes the session where you typed a
+  prompt last; for a tie, the one with the later reply, such as a job that worked on alone. The review
+  session is listed under prv's sessions too.
 - **prv's own tmux server:** the review sessions and the panels run on prv's own tmux server, the one
   `tmux -L prv` names, not on yours. They do not show among your tmux sessions, your `~/.tmux.conf`
   (plugins such as tmux-resurrect) does not touch them, and the panel never adds a session to your tmux.
