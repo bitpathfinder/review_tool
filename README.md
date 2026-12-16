@@ -401,8 +401,11 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   see them in a terminal: `TMUX= tmux -f /dev/null -L prv ls`, then `attach -t prv-review-…` with the
   same options; without `-f /dev/null`, `attach` while prv's server is down starts it with your config.
   A review session that an earlier prv started in your own tmux keeps running there; prv starts no
-  second one until you type `/exit` in it. Copies of `prv-review-*` or `prv-console-*` sessions that
-  tmux-resurrect restored in your tmux are no longer prv's: close them.
+  second one until you type `/exit` in it. Until then, pressing **Review session** shows an error
+  above the panel's terminal. The error names the old session's tmux pane, tmux session and tmux
+  server, and, when prv can find it, its claude session id (first 6 hex digits). Copies of
+  `prv-review-*` or `prv-console-*` sessions that tmux-resurrect restored in your tmux are no longer
+  prv's: close them.
 - **Review state with each message:** before each of your messages reaches the review session, prv adds
   what changed in its review state since your previous message: your questions to Claude on lines of the
   diff and their answers, GitHub review threads (with their state) and the PR conversation, your pending

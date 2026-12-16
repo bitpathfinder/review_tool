@@ -2,6 +2,15 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-16
+
+- AI console: a box above the panel's terminal shows the whole error when prv cannot load the
+  terminal, start the review session, list the tmux panes or attach to a pane. Before, only the
+  status line showed the error, cut short. The box stays until you close it or a pane attaches.
+  A review session that an earlier prv started in your own tmux blocks a new one. prv's refusal now
+  names the old session's tmux pane, tmux session and tmux server, and, when prv can find it, its
+  claude session id (first 6 hex digits).
+
 ## 2026-12-15
 
 - Each file with textual changes has a second **Viewed** box after its last line, so a file read to

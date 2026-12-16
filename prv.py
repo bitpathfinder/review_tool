@@ -3462,6 +3462,17 @@ def tmux_socket(name):
     return os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}", name)
 
 
+def proc_start_time(pid):
+    """Field 22 of /proc/<pid>/stat, the process's start time in clock ticks since boot, or None off Linux or
+    for a gone process. The name in field 2 may hold spaces and ")", so the fields count from the last ")":
+    field 22 is index 19 after it."""
+    try:
+        with open(f"/proc/{pid}/stat", errors="replace") as fh:  # the process name may hold bytes that are not UTF-8
+            return fh.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
 def prv_tmux_socket():
     """The socket path of prv's own tmux server; $PRV_TMUX_SOCKET overrides it, for tests."""
     return os.environ.get("PRV_TMUX_SOCKET") or tmux_socket(PRV_TMUX_NAME)
@@ -4519,6 +4530,11 @@ class Console:
         """The pane of this checkout's review session on prv's own tmux server, or on sock when given ("" is tmux's
         default server), found by its pane option: tmux reuses pane ids after a restart. None when there is none, or
         no tmux server runs."""
+        found = self._review_pane_and_session(sock)
+        return found and found[0]
+
+    def _review_pane_and_session(self, sock=None):
+        """(pane, tmux session) of review_pane(), or None."""
         try:
             text = self._run(self.own if sock is None else sock, "list-panes", "-a", "-F",
                              f"#{{pane_id}}\t#{{session_name}}\t#{{{REVIEW_OPTION}}}")
@@ -4527,9 +4543,10 @@ class Console:
                 return None
             raise
         key = self.review_key()
-        for f in (line.split("\t") for line in text.splitlines()):
-            if len(f) == 3 and PANE_RE.match(f[0]) and f[2] == key and not f[1].startswith(CONSOLE_PREFIX):
-                return f[0]
+        for fields in (line.split("\t") for line in text.splitlines()):
+            if len(fields) == 3 and PANE_RE.match(fields[0]) and fields[2] == key \
+                    and not fields[1].startswith(CONSOLE_PREFIX):
+                return fields[0], fields[1]
         return None
 
     def _review_sid(self):
@@ -4674,12 +4691,39 @@ class Console:
                 continue
             checked.add(path)
             try:
-                pane = self.review_pane(sock)  # None also when that server does not run
+                found = self._review_pane_and_session(sock)  # None also when that server does not run
             except ValueError as e:  # it runs but does not answer: it may still hold the review session
                 raise ValueError(f"cannot check your own tmux for a review session an earlier prv started: {e}")
-            if pane:
-                raise ValueError(f"the review session still runs in your own tmux (pane {pane}, session "
-                                 f"{REVIEW_PREFIX}{self.review_key()}): type /exit there, then press Review session")
+            if found:
+                pane, tmux_session = found
+                sid = self._pane_session_id(sock, pane)
+                sid_part = f"claude session {sid[:6]}, " if sid else ""
+                raise ValueError(f"the review session still runs in your own tmux ({sid_part}pane {pane}, tmux "
+                                 f"session {tmux_session}, tmux server {path}): type /exit there, "
+                                 "then press Review session")
+
+    def _pane_session_id(self, sock, pane):
+        """The session id of the claude running in pane, from <Claude Code config>/sessions/<pid>.json, or None.
+        prv reads neither console.json's id, stale after a /clear or a background fork, nor the transcripts'
+        continued-in chain, which follows forks too: either can name a session that no claude runs."""
+        try:
+            pid_text = self._run(sock, "display-message", "-p", "-t", pane, "#{pane_pid}").strip()
+        except ValueError:
+            return None
+        config = claude_env(self.root).get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+        try:
+            pid = int(pid_text)
+            with open(os.path.join(config, "sessions", f"{pid}.json")) as fh:
+                info = json.load(fh)
+            sid, started = info.get("sessionId"), info.get("procStart")
+        # ValueError: a pid that is not a number, or bad JSON. AttributeError: JSON that is not an object.
+        except (OSError, ValueError, AttributeError):
+            return None
+        # A crashed claude leaves its file behind, and the pane's process, such as a shell that did not exec claude,
+        # may reuse its pid. Claude Code keeps each process's start time to tell the two apart; off Linux, prv cannot.
+        if started is not None and os.path.isdir("/proc/self") and str(started) != proc_start_time(pid):
+            return None
+        return sid if isinstance(sid, str) and SESSION_ID_RE.match(sid) else None
 
     def paste(self, sock, pane, text):
         """Pastes text into pane itself, as a bracketed paste when its program asked for those. Typing in a panel
@@ -8192,6 +8236,10 @@ select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px sol
 #con .cbar select{min-width:0;flex:0 1 auto;max-width:55%}
 #con .cstat{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 #con .cterm{flex:1;min-height:0;background:#000;padding:2px 0 0 4px}
+#con .cerr{flex:none;max-height:40%;overflow:auto;padding:6px 8px;font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg2);border-bottom:1px solid var(--border)}
+#con .cerr[hidden]{display:none}
+#con .cerr b{display:block;color:var(--warn)}
+#con .cerr button{float:right;margin-left:6px}
 .vgrip:hover,.vgrip.drag{background:var(--accent);opacity:.35}
 body.resizing,body.resizing *{cursor:col-resize!important;user-select:none}
 aside{border-right:1px solid var(--border);padding:8px;overflow:auto;position:sticky;top:45px;height:calc(100vh - 45px);font-size:13px}
@@ -8391,7 +8439,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <div class="defpop" id="defpop" hidden></div>
 <div class="srcpop" id="srcpop" hidden></div>
 <div class="navnote" id="navnote" hidden></div>
-<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the console; double-click for its default width"></div><section id="con" hidden><div class="cbar"><select id="conpane" title="The tmux pane to show"></select><button id="conreload" title="List the tmux panes again" aria-label="List the panes again">↻</button><button id="conconnect" title="Attach to the chosen pane">Connect</button><button id="conreview" title="This checkout's review session: a claude prv starts in the checkout and tells about the review. It keeps running when the panel closes; once it ends, this resumes its conversation">Review session</button><span class="cstat" id="constat"></span></div><div class="cterm"></div></section></div>
+<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the console; double-click for its default width"></div><section id="con" hidden><div class="cbar"><select id="conpane" title="The tmux pane to show"></select><button id="conreload" title="List the tmux panes again" aria-label="List the panes again">↻</button><button id="conconnect" title="Attach to the chosen pane">Connect</button><button id="conreview" title="This checkout's review session: a claude prv starts in the checkout and tells about the review. It keeps running when the panel closes; once it ends, this resumes its conversation">Review session</button><span class="cstat" id="constat"></span></div><div class="cerr" id="conerr" hidden><button id="conerrclose" title="Hide this message" aria-label="Hide this message">×</button><b></b><span></span></div><div class="cterm"></div></section></div>
 <script>
 const TOKEN = __PRV_TOKEN__;
 const S = {meta:null, view:null, diff:null, threads:{}, sel:null, live:{}, x:null, back:[], fold:null};
@@ -11101,13 +11149,23 @@ function loadXterm(){
   return xtermReady;
 }
 function conStatus(text){ $('#constat').textContent = text; $('#constat').title = text; }
+function conFailed(heading, message){
+  // A panel that cannot attach stays blank, and the status line cuts a long error short. The box above the
+  // terminal shows the latest error until its close button or an attach hides it.
+  conStatus(message);
+  const box = $('#conerr');
+  box.querySelector('b').textContent = heading;
+  box.querySelector('span').textContent = message;
+  box.hidden = false;
+}
+function conErrorHide(){ $('#conerr').hidden = true; }
 async function toggleConsole(open){
   open = open ?? $('#con').hidden;
   $('#con').hidden = $('#congrip').hidden = !open;
   $('.layout').classList.toggle('con', open);
   ls.set('prv:con', open ? '1' : '');
   if (!open) return conDisconnect();
-  try { await loadXterm(); } catch(e){ return conStatus(e.message); }
+  try { await loadXterm(); } catch(e){ return conFailed('prv cannot load the terminal', e.message); }
   if ($('#con').hidden) return;  // closed again while xterm.js loaded
   if (!CON.term) {
     CON.term = new Terminal({fontSize: 13, cursorBlink: true, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'});
@@ -11132,21 +11190,38 @@ function conFit(force){
     CON.ws.send(JSON.stringify({resize: [CON.term.cols, CON.term.rows]}));
 }
 const paneKey = p => p.socket + ' ' + p.pane;
+// Console.panes() errors that mean no tmux server runs: review_pane()'s patterns plus panes()' own
+// "tmux has no panes" fallback.
+const TMUX_NOT_RUNNING_RE = /no server running|error connecting|no sessions|tmux has no panes/;
 async function conPanes(connect, want){
   let r;
-  try { r = await api('/api/console/panes'); } catch(e){ return conStatus(e.message); }
+  try { r = await api('/api/console/panes'); } catch(e){ return conFailed('prv cannot list the tmux panes', e.message); }
   const sel = $('#conpane'), cur = sel.value === '' ? null : CON.panes[+sel.value];
   CON.panes = r.panes;
   sel.innerHTML = r.panes.map((p, i) => `<option value="${i}">${esc(`${p.review ? 'review session · ' : ''}${p.session}:${p.window} ${p.name} · ${p.command} · ${p.pane}${p.last ? ' · last prv goto' : ''}`)}</option>`).join('');
   // The pane asked for; on a reload of the list the one shown; the pane picked here; the review session.
   const find = k => k ? r.panes.findIndex(p => paneKey(p) === k) : -1;
   let i = find(want);
+  // A just started review session whose pane is not listed: its claude likely ended at once, or tmux failed
+  // (r.error). Attach nothing: another checkout's review session would hide the reason this pane is missing.
+  if (want && i < 0) {
+    // Rebuilding the options selects the first one: select the pane picked before, such as the attached one, again.
+    const picked = cur ? find(paneKey(cur)) : -1;
+    if (picked >= 0) sel.value = String(picked);
+    return conFailed('prv found no tmux pane to show', `the review session's pane ${want.split(' ').pop()} is not in the list: `
+                     + `its claude may have ended right after it started${r.error ? ` (${r.error})` : ''}`);
+  }
   if (i < 0 && !connect && cur) i = find(paneKey(cur));
   if (i < 0) i = find(ls.get('prv:conpane'));
   if (i < 0) i = r.panes.findIndex(p => p.review);
   // The review session ended or never ran: start it, or resume its conversation, on opening the panel.
   if (i < 0 && connect && !want && !CON.ws && !$('#con').hidden) return conReview();
-  if (!r.panes.length) return conStatus(r.error || 'tmux has no panes');
+  // An empty list from a tmux server that does not run is normal: prv's server runs no pane until a review
+  // session starts. That error goes to the status line, so the box keeps a start error; others go to the box.
+  if (!r.panes.length) {
+    const error = r.error || 'tmux has no panes';
+    return TMUX_NOT_RUNNING_RE.test(error) ? conStatus(error) : conFailed('prv cannot list the tmux panes', error);
+  }
   sel.value = String(Math.max(i, 0));
   if (connect && i >= 0 && !$('#con').hidden && (want || !CON.ws)) conConnect();
   else if (!CON.ws) conStatus('disconnected');
@@ -11165,9 +11240,12 @@ function conConnect(){
   CON.ws = ws;
   CON.err = null;
   conStatus('connecting…');
+  let opened = false;
   ws.onopen = () => {
     if (CON.ws !== ws) return;
+    opened = true;
     CON.term.reset();
+    conErrorHide();
     conStatus(`${p.session}:${p.window} ${p.name}`);
     conFit(true);
     CON.term.focus();
@@ -11176,12 +11254,14 @@ function conConnect(){
     if (CON.ws !== ws) return;
     if (typeof e.data !== 'string') return CON.term.write(new Uint8Array(e.data));
     try { CON.err = JSON.parse(e.data).error || null; } catch(_){}
-    if (CON.err) conStatus(CON.err);
+    if (CON.err) conFailed('prv cannot attach to the pane', CON.err);
   };
   ws.onclose = () => {
     if (CON.ws !== ws) return;
     CON.ws = null;
     clearInterval(CON.keep);
+    // prv refused the websocket, or does not run: the browser gives no reason, and the panel stays blank.
+    if (!opened && !CON.err) return conFailed('prv cannot attach to the pane', 'the connection to prv closed before the pane attached');
     conStatus(CON.err || 'disconnected');
   };
   // The server drops a websocket silent for 90 s, and a browser has no API for pings.
@@ -11198,7 +11278,7 @@ async function conReview(){
   conStatus('starting the review session…');
   let r;
   try { r = await api('/api/console/review', {method:'POST', body:'{}'}); }
-  catch(e){ return conStatus(e.message); }
+  catch(e){ return conFailed('prv cannot start the review session', e.message); }
   await conPanes(true, paneKey(r));
 }
 // Links in the console: a place such as calc.py:12 opens as `prv goto` opens it, and a name defined in the
@@ -11317,6 +11397,7 @@ function toConsole(th){
 $('#console').addEventListener('click', () => toggleConsole());
 $('#conconnect').addEventListener('click', conConnect);
 $('#conreload').addEventListener('click', () => conPanes(false));
+$('#conerrclose').addEventListener('click', conErrorHide);
 $('#conreview').addEventListener('click', conReview);
 
 async function deleteThread(id){

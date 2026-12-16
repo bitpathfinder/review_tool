@@ -4349,6 +4349,141 @@ const head = makeBox(), foot = makeBox();
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
+class ConsoleErrorBoxTest(unittest.TestCase):
+    """conReview(), conPanes(), conConnect() and toggleConsole() in node: each failure shows its heading and the whole
+    error in the panel's error box. The box shows the latest error until its close button or an attach hides it."""
+    BOX_STUBS = r"""
+const status = {textContent: '', title: ''}, heading = {textContent: ''}, message = {textContent: ''};
+const box = {hidden: true, querySelector: selector => ({b: heading, span: message})[selector]};
+const shown = () => box.hidden ? null : [heading.textContent, message.textContent];
+"""
+    # conPanes() and conReview(): each api path's reply, or its error message, comes from `replies`.
+    PANES_STUBS = r"""
+// As in a browser, new options select the first one.
+const paneSelect = {value: '', set innerHTML(html){ this.value = html ? '0' : ''; }}, panel = {hidden: false};
+function $(selector){ return {'#constat': status, '#conpane': paneSelect, '#con': panel, '#conerr': box}[selector]; }
+const ls = {pick: null, get(){ return this.pick; }}, esc = text => text, connects = [];
+function conConnect(){ connects.push(paneSelect.value); }
+async function api(path){
+  if (typeof replies[path] === 'string') throw new Error(replies[path]);
+  return replies[path];
+}
+"""
+    ATTACH_STUBS = r"""
+const paneSelect = {value: '0'};
+function $(selector){ return {'#constat': status, '#conerr': box, '#conpane': paneSelect}[selector]; }
+const ls = {set(){}}, TOKEN = 't', location = {host: 'h'}, sockets = [];
+class WebSocket { constructor(){ sockets.push(this); } send(){} close(){} }
+function conDisconnect(){ clearInterval(CON.keep); CON.ws = null; } function conFit(){}
+const CON = {term: {cols: 80, rows: 24, reset(){}, write(){}, focus(){}},
+             panes: [{socket: 's', pane: '%5', session: 'w', window: '0', name: 'review'}]};
+"""
+    FUNCTIONS = ["conStatus", "conFailed", "conErrorHide", "paneKey", "TMUX_NOT_RUNNING_RE"]
+    REFUSAL = "the review session still runs in your own tmux (claude session e2db53, pane %308, ...)"
+    REFUSED_BOX = ["prv cannot start the review session", REFUSAL]
+    NO_SERVER = {"panes": [], "error": "no server running on /tmp/prv-test-own"}
+    OWN_PANE = {"socket": "/tmp/prv-test-own", "pane": "%8", "session": "prv-review-x", "window": "0",
+                "name": "review", "command": "claude", "review": True}
+    OTHER_PANE = {**OWN_PANE, "pane": "%3", "review": False}
+
+    @staticmethod
+    def node(js):
+        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+
+    def run_panes(self, replies, steps="await conReview();", attached=False):
+        # The page functions read CON, api and $ as globals, so the stubs are globals too.
+        js = (page_source(self.FUNCTIONS + ["conPanes", "conReview"]) + f"const replies = {json.dumps(replies)};"
+              + self.BOX_STUBS + self.PANES_STUBS + f"const CON = {{ws: {'{}' if attached else 'null'}, panes: []}};"
+              + f"(async () => {{ {steps} }})()"
+              + ".then(() => process.stdout.write(JSON.stringify({status: status.textContent, connects, box: shown(),"
+                " selected: paneSelect.value})));")
+        return self.node(js)
+
+    def test_a_refused_start_shows_the_whole_error_in_the_box(self):
+        out = self.run_panes({"/api/console/review": self.REFUSAL})
+        self.assertEqual((out["status"], out["box"]), (self.REFUSAL, self.REFUSED_BOX))
+
+    def test_a_refused_start_shows_in_the_box_while_another_pane_is_attached(self):
+        out = self.run_panes({"/api/console/review": self.REFUSAL}, attached=True)
+        self.assertEqual(out["box"], self.REFUSED_BOX)
+
+    def test_a_reload_that_lists_no_pane_keeps_the_start_error_in_the_box(self):
+        # With no review session, prv's own tmux server does not run, so an empty pane list is expected.
+        out = self.run_panes({"/api/console/review": self.REFUSAL, "/api/console/panes": self.NO_SERVER},
+                             "await conReview(); await conPanes(false);")
+        self.assertEqual((out["status"], out["box"]), (self.NO_SERVER["error"], self.REFUSED_BOX))
+
+    def test_a_reload_that_lists_panes_keeps_the_error_until_the_close_button(self):
+        replies = {"/api/console/review": self.REFUSAL, "/api/console/panes": {"panes": [self.OWN_PANE], "error": None}}
+        out = self.run_panes(replies, "await conReview(); await conPanes(false);")
+        self.assertEqual((out["box"], out["connects"]), (self.REFUSED_BOX, []))
+        out = self.run_panes(replies, "await conReview(); await conPanes(false); conErrorHide();")
+        self.assertIsNone(out["box"])
+
+    def test_a_failed_pane_listing_shows_its_error_in_the_box(self):
+        out = self.run_panes({"/api/console/panes": "Failed to fetch"}, "await conPanes(true);")
+        self.assertEqual(out["box"], ["prv cannot list the tmux panes", "Failed to fetch"])
+
+    def test_a_later_error_replaces_the_one_in_the_box(self):
+        out = self.run_panes({"/api/console/review": self.REFUSAL, "/api/console/panes": "Failed to fetch"},
+                             "await conReview(); await conPanes(false);")
+        self.assertEqual(out["box"], ["prv cannot list the tmux panes", "Failed to fetch"])
+
+    def test_a_started_review_session_whose_pane_is_gone_shows_the_error_in_the_box(self):
+        # claude ended at once. With no other review session, prv's tmux server ended with it.
+        gone = "the review session's pane %8 is not in the list: its claude may have ended right after it started"
+        # %3, picked here earlier, is listed: it must not attach in place of the gone pane.
+        picked = json.dumps(self.OTHER_PANE["socket"] + " " + self.OTHER_PANE["pane"])
+        for panes, text in ((self.NO_SERVER, f"{gone} ({self.NO_SERVER['error']})"),
+                            ({"panes": [self.OTHER_PANE], "error": None}, gone)):
+            out = self.run_panes({"/api/console/review": self.OWN_PANE, "/api/console/panes": panes},
+                                 f"ls.pick = {picked}; await conReview();")
+            self.assertEqual((out["box"], out["connects"]), (["prv found no tmux pane to show", text], []))
+
+    def test_a_reload_that_tmux_cannot_answer_shows_the_error_in_the_box(self):
+        # Only a tmux server that does not run is a normal empty list.
+        out = self.run_panes({"/api/console/panes": {"panes": [], "error": "tmux did not answer in 10 s"}},
+                             "await conPanes(false);")
+        self.assertEqual(out["box"], ["prv cannot list the tmux panes", "tmux did not answer in 10 s"])
+
+    def test_a_started_review_session_whose_pane_is_gone_keeps_the_attached_pane_picked(self):
+        # The list of panes is built again; the attached %3, picked as the second option, stays picked.
+        panes = [{**self.OTHER_PANE, "pane": "%1"}, self.OTHER_PANE]
+        out = self.run_panes({"/api/console/review": self.OWN_PANE, "/api/console/panes": {"panes": panes, "error": None}},
+                             f"CON.panes = {json.dumps(panes)}; paneSelect.value = '1'; await conReview();",
+                             attached=True)
+        self.assertEqual((out["box"][0], out["connects"], out["selected"]), ("prv found no tmux pane to show", [], "1"))
+
+    def test_a_terminal_that_cannot_load_shows_the_error_in_the_box(self):
+        stubs = (self.BOX_STUBS + "const panel = {hidden: true}, grip = {hidden: true}, layout = {classList: {toggle(){}}};"
+                 "function $(selector){ return {'#constat': status, '#conerr': box, '#con': panel, '#congrip': grip, '.layout': layout}[selector]; }"
+                 "const ls = {set(){}}, CON = {};"
+                 "async function loadXterm(){ throw new Error('cannot load /vendor/xterm.min.js'); }")
+        out = self.node(page_source(self.FUNCTIONS + ["toggleConsole"]) + stubs
+                        + "toggleConsole(true).then(() => process.stdout.write(JSON.stringify(shown())));")
+        self.assertEqual(out, ["prv cannot load the terminal", "cannot load /vendor/xterm.min.js"])
+
+    def test_an_attach_error_shows_in_the_box_and_a_later_attach_hides_it(self):
+        # The server sends the 101 Switching Protocols reply before it tries to attach, so the error frame comes
+        # after onopen.
+        out = self.node(page_source(self.FUNCTIONS + ["conConnect"]) + self.BOX_STUBS + self.ATTACH_STUBS
+                        + "conConnect(); sockets[0].onopen(); sockets[0].onmessage({data: JSON.stringify({error: \"can't find pane: %5\"})});"
+                          "const failed = shown(); clearInterval(CON.keep);"
+                          "conConnect(); sockets[1].onopen(); clearInterval(CON.keep);"
+                          "process.stdout.write(JSON.stringify([failed, shown()]));")
+        self.assertEqual(out, [["prv cannot attach to the pane", "can't find pane: %5"], None])
+
+    def test_a_websocket_that_closes_before_it_opens_shows_in_the_box(self):
+        # A refused handshake, or a prv that no longer runs: the browser gives the page no reason.
+        out = self.node(page_source(self.FUNCTIONS + ["conConnect"]) + self.BOX_STUBS + self.ATTACH_STUBS
+                        + "conConnect(); sockets[0].onclose(); const refused = shown();"
+                          "conConnect(); sockets[1].onopen(); sockets[1].onclose();"
+                          "process.stdout.write(JSON.stringify([refused, shown(), status.textContent]));")
+        self.assertEqual(out, [["prv cannot attach to the pane", "the connection to prv closed before the pane attached"],
+                               None, "disconnected"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
 class ShowLineTest(unittest.TestCase):
     """The page's showLine() in node on a file whose hunks show lines 1-3 and whose "Whole file" shows 1-20."""
 
@@ -7199,6 +7334,12 @@ elif cmd == "list-panes":
         print(f"%5\tprv-review-x\t0\tclaude\t{review}\treview")
 elif cmd == "has-session":
     sys.exit(0 if os.environ.get("FAKE_TMUX_HAS") else "can't find session")
+elif cmd == "display-message" and args[-1] == "#{pane_pid}":  # Console._pane_session_id()
+    # Only the default server's review pane from FAKE_TMUX_DEFAULT_REVIEW has a process to name.
+    pid = os.environ.get("FAKE_TMUX_PANE_PID")
+    if sock != "" or "%4" not in args or not pid:
+        sys.exit("can't find pane")
+    print(pid)
 elif cmd in ("new-window", "new-session") and "-d" in args:
     print("%8")
 elif cmd == "load-buffer":
@@ -7590,6 +7731,81 @@ class ConsoleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"still runs in your own tmux \(pane %4, "):
             self.console.review_session()
         self.assertEqual(self.started(), [])
+
+    def test_the_refusal_names_the_claude_session_running_there(self):
+        # console.json holds another id, which may be stale: the refusal names only the id from the pane process's
+        # sessions file.
+        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID="4242")
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
+            json.dump({"session_id": "11111111-2222-3333-4444-555555555555"}, fh)
+        server_pattern = re.escape(os.path.realpath(prv.tmux_socket("default")))
+        # No sessions file for the pane's process: no id, as console.json's may be stale. The tmux session is the
+        # pane's own, as tmux lists it.
+        with self.assertRaisesRegex(ValueError, rf"tmux \(pane %4, tmux session prv-review-x, "
+                                                rf"tmux server {server_pattern}\): type /exit there"):
+            self.console.review_session()
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions)
+        with open(os.path.join(sessions, "4242.json"), "w") as fh:
+            json.dump({"pid": 4242, "sessionId": "66666aaa-2222-3333-4444-555555555555"}, fh)
+        with self.assertRaisesRegex(ValueError, r"\(claude session 66666a, pane %4, "):
+            self.console.review_session()
+        with open(os.path.join(sessions, "4242.json"), "w") as fh:  # a broken sessions file names no id
+            fh.write("{bad")
+        with self.assertRaisesRegex(ValueError, r"tmux \(pane %4, "):
+            self.console.review_session()
+        self.assertEqual(self.started(), [])
+
+    def test_the_refusal_ignores_a_sessions_file_whose_process_start_time_differs(self):
+        # A crashed claude leaves its file behind; a later process, such as a shell, may get the same pid.
+        pid = os.getpid()
+        running = prv.proc_start_time(pid)
+        if running is None:
+            self.skipTest("needs /proc")
+        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID=str(pid))
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions)
+        for start, shown in ((str(int(running) - 1), ""), (running, "claude session 66666a, ")):
+            with open(os.path.join(sessions, f"{pid}.json"), "w") as fh:
+                json.dump({"pid": pid, "sessionId": "66666aaa-2222-3333-4444-555555555555", "procStart": start}, fh)
+            with self.assertRaisesRegex(ValueError, rf"tmux \({shown}pane %4, "):
+                self.console.review_session()
+
+    def test_the_refusal_ignores_a_sessions_file_whose_process_is_gone(self):
+        # A pane kept after its claude crashed: the file stays, the process does not.
+        if prv.proc_start_time(os.getpid()) is None:
+            self.skipTest("needs /proc")
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID=str(ended.pid))
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        os.makedirs(sessions)
+        with open(os.path.join(sessions, f"{ended.pid}.json"), "w") as fh:
+            json.dump({"pid": ended.pid, "sessionId": "66666aaa-2222-3333-4444-555555555555", "procStart": "1"}, fh)
+        with self.assertRaisesRegex(ValueError, r"tmux \(pane %4, "):
+            self.console.review_session()
+
+    def test_proc_start_time_counts_the_fields_after_a_process_name_with_spaces_and_parentheses(self):
+        # The name is field 2 and field 3 is the state "S". Fields 4 to 21 hold their own numbers, field 22 the
+        # start time.
+        stat = "4242 (claude ) (x) " + " ".join(["S", *map(str, range(4, 22)), "987654", "0", "0"])
+        with mock.patch("builtins.open", mock.mock_open(read_data=stat)):
+            self.assertEqual(prv.proc_start_time(4242), "987654")
+        with mock.patch("builtins.open", side_effect=FileNotFoundError):  # a gone process
+            self.assertIsNone(prv.proc_start_time(4242))
+
+    def test_the_refusal_reads_the_sessions_file_in_a_config_folder_relative_to_the_checkout(self):
+        # An earlier prv started that claude in the checkout, with prv's CLAUDE_CONFIG_DIR.
+        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID="4242",
+                        CLAUDE_CONFIG_DIR="claude-relative")
+        sessions = os.path.join(self.console.root, "claude-relative", "sessions")
+        os.makedirs(sessions)
+        self.addCleanup(shutil.rmtree, os.path.join(self.console.root, "claude-relative"))
+        with open(os.path.join(sessions, "4242.json"), "w") as fh:
+            json.dump({"pid": 4242, "sessionId": "77777aaa-2222-3333-4444-555555555555"}, fh)
+        with self.assertRaisesRegex(ValueError, r"\(claude session 77777a, pane %4, "):
+            self.console.review_session()
 
     def test_no_review_session_starts_while_the_users_tmux_cannot_say_whether_one_runs_there(self):
         self.review_env(FAKE_TMUX_LEGACY_REVIEW="hangs")
