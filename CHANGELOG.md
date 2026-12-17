@@ -2,6 +2,20 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-18
+
+- AI review: the review first reads the PR's review threads and comments from GitHub, and does not
+  report a problem they already raise. Before, the review reported such problems again. A problem
+  that a thread claims is fixed, or whose thread is resolved or outdated, is still reported when the
+  head has it. So is a problem in code that the reviewed head changed and GitHub has not seen, such
+  as an unpushed fix. When the review leaves out a problem but names no open thread on current code
+  and no comment that raises it, prv shows the problem as a finding. The review skips the discussion
+  of a closed or merged PR whose head differs from the reviewed head. The **Review findings** card
+  lists the problems left out, with their severity, a short description and a link to the thread or
+  comment that raised each one. It also shows how many threads and comments the review was checked
+  against, and when prv read GitHub. If the read takes over 90 seconds, the review uses the previous
+  read and the card says so. Before prv's first GitHub read ends, the review gets no discussion.
+
 ## 2026-12-16
 
 - AI console: when the review claude exits while agents or shell tasks still run, Claude Code moves

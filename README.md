@@ -28,6 +28,16 @@ to answer.
   also looks for problems with the design: what a crash or restart, a retry, concurrent operations or a
   partial failure does to the change. Each finding shows next to its lines. A finding without a line is
   listed in the **Review findings** card of "All changes". **Discuss** opens a thread about a finding.
+  The review first reads the PR's review threads and comments from GitHub, and does not report a problem
+  they already raise. It reports a problem that a thread claims is fixed, or whose thread is resolved or
+  outdated, when the head still has it. When the reviewed head has commits that GitHub has not seen, the
+  review reports a problem in code those commits changed. The **Review findings** card lists the problems
+  the review left out, with their severity and a link to the thread or comment that raised each one. When
+  the review leaves out a problem but names no open thread on current code and no comment that raises it,
+  prv shows the problem as a finding. The card also shows how many threads and comments the review was
+  checked against, and when prv read GitHub. The review skips the discussion of a closed or merged PR
+  whose head differs from the reviewed head, such as the parent PR of a follow-up branch. The Qodo review
+  does not get the discussion.
 - **Call paths.** Claude walks the callers of the changed code and lists call stacks from an entry point
   (a request handler, a timer, main, a test) down to each change, plus a diagram of the components the
   change touches. Each stack shows next to its changed lines. Click a frame or a diagram box to open its
