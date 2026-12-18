@@ -4,6 +4,20 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-18
 
+- **Advanced AI review** in the **Review findings** card: an E2E Reviewer (Opus), an Independent
+  Inventor (the latest Fable) and a Code Inspector (Sonnet) review the change in parallel, at high
+  effort, and an Opus run merges their findings. The Inventor plans its own solution from the
+  problem alone, in a worktree of the base commit outside the repository, before it sees the whole
+  PR description and then the code. The merged findings show next to their lines; the card shows
+  each reviewer's report and the reviewers' findings that no merged finding includes. A confirm
+  dialog names the models, the limits ($15 or 75 minutes per reviewer, $10 or 20 minutes for the
+  merge, about $55 at most for a review) and the expected 30 to 90 minutes first. Each claude run's
+  result is saved as it ends. The PR text, discussion and PR summary that a review read are saved
+  with its first saved or reused result, unless its GitHub read failed or reported an error. A rerun
+  of the same commits reuses the saved results and inputs, so a crash, a Stop or a failed reviewer
+  costs only the runs that did not end. **Stop** ends every reviewer and keeps the findings of the
+  reviewers that ended; a stopped run replaces only a stopped review. With the checkout at the head
+  and no tracked changes, the reviewers read the checkout and a Pull waits.
 - AI review: the review first reads the PR's review threads and comments from GitHub, and does not
   report a problem they already raise. Before, the review reported such problems again. A problem
   that a thread claims is fixed, or whose thread is resolved or outdated, is still reported when the

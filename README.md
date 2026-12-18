@@ -38,6 +38,42 @@ to answer.
   checked against, and when prv read GitHub. The review skips the discussion of a closed or merged PR
   whose head differs from the reviewed head, such as the parent PR of a follow-up branch. The Qodo review
   does not get the discussion.
+- **Advanced AI review.** Three Claude reviewers read the change in parallel, each on its own model, and
+  an Opus run merges their findings. Every run asks for high effort; prv unsets `CLAUDE_CODE_EFFORT_LEVEL`
+  for these runs, since Claude Code lets it override `--effort`. The **E2E Reviewer** (Opus) checks the
+  solution end to end: the code, the commit messages, the PR description and the tests. The **Independent
+  Inventor** (the latest Fable) works in three stages. It first gets only the problem: the PR title, its
+  Jira links and the part of the PR description above a heading such as "Fix" or "Solution". Without such
+  a heading it gets no description. When prv has not read the PR since it started, or the PR is a closed
+  parent PR, it gets the commit subjects instead. It plans a solution in a worktree of the base commit,
+  without git. That worktree lies in `~/.cache/prv/blind/` (`$XDG_CACHE_HOME/prv/blind/` when that
+  variable is set), outside the repository. Read rules deny the plan and comparison runs the repository,
+  its git dirs and Claude Code's transcripts, where the other reviewers' sessions hold the diff; Claude
+  Code applies such rules to Grep and Glob on a best-effort basis. The Inventor then compares its plan
+  with the PR description, and only then reads the commits, the code and the PR discussion. The **Code
+  Inspector** (Sonnet) looks for code that re-implements existing helpers, and for shorter and clearer
+  code. Each reviewer's last run gets the PR discussion as the AI review does. When the checkout is at the
+  head with no tracked changes, the reviewers read it, with its submodules, and a Pull waits for the
+  review. A commit or an edit of a tracked file there during the review fails each run that read the
+  checkout meanwhile. Otherwise the reviewers read a worktree of the head, and a Pull does not wait. Each
+  reviewer stops at $15 or 75 minutes; the Inventor's limit covers its three runs. The merge stops at $10
+  or 20 minutes. A whole review costs about $55 at most. claude checks its budget only between turns, so a
+  run can pass its limit a little. A reviewer past its limit fails and the merge uses the others. Each
+  claude run's result is saved as it ends, in `<git-dir>/prv/advanced-runs/`. The PR text, the discussion
+  and the PR summary that a review read are saved with its first saved or reused result, unless its GitHub
+  read failed or reported an error. A rerun of the same commits uses those inputs again, even after new
+  comments, and reuses the result of every run whose input is the same, so a crash, a Stop or a failed
+  reviewer costs only the runs that did not end. A complete review deletes the saved results and inputs,
+  so a rerun after it is fresh and reads the new comments. The merged findings show next to their lines.
+  The **Review findings** card shows each reviewer's report, the problem the Inventor got first, the
+  reviewers' findings that no merged finding includes, the reused runs and when the reused inputs were
+  read. A confirm dialog names the models, the limits and the checkout rule first: a run usually takes 30
+  to 90 minutes and costs several times more than the AI review. **Stop** ends every reviewer and keeps
+  the findings of the reviewers that ended. A stopped run replaces only a stopped review, of any commits.
+  A run with a failed reviewer or merge does not replace a complete review of the same commits: one that
+  was not stopped and has no failed reviewer or merge. When one reviewer fails, the merge uses the others
+  and the summary names the failed reviewer; when the merge fails, the card shows the reviewers' findings
+  unmerged. Nothing is posted to GitHub.
 - **Call paths.** Claude walks the callers of the changed code and lists call stacks from an entry point
   (a request handler, a timer, main, a test) down to each change, plus a diagram of the components the
   change touches. Each stack shows next to its changed lines. Click a frame or a diagram box to open its
@@ -238,8 +274,9 @@ The checkout skips Git LFS downloads (ScyllaDB's LFS files are PGO profiles that
 **Pull** in the header does the same update while prv runs, then serves the range from the new fork
 point, so a PR rebased onto a newer base shows only its own commits. After a force-push, **Changes
 since** the old head shows what the author changed. Pull shows in a checkout on branch `pr<N>` whose
-`upstream` remote is on GitHub. It is refused while a Claude thread, an explanation or a review runs, since
-they read the working tree.
+`upstream` remote is on GitHub. It is refused while a Claude thread, an explanation, the AI review, the
+Qodo review or the call paths job runs, since they read the working tree. The advanced AI review makes a
+Pull wait only while it reads the checkout; with its own worktrees it keeps its own base.
 
 ## Changes since an earlier version
 
@@ -507,9 +544,11 @@ through `prv.py git`, a wrapper that refuses options that write files or run pro
 permissions. "Allow edits" in the question box lets Claude edit files (never commit).
 
 Subagents (the Agent, Task and Workflow tools) are denied, since `--allowedTools` alone does not stop
-them. prv runs explanations, line notes and call paths with `FORCE_PROMPT_CACHING_5M=1`: each run's turns
-follow each other within seconds, so the cheaper 5-minute cache is enough. Questions keep the 1-hour
-cache for their follow-ups, and the AI review keeps it because one answer can take over 5 minutes.
+them. The advanced AI review runs its reviewers as separate `claude -p` runs instead of subagents. prv
+runs explanations, line notes and call paths with `FORCE_PROMPT_CACHING_5M=1`: each run's turns follow
+each other within seconds, so the cheaper 5-minute cache is enough. Questions keep the 1-hour cache for
+their follow-ups, and the AI review and the advanced AI review keep it because one answer can take over
+5 minutes.
 `CLAUDE_CODE_PROMPT_CACHE_TTL`, `ENABLE_PROMPT_CACHING_1H`, `ENABLE_PROMPT_CACHING_1H_BEDROCK` or
 `FORCE_PROMPT_CACHING_5M` in prv's environment wins; `promptCacheTtl` in settings.json does not. The AI
 console's claude is interactive and gets neither the tool denial nor the 5-minute cache.
@@ -550,10 +589,12 @@ in a Claude session without the skill.
 
 ## Files
 
-Everything prv writes for a checkout lives in `<git-dir>/prv/`: threads, explanations, review
-findings, call paths, the ids of its Claude sessions, the cached GitHub data and your pending GitHub
-comments. `lock` holds the pid of the prv serving the checkout, and `server.json` its port and token
-for `prv goto`, `prv draft` and `prv context` (with `--with-ai-console`, also the certificate they trust).
+Everything prv writes for a checkout lives in `<git-dir>/prv/`: threads, explanations, review findings,
+call paths, the ids of its Claude sessions, the cached GitHub data and your pending GitHub comments. The
+advanced review's base worktrees live in `~/.cache/prv/blind/` (`$XDG_CACHE_HOME/prv/blind/` when set)
+while the review runs. `lock` holds the pid of the prv serving the checkout, and `server.json` its port
+and token for `prv goto`, `prv draft` and `prv context` (with `--with-ai-console`, also the certificate
+they trust).
 
 ## Tests
 
