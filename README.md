@@ -278,6 +278,12 @@ since** the old head shows what the author changed. Pull shows in a checkout on 
 Qodo review or the call paths job runs, since they read the working tree. The advanced AI review makes a
 Pull wait only while it reads the checkout; with its own worktrees it keeps its own base.
 
+The question box, the GitHub comment box, the review summary and the chat box grow with their text.
+Every text box, the commit message's included, has a drag bar along one edge: below the box, or above
+the chat box. Drag the bar to resize the box, or double-click it for the default height. A box you
+dragged keeps that height as you type, and the chat box keeps it after a send, until you double-click
+the bar.
+
 ## Changes since an earlier version
 
 **Changes since…** in the side panel lists earlier tips of the branch:

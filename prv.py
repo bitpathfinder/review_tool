@@ -9840,6 +9840,10 @@ select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px sol
 #con .cerr button{float:right;margin-left:6px}
 .vgrip:hover,.vgrip.drag{background:var(--accent);opacity:.35}
 body.resizing,body.resizing *{cursor:col-resize!important;user-select:none}
+.tgrip{flex:none;height:7px;margin:1px 0;cursor:row-resize;touch-action:none;border-radius:3px}
+.tgrip:hover,.tgrip.drag{background:var(--accent);opacity:.35}
+textarea[hidden]~.tgrip{display:none}
+body.vresizing,body.vresizing *{cursor:row-resize!important;user-select:none}
 aside{border-right:1px solid var(--border);padding:8px;overflow:auto;position:sticky;top:45px;height:calc(100vh - 45px);font-size:13px}
 aside h3{font-size:12px;text-transform:uppercase;color:var(--muted);margin:14px 6px 4px}
 .item{display:block;padding:4px 6px;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -10037,7 +10041,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <div class="defpop" id="defpop" hidden></div>
 <div class="srcpop" id="srcpop" hidden></div>
 <div class="navnote" id="navnote" hidden></div>
-<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the chat; double-click for its default width"></div><section id="con" hidden><div class="cbar"><span class="cstat" id="constat"></span><button id="chatoutlinebtn" title="Show or hide the list of messages and the points of the answers">Outline</button><button id="chatinterrupt" disabled title="End claude's current turn; the conversation stays open">Interrupt</button><button id="chatstop" disabled title="End the review session's claude; the page shows the command that resumes the conversation in a terminal, and your next message here resumes it too">Stop</button></div><div class="cerr" id="conerr" hidden><button id="conerrclose" title="Hide this message" aria-label="Hide this message">×</button><b></b><span></span><code hidden></code></div><div class="coutline" id="chatoutline" hidden></div><div class="clog" id="chatlog"></div><div class="cinput"><textarea id="chatin" rows="3" placeholder="Message the review session. Enter sends, Shift+Enter starts a new line."></textarea><button class="primary" id="chatsend">Send</button></div></section></div>
+<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the chat; double-click for its default width"></div><section id="con" hidden><div class="cbar"><span class="cstat" id="constat"></span><button id="chatoutlinebtn" title="Show or hide the list of messages and the points of the answers">Outline</button><button id="chatinterrupt" disabled title="End claude's current turn; the conversation stays open">Interrupt</button><button id="chatstop" disabled title="End the review session's claude; the page shows the command that resumes the conversation in a terminal, and your next message here resumes it too">Stop</button></div><div class="cerr" id="conerr" hidden><button id="conerrclose" title="Hide this message" aria-label="Hide this message">×</button><b></b><span></span><code hidden></code></div><div class="coutline" id="chatoutline" hidden></div><div class="clog" id="chatlog"></div><div class="tgrip" id="chatgrip" title="Drag to resize the message box; double-click for its default height"></div><div class="cinput"><textarea id="chatin" rows="3" placeholder="Message the review session. Enter sends, Shift+Enter starts a new line."></textarea><button class="primary" id="chatsend">Send</button></div></section></div>
 <script>
 const TOKEN = __PRV_TOKEN__;
 const S = {meta:null, view:null, diff:null, threads:{}, sel:null, live:{}, x:null, back:[], fold:null};
@@ -10357,7 +10361,7 @@ function renderMain(){
   if (S.flash) { h += `<div class="msg">${esc(S.flash)}</div>`; S.flash = null; }
   if (v !== 'all' && d.message) h += `<div class="msg">${esc(d.message)}</div>`;
   if (v === 'wt' && d.files.length && S.meta.head === 'HEAD')
-    h += `<div class="commitcard" id="commitcard"><textarea placeholder="Commit message (empty with Amend: keep the old one)"></textarea>
+    h += `<div class="commitcard" id="commitcard"><textarea placeholder="Commit message (empty with Amend: keep the old one)"></textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>
 <div class="row"><label title="Fold these changes into the last commit"><input type="checkbox" class="amend"> Amend the last commit</label><span class="sp"></span><button class="cgo">Commit all changes</button></div><div class="err"></div></div>`;
   if (v.startsWith(SINCE)) h += rangeCard();
   if (v === 'all') {
@@ -10648,14 +10652,14 @@ function ensureTable(i){
 function saveDrafts(){
   const drafts = {};
   document.querySelectorAll('.thread[data-id] textarea').forEach(ta => {
-    if (ta.value) drafts[ta.closest('.thread').dataset.id] = {text: ta.value, height: ta.style.height};
+    if (ta.value) drafts[ta.closest('.thread').dataset.id] = {text: ta.value, height: ta.style.height, dragged: ta.dataset.height};
   });
   return drafts;
 }
 function restoreDrafts(drafts){
-  for (const [id, {text, height}] of Object.entries(drafts)) {
+  for (const [id, {text, height, dragged}] of Object.entries(drafts)) {
     const ta = $(`#t-${id} textarea`);
-    if (ta) { ta.value = text; ta.style.height = height; growTextarea(ta); }
+    if (ta) { ta.value = text; ta.style.height = height; if (dragged) ta.dataset.height = dragged; growTextarea(ta); }
   }
 }
 function placeThreads(){
@@ -10735,7 +10739,7 @@ function composerHtml(running, gh, waiting, scope){
   const busy = running || waiting;
   const off = gh === 'stale' ? ' disabled title="The reviewed head is not the PR\'s head on GitHub, so the line numbers differ; pull first"' : '';
   const modes = gh ? `<div class="modes"><button class="mode" data-mode="claude">Ask Claude</button><button class="mode" data-mode="gh"${off}>GitHub comment</button></div>` : '';
-  return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea>
+  return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>
     <div class="row">${modelSelect()}<label title="Let Claude edit files in the working tree (no commits)"><input type="checkbox" class="edits"> Allow edits</label>${scope ? scopeBox(scope === 'view') : ''}
     <span class="sp"></span>${gh ? '<a data-previewtoggle>Preview</a>' : ''}<button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.chat ? '<button class="tocon" title="Open the chat panel; while it is open, Ask sends the question to the review session">To chat</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
 }
@@ -10747,21 +10751,59 @@ function scopeBox(viewQuestion){
   return `<label title="Answer for the whole ${what} at its last commit, not only for this commit"><input type="checkbox" class="scope"${viewQuestion ? ' data-viewquestion' : ''} ${checked ? 'checked' : ''}> Whole ${what}</label>`;
 }
 function isCommit(v){ return /^[0-9a-f]{7,40}$/.test(v); }
-// Comment and question boxes grow with their text, up to most of the window (less in the review card, whose
-// buttons are below the box); past it they scroll. They do not shrink, so a box the user made taller stays so.
+// The question, GitHub comment, review summary and chat boxes grow with their text, up to most of the window (less
+// in the review card, whose buttons are below the box, and in the chat panel, whose log is above it); past it they
+// scroll. They never shrink. A box whose bar the user dragged keeps that height until a double-click on the bar.
 function growTextarea(ta){
-  if (!ta?.offsetParent) return;  // hidden: no height to measure
-  const cap = Math.round(innerHeight * (ta.closest('#reviewcard') ? 0.4 : 0.7));
+  if (!ta?.offsetParent || ta.dataset.height) return;  // hidden: no height to measure; dragged: the user's height
+  const cap = Math.round(innerHeight * (ta.closest('#reviewcard, #con') ? 0.4 : 0.7));
   const borders = ta.offsetHeight - ta.clientHeight;  // scrollHeight leaves out the borders; style.height has them
   const want = Math.min(ta.scrollHeight + borders, cap);
   if (want > ta.offsetHeight) ta.style.height = want + 'px';
 }
 function clearComposer(ta){
   ta.value = '';
-  ta.style.height = '';
+  ta.style.height = ta.dataset.height || '';  // a height the user dragged stays
 }
 document.addEventListener('input', e => {
-  if (e.target.matches('.composer textarea, .ghcomposer textarea, #reviewcard textarea')) growTextarea(e.target);
+  if (e.target.matches('.composer textarea, .ghcomposer textarea, #reviewcard textarea, #chatin')) growTextarea(e.target);
+});
+// Every text box has a drag bar: below the box, or above the chat box, whose own corner grip sits at the bottom
+// edge of the window. Double-click gives back the default height.
+function gripBox(grip){ return grip.id === 'chatgrip' ? $('#chatin') : grip.parentElement.querySelector(':scope > textarea'); }
+function dragBox(e){
+  if (e.button !== 0) return;  // a right-click menu would swallow the pointerup and leave the drag running
+  e.preventDefault();
+  const grip = e.target, box = gripBox(grip), above = grip.id === 'chatgrip';
+  // The computed height follows box-sizing, as style.height does; offsetHeight would add the borders.
+  const start = e.clientY, height = parseFloat(getComputedStyle(box).height);
+  const max = above ? $('#con').clientHeight * 0.7 : innerHeight * 0.9;
+  grip.classList.add('drag');
+  document.body.classList.add('vresizing');
+  const move = event => {
+    if (event.pointerId !== e.pointerId) return;
+    if (!(event.buttons & 1)) return up(event);  // the pointerup was lost, e.g. to an Alt+Tab during the drag
+    const travel = (above ? -1 : 1) * (event.clientY - start);
+    box.style.height = box.dataset.height = Math.round(Math.max(40, Math.min(max, height + travel))) + 'px';
+  };
+  const up = event => {
+    if (event.pointerId !== e.pointerId) return;
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    window.removeEventListener('pointercancel', up);
+    grip.classList.remove('drag');
+    document.body.classList.remove('vresizing');
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', up);
+}
+document.addEventListener('pointerdown', e => { if (e.target.classList?.contains('tgrip')) dragBox(e); });
+document.addEventListener('dblclick', e => {
+  if (!e.target.classList?.contains('tgrip')) return;
+  const box = gripBox(e.target);
+  box.style.height = '';
+  delete box.dataset.height;
 });
 // Preview renders the text as Markdown, close to how GitHub shows a comment, without prv's own links to places
 // and symbols. Its links open in a new tab: following one here would lose the unsaved text.
@@ -11455,12 +11497,12 @@ function renderGitHub(){
   const open = [...document.querySelectorAll('.ghcomposer')].map(c => {
     const ta = $('textarea', c);
     return [c.dataset.edit ? 'ghedit' : 'ghreply', c.dataset.edit || c.dataset.reply, ta.value,
-      ta === document.activeElement && [ta.selectionStart, ta.selectionEnd], previewOpen(c), ta.style.height];
+      ta === document.activeElement && [ta.selectionStart, ta.selectionEnd], previewOpen(c), ta.style.height, ta.dataset.height];
   });
   drawGitHub();
-  for (const [kind, id, text, caret, preview, height] of open) {
+  for (const [kind, id, text, caret, preview, height, dragged] of open) {
     const a = document.querySelector(`[data-${kind}="${CSS.escape(id)}"]`);
-    const c = a && openGhComposer(a, text, height);
+    const c = a && openGhComposer(a, text, height, dragged);
     if (c && caret) { const ta = $('textarea', c); ta.focus(); ta.setSelectionRange(...caret); }
     if (c && preview) setPreview(c, true);
   }
@@ -11608,10 +11650,10 @@ function ghReplies(t){
     + `<div class="ghact"><a data-ghreply="${t.id}">Reply</a></div>`;
 }
 function ghComposer(attr, text){
-  return `<div class="ghcomposer" ${attr}><textarea class="ghta" placeholder="Write on GitHub… (Ctrl+Enter to save; Review in the header posts it)">${esc(text || '')}</textarea>
+  return `<div class="ghcomposer" ${attr}><textarea class="ghta" placeholder="Write on GitHub… (Ctrl+Enter to save; Review in the header posts it)">${esc(text || '')}</textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>
     <div class="row"><span class="sp"></span><a data-previewtoggle>Preview</a><button data-ghcancel>Cancel</button><button class="primary" data-ghsave>Save to review</button></div></div>`;
 }
-function openGhComposer(a, text, height){
+function openGhComposer(a, text, height, dragged){
   // a: an edit link of a pending comment, or a Reply link of a GitHub thread.
   let at;
   if (a.dataset.ghedit) {
@@ -11627,6 +11669,7 @@ function openGhComposer(a, text, height){
   at.remove();
   if (card) card._html = null;  // the card now differs from its html: the next draw rewrites it
   if (height) $('textarea', c).style.height = height;  // a redraw keeps the height the box had
+  if (dragged) $('textarea', c).dataset.height = dragged;  // and that the user dragged it: growTextarea() leaves it
   growTextarea($('textarea', c));  // a pending comment opened for editing shows all its text
   if (text == null) $('textarea', c).focus();
   return c;
@@ -11645,7 +11688,7 @@ function openReview(keep){
   const c = $('#reviewcard'), g = S.gh, ds = g?.drafts || [];
   if (!g?.pr) return;
   const body = keep ? $('.rbody', c)?.value || '' : '', ev = keep ? $('input[name=rev]:checked', c)?.value : 'COMMENT';
-  const preview = keep && previewOpen(c), height = keep && $('.rbody', c)?.style.height;
+  const preview = keep && previewOpen(c), height = keep && $('.rbody', c)?.style.height, dragged = keep && $('.rbody', c)?.dataset.height;
   const where = d => (d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`)
     + (d.move_error ? ` <span class="warn">cannot move: ${esc(d.move_error)}</span>`
       : d.path && !canShowDraft(d) ? ' <span class="warn">placed on another head than the page shows; reload the page</span>' : '');
@@ -11660,12 +11703,13 @@ function openReview(keep){
   c.innerHTML = `<div><b>Review of PR #${g.pr.number}</b> ${esc(g.pr.title)}</div>`
     + (ds.length ? `<ul>${ds.map(listItem).join('')}</ul>`
       : `<div class="muted">No pending comments. You can still ${g.own ? 'comment on' : 'comment on, approve or request changes to'} the PR as a whole.</div>`)
-    + `<textarea class="rbody" placeholder="Summary (optional when there are line comments)">${esc(body)}</textarea>`
+    + `<textarea class="rbody" placeholder="Summary (optional when there are line comments)">${esc(body)}</textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>`
     // GitHub refuses Approve and Request changes from the PR's author.
     + `<div class="row">${[['COMMENT', 'Comment'], ...(g.own ? [] : [['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']])].map(([v, l]) => `<label><input type="radio" name="rev" value="${v}" ${v === ev ? 'checked' : ''}> ${l}</label>`).join('')}`
     + `<span class="sp"></span><a data-previewtoggle>Preview</a><button data-rclose>Close</button><button class="primary" data-rsubmit${S.reviewPosting ? ' disabled' : ''}>Submit review</button></div><div class="rout"></div>`;
   c.hidden = false;
   if (height) $('.rbody', c).style.height = height;
+  if (dragged) $('.rbody', c).dataset.height = dragged;
   growTextarea($('.rbody', c));  // after the card shows: a hidden box has no height to measure
   if (preview) setPreview(c, true);
 }
@@ -13034,7 +13078,7 @@ async function chatSend(){
   try { await api('/api/chat/send', {method:'POST', body:JSON.stringify({text})}); }
   catch(e){ return chatBox('prv cannot send the message', e.message); }
   finally { CHAT.sending = false; chatState(); }
-  if (input.value === text) input.value = '';
+  if (input.value === text) clearComposer(input);
   chatBoxHide();
   chatPoll();
 }

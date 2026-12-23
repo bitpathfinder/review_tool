@@ -13622,6 +13622,94 @@ class ConsoleExchangeTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
+class TextBoxGripPageTest(unittest.TestCase):
+    """The drag bar of a text box: the chat box's bar is above it, every other box's bar is below it."""
+
+    def drag(self, grip_id, moves, buttons=1):
+        page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
+            r"^function clearComposer\(.*?\n}\n", r"^function gripBox\(.*?\n", r"^function dragBox\(.*?\n}\n"))
+        script = """
+const listeners = {}, window = {addEventListener(type, listener){ listeners[type] = listener; }, removeEventListener(type){ delete listeners[type]; }};
+const innerHeight = 1000, classes = () => ({add(){}, remove(){}});
+const document = {body: {classList: classes()}};
+const box = {style: {height: ''}, dataset: {}, value: 'text'};
+const grip = {id: GRIP_ID, classList: classes(), parentElement: {querySelector: () => box}};
+const $ = selector => selector === '#chatin' ? box : {clientHeight: 800};
+function getComputedStyle(){ return {height: '100px'}; }
+""".replace("GRIP_ID", json.dumps(grip_id)) + page + """
+dragBox({button: 0, pointerId: 1, clientY: 500, target: grip, preventDefault(){}});
+const heights = [];
+for (const clientY of MOVES) { listeners.pointermove?.({pointerId: 1, clientY, buttons: BUTTONS}); heights.push(box.style.height); }
+listeners.pointerup?.({pointerId: 1});  // a drag that ended removed its listeners
+clearComposer(box);
+process.stdout.write(JSON.stringify({heights, cleared: box.style.height, value: box.value, listenersLeft: Object.keys(listeners)}));
+""".replace("MOVES", json.dumps(moves)).replace("BUTTONS", json.dumps(buttons))
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_the_bar_below_a_box_sets_its_height_between_40_px_and_90_percent_of_the_window(self):
+        out = self.drag("", [560, 0, 2000])
+        self.assertEqual(out["heights"], ["160px", "40px", "900px"])
+        self.assertEqual(out["listenersLeft"], [])  # the drag ended with the pointerup
+
+    def test_a_move_with_no_button_down_ends_a_drag_whose_pointerup_was_lost(self):
+        out = self.drag("", [560, 600], buttons=0)  # as after an Alt+Tab during the drag
+        self.assertEqual((out["heights"], out["listenersLeft"]), (["", ""], []))
+
+    def test_the_bar_above_the_chat_box_grows_it_upward_up_to_70_percent_of_the_panel(self):
+        out = self.drag("chatgrip", [440, 2000, -2000])
+        self.assertEqual(out["heights"], ["160px", "40px", "560px"])  # 70% of the 800 px panel
+
+    def test_a_cleared_box_keeps_the_height_the_user_dragged(self):
+        out = self.drag("chatgrip", [400])
+        self.assertEqual((out["value"], out["cleared"]), ("", "200px"))
+
+    def grow(self, drag_to):
+        page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
+            r"^function growTextarea\(.*?\n}\n", r"^function gripBox\(.*?\n", r"^function dragBox\(.*?\n}\n"))
+        script = """
+const listeners = {}, window = {addEventListener(type, listener){ listeners[type] = listener; }, removeEventListener(){}};
+const innerHeight = 1000, classes = () => ({add(){}, remove(){}});
+const document = {body: {classList: classes()}};
+const box = {style: {height: ''}, dataset: {}, offsetParent: {}, offsetHeight: 100, clientHeight: 98, scrollHeight: 600,
+             closest: () => null};
+const grip = {id: '', classList: classes(), parentElement: {querySelector: () => box}};
+const $ = () => box;
+function getComputedStyle(){ return {height: '100px'}; }
+""" + page + """
+if (DRAG_TO !== null) {
+  dragBox({button: 0, pointerId: 1, clientY: 500, target: grip, preventDefault(){}});
+  listeners.pointermove({pointerId: 1, clientY: 500 + DRAG_TO - 100, buttons: 1});
+  listeners.pointerup({pointerId: 1});
+}
+growTextarea(box);  // the next keystroke
+process.stdout.write(JSON.stringify(box.style.height));
+""".replace("DRAG_TO", json.dumps(drag_to))
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_a_box_dragged_shorter_than_its_text_keeps_its_height_as_the_user_types(self):
+        self.assertEqual(self.grow(None), "602px")  # not dragged: grows with its text
+        self.assertEqual(self.grow(60), "60px")
+
+    def test_a_redraw_of_the_threads_keeps_a_dragged_height(self):
+        # A thread poll rebuilds the threads; the new box must not grow back over the height the user dragged.
+        page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
+            r"^function growTextarea\(.*?\n}\n", r"^function saveDrafts\(.*?\n}\n", r"^function restoreDrafts\(.*?\n}\n"))
+        script = """
+const innerHeight = 1000;
+const box = (height, value) => ({value, style: {height}, dataset: height ? {height} : {}, offsetParent: {}, offsetHeight: 60,
+                                 clientHeight: 58, scrollHeight: 600, closest: () => ({dataset: {id: '7'}})});
+const old = box('60px', 'a long question'), redrawn = box('', '');
+const document = {querySelectorAll: () => [old]};
+const $ = () => redrawn;
+""" + page + """
+restoreDrafts(saveDrafts());
+process.stdout.write(JSON.stringify([redrawn.value, redrawn.style.height]));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, ["a long question", "60px"])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
 class NavAndDraftPageTest(unittest.TestCase):
     """Back after a place from /api/nav, and the post now link of a pending reply, with the page's code in node."""
     STUBS = r"""

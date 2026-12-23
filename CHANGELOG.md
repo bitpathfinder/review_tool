@@ -4,6 +4,10 @@ User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-de
 
 ## 2026-12-23
 
+- Every text box has a drag bar along one edge that resizes it: below the box, or above the chat box,
+  whose corner grip sat at the bottom edge of the window. A dragged box keeps its height as you type;
+  double-click the bar for the default height. The chat box also grows with its text now, like the
+  question box, until you drag its bar.
 - `--with-ai-console`: the side panel is now **Chat**, a rendered chat with the checkout's review
   session instead of a tmux terminal. prv runs the review session as a headless `claude -p` and shows
   its replies as Markdown, with tool calls folded, as claude ends each block of text. Type a message
