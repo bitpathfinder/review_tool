@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import select
 import shlex
 import shutil
 import subprocess
@@ -2696,7 +2695,7 @@ class StateDigestTest(unittest.TestCase):
             code = prv.context_main(["--hook"])
         return code, stdout.getvalue(), called
 
-    def test_hook_adds_the_digest_and_never_blocks(self):
+    def test_hook_adds_the_digest_or_the_chat_rules_and_never_blocks(self):
         event = {"session_id": self.SID, "hook_event_name": "UserPromptSubmit", "prompt": "hi", "cwd": self.root}
         code, out, called = self.run_hook(event, {"text": "[prv] state"})
         self.assertEqual((code, json.loads(out)), (0, {"hookSpecificOutput": {
@@ -2706,8 +2705,20 @@ class StateDigestTest(unittest.TestCase):
         self.assertLess(called.call_args.kwargs["timeout"], prv.HOOK_TIMEOUT)
         self.assertEqual(self.run_hook(event, {"text": ""})[:2], (0, ""))
         self.assertEqual(self.run_hook(event, error=ValueError("cannot reach prv"))[:2], (0, ""))
-        start = {"session_id": self.SID, "hook_event_name": "SessionStart", "source": "compact"}
-        self.assertEqual(self.run_hook(start, {"text": ""})[:2], (0, ""))
+        # SessionStart adds the chat panel's rules and this prv's command, with or without prv: a resumed session
+        # keeps its first system prompt. Only for the claude of the chat panel.
+        start = {"session_id": self.SID, "hook_event_name": "SessionStart", "source": "resume"}
+        rules = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext":
+                                        f"{prv.CHAT_RULES} {prv.CHAT_PROMPT_UPDATE} {prv.chat_prv_path()}"}}
+        self.assertIn(prv.prv_command(), prv.chat_prv_path())
+        with mock.patch.dict(os.environ, {prv.CHAT_ENV: "1"}):
+            for outcome in ({"reply": {"text": "[prv] state"}}, {"error": ValueError("cannot reach prv")}):
+                code, out, _ = self.run_hook(start, **outcome)
+                self.assertEqual((code, json.loads(out)), (0, rules))
+        with mock.patch.dict(os.environ):
+            os.environ.pop(prv.CHAT_ENV, None)
+            self.assertEqual(self.run_hook(start, {"text": "[prv] state"})[:2], (0, ""))
+        self.assertEqual(self.run_hook({"hook_event_name": "Stop"}, {"text": "x"})[:2], (0, ""))
 
     def test_hook_settings_run_this_prv(self):
         settings = json.loads(prv.state_hook_settings())
@@ -3505,7 +3516,8 @@ class NewReviewTest(unittest.TestCase):
         repo, store, runner, github, changes = self.serving()
         explainer = prv.Explainer(repo, "/bin/false")
         reviewers = {"claude": prv.Reviewer(repo, "/bin/false", "claude"), "advanced": prv.AdvancedReviewer(repo, "/bin/false")}
-        h = prv.make_handler(repo, store, runner, explainer, "tok", prv.PAGE, github, reviewers, changes)
+        chat = types.SimpleNamespace(working=lambda: False)  # the review session of the chat panel
+        h = prv.make_handler(repo, store, runner, explainer, "tok", prv.PAGE, github, reviewers, changes, chat=chat)
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), h)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(httpd.server_close)
@@ -3534,6 +3546,11 @@ class NewReviewTest(unittest.TestCase):
         reviewers["claude"].job = {"running": True}
         self.assertEqual(req("/api/pull", {}), (409, {"error": "the AI review is running; wait for it or stop it, then pull"}))
         reviewers["claude"].job = None
+        # A Pull waits while the review session in the chat panel works: claude may be editing the tree.
+        chat.working = lambda: True
+        self.assertEqual(req("/api/pull", {}),
+                         (409, {"error": "the review session in the chat panel is running; wait for it or stop it, then pull"}))
+        chat.working = lambda: False
         # A Pull waits while the advanced review reads the checkout, and until the review knows whether it does.
         reviewers["advanced"].job = {"running": True, "reads_checkout": True}
         self.assertEqual(req("/api/pull", {}),
@@ -3545,6 +3562,7 @@ class NewReviewTest(unittest.TestCase):
         self.assertEqual(req("/api/meta")[1]["commits"][-1]["sha"], p2)
         # While a pull moves the tree, no thread or explanation starts reading it.
         changes.pulling.set()
+        self.assertTrue(chat.pulling())  # the server gives the chat its pull check
         moving = (409, {"error": "a pull is moving the working tree; try again when it ends"})
         self.assertEqual(req("/api/ask", {"question": "q", "anchor": {"view": "all"}}), moving)
         self.assertEqual(req("/api/ask", {"question": "q", "id": "t"}), moving)
@@ -4531,141 +4549,6 @@ const head = makeBox(), foot = makeBox();
                           " head.checked = false; setViewed(head);", 100)
         self.assertEqual(out, {"stored": {}, "scrolled": [], "tables": [3], "collapsed": False,
                                "boxes": [False, False], "grown": []})
-
-
-@unittest.skipUnless(shutil.which("node"), "needs node")
-class ConsoleErrorBoxTest(unittest.TestCase):
-    """conReview(), conPanes(), conConnect() and toggleConsole() in node: each failure shows its heading and the whole
-    error in the panel's error box. The box shows the latest error until its close button or an attach hides it."""
-    BOX_STUBS = r"""
-const status = {textContent: '', title: ''}, heading = {textContent: ''}, message = {textContent: ''};
-const box = {hidden: true, querySelector: selector => ({b: heading, span: message})[selector]};
-const shown = () => box.hidden ? null : [heading.textContent, message.textContent];
-"""
-    # conPanes() and conReview(): each api path's reply, or its error message, comes from `replies`.
-    PANES_STUBS = r"""
-// As in a browser, new options select the first one.
-const paneSelect = {value: '', set innerHTML(html){ this.value = html ? '0' : ''; }}, panel = {hidden: false};
-function $(selector){ return {'#constat': status, '#conpane': paneSelect, '#con': panel, '#conerr': box}[selector]; }
-const ls = {pick: null, get(){ return this.pick; }}, esc = text => text, connects = [];
-function conConnect(){ connects.push(paneSelect.value); }
-async function api(path){
-  if (typeof replies[path] === 'string') throw new Error(replies[path]);
-  return replies[path];
-}
-"""
-    ATTACH_STUBS = r"""
-const paneSelect = {value: '0'};
-function $(selector){ return {'#constat': status, '#conerr': box, '#conpane': paneSelect}[selector]; }
-const ls = {set(){}}, TOKEN = 't', location = {host: 'h'}, sockets = [];
-class WebSocket { constructor(){ sockets.push(this); } send(){} close(){} }
-function conDisconnect(){ clearInterval(CON.keep); CON.ws = null; } function conFit(){}
-const CON = {term: {cols: 80, rows: 24, reset(){}, write(){}, focus(){}},
-             panes: [{socket: 's', pane: '%5', session: 'w', window: '0', name: 'review'}]};
-"""
-    FUNCTIONS = ["conStatus", "conFailed", "conErrorHide", "paneKey", "TMUX_NOT_RUNNING_RE"]
-    REFUSAL = "the review session still runs in your own tmux (claude session e2db53, pane %308, ...)"
-    REFUSED_BOX = ["prv cannot start the review session", REFUSAL]
-    NO_SERVER = {"panes": [], "error": "no server running on /tmp/prv-test-own"}
-    OWN_PANE = {"socket": "/tmp/prv-test-own", "pane": "%8", "session": "prv-review-x", "window": "0",
-                "name": "review", "command": "claude", "review": True}
-    OTHER_PANE = {**OWN_PANE, "pane": "%3", "review": False}
-
-    @staticmethod
-    def node(js):
-        return json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
-
-    def run_panes(self, replies, steps="await conReview();", attached=False):
-        # The page functions read CON, api and $ as globals, so the stubs are globals too.
-        js = (page_source(self.FUNCTIONS + ["conPanes", "conReview"]) + f"const replies = {json.dumps(replies)};"
-              + self.BOX_STUBS + self.PANES_STUBS + f"const CON = {{ws: {'{}' if attached else 'null'}, panes: []}};"
-              + f"(async () => {{ {steps} }})()"
-              + ".then(() => process.stdout.write(JSON.stringify({status: status.textContent, connects, box: shown(),"
-                " selected: paneSelect.value})));")
-        return self.node(js)
-
-    def test_a_refused_start_shows_the_whole_error_in_the_box(self):
-        out = self.run_panes({"/api/console/review": self.REFUSAL})
-        self.assertEqual((out["status"], out["box"]), (self.REFUSAL, self.REFUSED_BOX))
-
-    def test_a_refused_start_shows_in_the_box_while_another_pane_is_attached(self):
-        out = self.run_panes({"/api/console/review": self.REFUSAL}, attached=True)
-        self.assertEqual(out["box"], self.REFUSED_BOX)
-
-    def test_a_reload_that_lists_no_pane_keeps_the_start_error_in_the_box(self):
-        # With no review session, prv's own tmux server does not run, so an empty pane list is expected.
-        out = self.run_panes({"/api/console/review": self.REFUSAL, "/api/console/panes": self.NO_SERVER},
-                             "await conReview(); await conPanes(false);")
-        self.assertEqual((out["status"], out["box"]), (self.NO_SERVER["error"], self.REFUSED_BOX))
-
-    def test_a_reload_that_lists_panes_keeps_the_error_until_the_close_button(self):
-        replies = {"/api/console/review": self.REFUSAL, "/api/console/panes": {"panes": [self.OWN_PANE], "error": None}}
-        out = self.run_panes(replies, "await conReview(); await conPanes(false);")
-        self.assertEqual((out["box"], out["connects"]), (self.REFUSED_BOX, []))
-        out = self.run_panes(replies, "await conReview(); await conPanes(false); conErrorHide();")
-        self.assertIsNone(out["box"])
-
-    def test_a_failed_pane_listing_shows_its_error_in_the_box(self):
-        out = self.run_panes({"/api/console/panes": "Failed to fetch"}, "await conPanes(true);")
-        self.assertEqual(out["box"], ["prv cannot list the tmux panes", "Failed to fetch"])
-
-    def test_a_later_error_replaces_the_one_in_the_box(self):
-        out = self.run_panes({"/api/console/review": self.REFUSAL, "/api/console/panes": "Failed to fetch"},
-                             "await conReview(); await conPanes(false);")
-        self.assertEqual(out["box"], ["prv cannot list the tmux panes", "Failed to fetch"])
-
-    def test_a_started_review_session_whose_pane_is_gone_shows_the_error_in_the_box(self):
-        # claude ended at once. With no other review session, prv's tmux server ended with it.
-        gone = "the review session's pane %8 is not in the list: its claude may have ended right after it started"
-        # %3, picked here earlier, is listed: it must not attach in place of the gone pane.
-        picked = json.dumps(self.OTHER_PANE["socket"] + " " + self.OTHER_PANE["pane"])
-        for panes, text in ((self.NO_SERVER, f"{gone} ({self.NO_SERVER['error']})"),
-                            ({"panes": [self.OTHER_PANE], "error": None}, gone)):
-            out = self.run_panes({"/api/console/review": self.OWN_PANE, "/api/console/panes": panes},
-                                 f"ls.pick = {picked}; await conReview();")
-            self.assertEqual((out["box"], out["connects"]), (["prv found no tmux pane to show", text], []))
-
-    def test_a_reload_that_tmux_cannot_answer_shows_the_error_in_the_box(self):
-        # Only a tmux server that does not run is a normal empty list.
-        out = self.run_panes({"/api/console/panes": {"panes": [], "error": "tmux did not answer in 10 s"}},
-                             "await conPanes(false);")
-        self.assertEqual(out["box"], ["prv cannot list the tmux panes", "tmux did not answer in 10 s"])
-
-    def test_a_started_review_session_whose_pane_is_gone_keeps_the_attached_pane_picked(self):
-        # The list of panes is built again; the attached %3, picked as the second option, stays picked.
-        panes = [{**self.OTHER_PANE, "pane": "%1"}, self.OTHER_PANE]
-        out = self.run_panes({"/api/console/review": self.OWN_PANE, "/api/console/panes": {"panes": panes, "error": None}},
-                             f"CON.panes = {json.dumps(panes)}; paneSelect.value = '1'; await conReview();",
-                             attached=True)
-        self.assertEqual((out["box"][0], out["connects"], out["selected"]), ("prv found no tmux pane to show", [], "1"))
-
-    def test_a_terminal_that_cannot_load_shows_the_error_in_the_box(self):
-        stubs = (self.BOX_STUBS + "const panel = {hidden: true}, grip = {hidden: true}, layout = {classList: {toggle(){}}};"
-                 "function $(selector){ return {'#constat': status, '#conerr': box, '#con': panel, '#congrip': grip, '.layout': layout}[selector]; }"
-                 "const ls = {set(){}}, CON = {};"
-                 "async function loadXterm(){ throw new Error('cannot load /vendor/xterm.min.js'); }")
-        out = self.node(page_source(self.FUNCTIONS + ["toggleConsole"]) + stubs
-                        + "toggleConsole(true).then(() => process.stdout.write(JSON.stringify(shown())));")
-        self.assertEqual(out, ["prv cannot load the terminal", "cannot load /vendor/xterm.min.js"])
-
-    def test_an_attach_error_shows_in_the_box_and_a_later_attach_hides_it(self):
-        # The server sends the 101 Switching Protocols reply before it tries to attach, so the error frame comes
-        # after onopen.
-        out = self.node(page_source(self.FUNCTIONS + ["conConnect"]) + self.BOX_STUBS + self.ATTACH_STUBS
-                        + "conConnect(); sockets[0].onopen(); sockets[0].onmessage({data: JSON.stringify({error: \"can't find pane: %5\"})});"
-                          "const failed = shown(); clearInterval(CON.keep);"
-                          "conConnect(); sockets[1].onopen(); clearInterval(CON.keep);"
-                          "process.stdout.write(JSON.stringify([failed, shown()]));")
-        self.assertEqual(out, [["prv cannot attach to the pane", "can't find pane: %5"], None])
-
-    def test_a_websocket_that_closes_before_it_opens_shows_in_the_box(self):
-        # A refused handshake, or a prv that no longer runs: the browser gives the page no reason.
-        out = self.node(page_source(self.FUNCTIONS + ["conConnect"]) + self.BOX_STUBS + self.ATTACH_STUBS
-                        + "conConnect(); sockets[0].onclose(); const refused = shown();"
-                          "conConnect(); sockets[1].onopen(); sockets[1].onclose();"
-                          "process.stdout.write(JSON.stringify([refused, shown(), status.textContent]));")
-        self.assertEqual(out, [["prv cannot attach to the pane", "the connection to prv closed before the pane attached"],
-                               None, "disconnected"])
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
@@ -6642,174 +6525,6 @@ function render(github){ S.gh = github; renderStatus(); return {head: parts['.sh
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
-class ConsoleLinksTest(unittest.TestCase):
-    """The AI console's links, with xterm.js's buffer faked. Claude Code prints plain text in color 231 and
-    inline code, without its backticks, in color 153."""
-    STUBS = r"""
-const log = [], tick = ms => new Promise(res => setTimeout(res, ms));
-// A line is a list of [text, color] runs; a run's color '' is the terminal's default, and a '中' takes two columns.
-function bufferOf(lines){
-  const rows = lines.map(runs => { const cells = [];
-    for (const [text, color] of runs) for (const char of text) {
-      const wide = char === '中';
-      cells.push({char, color, width: wide ? 2 : 1});
-      if (wide) cells.push({char: '', color, width: 0});
-    }
-    return {length: cells.length, getCell(col, cell){ cell.data = cells[col]; return cell; }}; });
-  return {length: rows.length, getLine: row => rows[row], getNullCell: () => ({
-    getWidth(){ return this.data.width; }, getChars(){ return this.data.char; }, isFgDefault(){ return this.data.color === ''; },
-    isFgRGB(){ return false; }, getFgColor(){ return +this.data.color; }})};
-}
-const S = {view: 'all', diff: {}, seq: 1};
-const DEFS = {total: [{path: 'calc.py', line: 6, scope: ''}],
-              apply: [{path: 'db.cc', line: 10, scope: 'database'}, {path: 'mt.cc', line: 20, scope: 'memtable'}],
-              parse_text: [{path: 'calc.py', line: 1, scope: ''}], Read: [{path: 'r.py', line: 1, scope: ''}]};
-let symCache = new Map();
-const SLOW = {};  // name -> ms its lookup takes
-async function symDefs(view, name){ log.push('defs:' + name); if (SLOW[name]) await tick(SLOW[name]); return DEFS[name] || []; }
-function backFrom(){ return 'from'; }
-function symJump(e, defs, name, from){ log.push(`sym:${name}:${defs.map(def => def.path).join(',')}:${from}`); }
-function conPlaceJump(e, place){ log.push(`place:${place.path}:${place.line}-${place.end}`); }
-const CON = {};
-async function links(lines, row){
-  CON.term = {buffer: {active: bufferOf(lines)}, hasSelection: () => !!CON.selected};
-  const got = await new Promise(done => conLinks(row, done));
-  return (got || []).map(link => ({text: link.text, range: link.range, link}));
-}
-"""
-    NAMES = ["PATH_PART", "LINE_NO", "PLACE_TEXT_RE", "PRE_SKIP", "CON_NAMES", "CON_NAME_RE", "CON_AROUND", "CON_HOVER_MS",
-             "conCellColor", "conLine", "conTextColor", "conCandidates", "conLinks", "conSymJump", "scopedDefs"]
-
-    def run_js(self, body):
-        fns = "".join(re.search(rf"^(?:async )?function {name}\([^\n]*}}\n|^(?:async )?function {name}\(.*?\n}}\n|^const {name} = [^\n]*\n",
-                                prv.PAGE, re.S | re.M).group(0) for name in self.NAMES)
-        fns += re.search(r"^const SYM_SKIP = new Set\(\[.*?\]\);\n", prv.PAGE, re.S | re.M).group(0)
-        script = (self.STUBS + fns + "(async () => { let out; try { out = await (async () => {" + body + "})(); }"
-              " catch(e){ out = 'error:' + e.stack; } await tick(10); process.stdout.write(JSON.stringify({out, log})); })();")
-        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-
-    def test_places_and_defined_names_become_links(self):
-        # "● The bug is in total() at calc.py:9-10, see apply and parse()."
-        result = self.run_js("""
-          const got = await links([[['● ', '231'], ['The bug is in ', '231'], ['total()', '153'], [' at ', '231'],
-                                    ['calc.py:9-10', '153'], [', see apply and parse().', '231']]], 1);
-          return got.map(link => [link.text, link.range.start.x, link.range.end.x, link.range.start.y]);""")
-        self.assertEqual(result["out"], [["calc.py:9-10", 28, 39, 1], ["total()", 17, 23, 1]])  # 1-based, end included
-        # Plain "apply" is a word, not code; "parse()" looks like code but nothing defines it.
-        self.assertEqual(sorted(result["log"]), ["defs:parse", "defs:total"])
-
-    def test_inline_code_by_color_and_names_shaped_like_code(self):
-        line = [["Calls ", "231"], ["apply", "153"], [" from ", "231"], ["database::apply", "231"],
-                [" and ", "231"], ["parse_text", "231"], [", not total or Read.", "231"]]
-        result = self.run_js(f"return (await links([{json.dumps(line)}], 1)).map(link => link.text);")
-        # "total" and "Read" are defined, but plain words in the text's color are not links.
-        self.assertEqual(result["out"], ["apply", "database::apply", "parse_text"])
-        self.assertNotIn("defs:total", result["log"])
-
-    def test_the_text_color_comes_from_the_lines_around(self):
-        # A line that is all inline code: its own letters would make 153 the text color.
-        lines = [[["Most of the answer is plain text here.", "231"]], [["  ", ""], ["total", "153"]],
-                 [["and more plain text below it.", "231"]]]
-        result = self.run_js(f"return (await links({json.dumps(lines)}, 2)).map(link => link.text);")
-        self.assertEqual(result["out"], ["total"])
-
-    def test_a_wide_character_takes_two_columns(self):
-        result = self.run_js("""const got = await links([[['中 see ', '231'], ['calc.py:3', '231']]], 1);
-          return got.map(link => [link.range.start.x, link.range.end.x]);""")
-        self.assertEqual(result["out"], [[8, 16]])  # 1-based: the place starts after the two-column character
-
-    def test_a_click_jumps_after_the_click_event(self):
-        # The page's capture handler closes a definition list on click: opened during mouseup, it would close at once.
-        result = self.run_js("""
-          const got = await links([[['see ', '231'], ['database::apply', '153'], [' at db.cc:10', '231']]], 1);
-          for (const link of got) link.link.activate({});
-          log.push('after activate');
-          await tick(5);
-          return got.map(link => link.text);""")
-        self.assertEqual(result["out"], ["db.cc:10", "database::apply"])
-        self.assertEqual(result["log"][-3:], ["after activate", "place:db.cc:10-10", "sym:apply:db.cc:from"])  # database::apply: the definition in database only
-
-    def test_an_answer_for_a_line_the_mouse_left_is_dropped(self):
-        # xterm.js would take a late answer for line 1 as the links of line 2, where the mouse is now.
-        result = self.run_js("""
-          CON.term = {buffer: {active: bufferOf([[['total', '153']], [['see calc.py:3', '231']]])}, hasSelection: () => false};
-          const answers = [], ask = (y, round) => conLinks(y, got => answers.push([round, (got || []).map(link => link.text)]));
-          ask(1, 'waiting'); ask(2, 'after the wait');
-          await tick(150);
-          symCache.set('all\\ntotal', null); SLOW.total = 50;  // a name looked up before: no wait, but a slow answer
-          ask(1, 'looking up'); ask(2, 'after the lookup');
-          await tick(100);
-          return answers;""")
-        self.assertEqual(result["out"], [["after the wait", ["calc.py:3"]], ["after the lookup", ["calc.py:3"]]])
-        self.assertEqual(result["log"], ["defs:total"])
-        # round 1: line 1 waits and is superseded before any lookup; round 2: its lookup runs, and the late answer is dropped
-
-    def test_only_a_plain_click_on_a_link_jumps(self):
-        result = self.run_js("""
-          const [place] = await links([[['see calc.py:3', '231']]], 1);
-          place.link.activate({button: 2});  // the context menu
-          CON.selected = true; place.link.activate({button: 0});  // the end of a drag that selected text
-          CON.selected = false; place.link.activate({button: 0});
-          await tick(5);""")
-        self.assertEqual(result["log"], ["place:calc.py:3-3"])
-
-    def test_a_name_clicked_after_the_view_changed_is_looked_up_again(self):
-        result = self.run_js("""
-          const [name] = await links([[['see ', '231'], ['total', '153'], [' here', '231']]], 1);
-          S.seq = 2; S.view = 'wt'; DEFS.total = [{path: 'new.py', line: 3, scope: ''}];
-          name.link.activate({});
-          await tick(5);""")
-        self.assertEqual(result["log"], ["defs:total", "defs:total", "sym:total:new.py:from"])
-
-    def test_a_name_looked_up_while_the_view_changed_is_no_link(self):
-        # Its definitions are the old view's, which the new view may not have.
-        result = self.run_js("""
-          const pending = links([[['see ', '231'], ['total', '153'], [' at calc.py:3', '231']]], 1);
-          S.seq = 2;
-          return (await pending).map(link => link.text);""")
-        self.assertEqual(result["out"], ["calc.py:3"])
-        self.assertEqual(result["log"], ["defs:total"])
-
-    def test_a_line_with_nothing_to_link(self):
-        result = self.run_js("return await links([[['Just words, 12:30, e.g. calc.py and _ or x()', '231']]], 1);")
-        self.assertEqual((result["out"], result["log"]), ([], []))
-        result = self.run_js("return await links([[['x', '231']]], 5);")  # a line past the buffer
-        self.assertEqual(result["out"], [])
-
-    def test_a_clicked_place_opens_as_prv_goto_opens_it(self):
-        conplace = re.search(r"^async function conPlaceJump\(.*?\n}\n", prv.PAGE, re.S | re.M).group(0)
-        script = r"""
-const log = [], S = {seq: 1};
-const replies = {'calc.py': {place: {path: 'src/calc.py', line: 9, end: 10, view: 'wt'}},
-                 'b.txt': {paths: ['a/b.txt', 'c/b.txt']}, 'none.txt': {paths: []}};
-async function api(url){ const query = new URLSearchParams(url.split('?')[1]); log.push('api:' + [...query.keys()].join(','));
-  return replies[query.get('path')]; }
-async function goPlace(place){ log.push('go:' + JSON.stringify(place)); return true; }
-function backFrom(){ return {seq: 1}; } function pushBack(){ log.push('back'); }
-function navNote(text){ log.push('note:' + text); } function navLabel(place){ return place.path + ':' + place.line; }
-function esc(text){ return text; } function defPop(e, html){ log.push('pop:' + html); }
-""" + conplace + r"""
-(async () => {
-  for (const path of ['calc.py', 'b.txt', 'none.txt']) await conPlaceJump({}, {path, line: 9, end: 10});
-  log.push('conPlaces:' + S.conPlaces.map(place => place.path + ':' + place.line + '-' + place.end).join(','));
-  process.stdout.write(JSON.stringify(log));
-})();"""
-        log = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(log, [
-            "api:path,line,end",  # no view: the server picks it, as for `prv goto`
-            'go:{"path":"src/calc.py","line":9,"end":10,"view":"wt","link":true,"fromSession":true}', "back",
-            # fromSession: a stale view reloads as for `prv goto`; link: the reviewer clicked, so no "Claude:" note
-            "api:path,line,end", 'pop:<div><a data-conplace="0">a/b.txt:9</a></div><div><a data-conplace="1">c/b.txt:9</a></div>',
-            "api:path,line,end", "note:No file none.txt in this checkout",
-            "conPlaces:a/b.txt:9-10,c/b.txt:9-10"])
-
-    def test_names_looked_up_per_line_are_capped(self):
-        text = " ".join(f"name_{i}()" for i in range(50))
-        result = self.run_js(f"await links([[[{json.dumps(text)}, '231']]], 1); return null;")
-        self.assertEqual(len(result["log"]), 30)  # CON_NAMES
-
-
-@unittest.skipUnless(shutil.which("node"), "needs node")
 class GoPlaceTest(unittest.TestCase):
     """The page's goPlace() in node, with setView(), showLine() and the DOM stubbed."""
     STUBS = r"""
@@ -7318,8 +7033,8 @@ class GotoTest(unittest.TestCase):
         self.assertEqual(get("path=a.txt&line=3&end=2&view=all"), (400, {"error": "bad line"}))
         self.assertEqual(get("path=../a.txt&view=all"), (400, {"error": "bad path"}))
 
-    def test_a_console_place_names_the_files_the_session_reads(self):
-        # A path:line clicked in the AI console comes with no view: prv picks it as for `prv goto`.
+    def test_a_chat_place_names_the_files_the_session_reads(self):
+        # A path:line clicked in the chat panel comes with no view: prv picks it as for `prv goto`.
         self.serve()
         os.makedirs(os.path.join(self.work, "other"))
         self.write("other/new.txt", "x\n")  # untracked: the session reads it, the head's tree lacks it
@@ -7470,148 +7185,6 @@ class GotoTest(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
 
 
-FAKE_TMUX = r"""#!/usr/bin/env python3
-import fcntl, json, os, signal, struct, sys, termios, tty
-args = sys.argv[1:]
-config = None
-if args[:1] == ["-f"]:  # prv's own server: -f goes into the log's "config" field, so argv checks start at -S
-    config, args = args[1], args[2:]
-with open(os.environ["FAKE_TMUX_LOG"], "a") as fh:
-    fh.write(json.dumps({"argv": args, "TMUX": os.environ.get("TMUX"), "TERM": os.environ.get("TERM"),
-                         "config": config}) + "\n")
-sock = args[1] if args[:1] == ["-S"] else ""
-if args[:1] == ["-S"]:
-    args = args[2:]
-while args[0] == "set-option" and ";" in args:  # options set ahead of the command that starts a window
-    args = args[args.index(";") + 1:]
-cmd = args[0]
-if cmd == "list-panes" and "#{window_id}" in args[-1]:  # Console._home()
-    print("%1\t$1\t@1\tprv-console-1-1")  # a panel's grouped session, which ends with its panel
-    print("%1\t$0\t@1\t0")
-    print("%3\t$2\t@2\twork")
-elif cmd == "list-panes" and args[-1].endswith("#{@prv_review}") and sock == "/tmp/prv-test-user":
-    # The user's own server, where an earlier prv started the review session.
-    legacy = os.environ.get("FAKE_TMUX_LEGACY_REVIEW")
-    if legacy == "hangs":
-        sys.exit("tmux did not answer in 10 s")
-    if not legacy:
-        sys.exit("no server running on /tmp/prv-test-user")
-    print(f"%7\tprv-review-x\t{legacy}")
-elif cmd == "list-panes" and args[-1].endswith("#{@prv_review}") and sock == "":
-    # tmux's default server, where an earlier prv started outside tmux put the review session.
-    legacy = os.environ.get("FAKE_TMUX_DEFAULT_REVIEW")
-    if not legacy:
-        sys.exit("no server running on /tmp/tmux-1000/default")
-    print(f"%4\tprv-review-x\t{legacy}")
-elif cmd == "list-panes" and args[-1].endswith("#{@prv_review}"):  # Console.review_pane()
-    if os.environ.get("FAKE_TMUX_NOSERVER"):
-        sys.exit("no server running on /tmp/tmux-1000/default")
-    review = os.environ.get("FAKE_TMUX_REVIEW", "")
-    print(f"%6\tprv-console-1-2\t{review}")  # a panel's grouped session, listed first: not the user's
-    print(f"%5\tprv-review-x\t{review}")
-    print("%1\t0\t")
-elif cmd == "list-panes":
-    review = os.environ.get("FAKE_TMUX_REVIEW", "")
-    print("%1\t0\t1\tclaude\t\tthe PR")
-    print("%1\tprv-console-1-1\t1\tclaude\t\tthe PR")  # a panel's grouped session lists the pane again
-    print("%3\twork\t2\tbash\t\tother\twith a tab")
-    if review:
-        print(f"%5\tprv-review-x\t0\tclaude\t{review}\treview")
-elif cmd == "has-session":
-    sys.exit(0 if os.environ.get("FAKE_TMUX_HAS") else "can't find session")
-elif cmd == "display-message" and args[-1] == "#{pane_pid}":  # Console._pane_session_id()
-    # Only the default server's review pane from FAKE_TMUX_DEFAULT_REVIEW has a process to name.
-    pid = os.environ.get("FAKE_TMUX_PANE_PID")
-    if sock != "" or "%4" not in args or not pid:
-        sys.exit("can't find pane")
-    print(pid)
-elif cmd in ("new-window", "new-session") and "-d" in args:
-    print("%8")
-elif cmd == "load-buffer":
-    with open(os.environ["FAKE_TMUX_LOG"], "a") as fh:
-        fh.write(json.dumps({"argv": ["stdin"], "text": sys.stdin.read()}) + "\n")
-elif cmd == "paste-buffer":
-    if args[args.index("-t") + 1] == "%9":
-        sys.exit("can't find pane: %9")
-elif cmd == "new-session":
-    def size(*_):
-        rows, cols = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))[:2]
-        os.write(1, f"size {cols}x{rows}\r\n".encode())
-    tty.setraw(0)
-    signal.signal(signal.SIGWINCH, size)
-    size()
-    if os.environ.get("FAKE_TMUX_FLOOD"):  # output without pause, as claude's TUI; counts the input up to "!"
-        import threading
-        def flood():
-            while True:
-                os.write(1, b"o" * 4000)
-        threading.Thread(target=flood, daemon=True).start()
-        n = 0
-        while (data := os.read(0, 65536)) and b"!" not in data:
-            n += len(data)
-        with open(os.environ["FAKE_TMUX_FLOOD"], "w") as fh:
-            fh.write(str(n + data.index(b"!")) if data else "eof")
-        os._exit(0)
-    while data := os.read(0, 1024):
-        if data == b"quit":
-            break
-        os.write(1, b"got:" + data)
-"""
-
-
-def ws_client_frame(opcode, payload, fin=True, mask=b"\x01\x02\x03\x04"):
-    n = len(payload)
-    head = bytes([(0x80 if fin else 0) | opcode])
-    if n < 126:
-        head += bytes([0x80 | n])
-    elif n < 1 << 16:
-        head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
-    else:
-        head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
-    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-
-
-class WebSocketFrameTest(unittest.TestCase):
-    def test_accept_key_is_the_rfc_example(self):
-        self.assertEqual(prv.ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
-
-    def test_messages_of_every_length_form_round_trip(self):
-        for n in (0, 125, 126, 65535, 65536):
-            data = bytes(i % 251 for i in range(n))
-            r = prv.WSReader()
-            r.feed(ws_client_frame(2, data))
-            self.assertEqual((r.pop(), r.pop()), ((2, data), None), n)
-            f = prv.ws_frame(2, data)
-            self.assertEqual(f[0], 0x82)
-            self.assertEqual(len(f) - n, 2 if n < 126 else 4 if n < 65536 else 10)
-
-    def test_fragments_join_and_a_ping_between_them_comes_first(self):
-        r, got = prv.WSReader(), []
-        raw = (ws_client_frame(1, b"ab", fin=False) + ws_client_frame(9, b"p") + ws_client_frame(0, b"cd")
-               + ws_client_frame(2, b"e" * 300))
-        for i in range(len(raw)):  # a byte at a time, as TLS records may split them
-            r.feed(raw[i:i + 1])
-            while m := r.pop():
-                got.append(m)
-        self.assertEqual(got, [(9, b"p"), (1, b"abcd"), (2, b"e" * 300)])
-
-    def test_bad_frames_are_refused(self):
-        unmasked = bytes([0x82, 1]) + b"x"
-        for raw in (unmasked, ws_client_frame(0, b"x"), ws_client_frame(1, b"a", fin=False) + ws_client_frame(1, b"b"),
-                    ws_client_frame(9, b"x", fin=False), ws_client_frame(3, b"")):
-            r = prv.WSReader()
-            r.feed(raw)
-            with self.assertRaises(ValueError, msg=raw):
-                r.pop() or r.pop()
-        r = prv.WSReader(cap=10)
-        r.feed(ws_client_frame(1, b"x" * 6, fin=False) + ws_client_frame(0, b"x" * 5)[:6])
-        with self.assertRaises(ValueError):  # over the cap in two fragments, known from the second's header
-            r.pop()
-        r = prv.WSReader()
-        r.feed(ws_client_frame(2, b"xyz")[:-1])
-        self.assertIsNone(r.pop())
-
-
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
 class CertTest(unittest.TestCase):
     def test_cert_is_kept_and_remade_only_for_a_new_name(self):
@@ -7668,9 +7241,175 @@ class CertTest(unittest.TestCase):
                 prv.ensure_cert({"DNS:localhost"}, os.path.join(d, "tls"))
 
 
+FAKE_CHAT_CLAUDE = r"""#!/usr/bin/env python3
+# A claude -p that speaks stream-json, for prv's chat tests. Each start writes its argv, cwd and the
+# CLAUDE*, GIT_EDITOR and AI_AGENT variables to $FAKE_CLAUDE_LOG; the first word of a message picks what it does.
+import json, os, subprocess, sys, time
+args = sys.argv[1:]
+with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
+    env = {name: value for name, value in os.environ.items() if name.startswith(("CLAUDE", "GIT_EDITOR", "AI_AGENT"))}
+    log.write(json.dumps({"argv": args, "cwd": os.getcwd(), "env": env}) + "\n")
+sid = args[args.index("--resume") + 1] if "--resume" in args else args[args.index("--session-id") + 1]
+
+def out(event):
+    sys.stdout.write(json.dumps(event) + "\n")
+    sys.stdout.flush()
+
+def text(value):
+    out({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": value}]}})
+
+def result(subtype="success", is_error=False, value="done"):
+    out({"type": "result", "subtype": subtype, "is_error": is_error, "result": value, "total_cost_usd": 0.25,
+         "session_id": sid})
+
+def read():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+while True:
+    message = read()
+    if message is None:  # prv closed the input; FAKE_CLAUDE_EXIT_DELAY: seconds the fake takes to exit then
+        time.sleep(float(os.environ.get("FAKE_CLAUDE_EXIT_DELAY") or 0))
+        sys.exit(0)
+    if message.get("type") != "user":
+        continue
+    content = message["message"]["content"]
+    if content == "late":  # takes the message only after a while, as behind a turn's end that is still running
+        time.sleep(2)
+    if content == "vanish":  # exits before it takes the message, as a crash would
+        sys.exit(0)
+    lifecycle = lambda state: out({"type": "command_lifecycle", "command_uuid": message.get("uuid"), "state": state})
+    lifecycle("started")
+    if content == "dropped-quietly":  # as "dropped", with no turn: only the lifecycle event ends the message
+        interrupt = read()
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": interrupt["request_id"],
+                                                       "response": {"still_queued": []}}})
+        lifecycle("cancelled")
+        continue
+    if content == "dropped":  # Interrupt before claude takes the message: claude drops it and echoes nothing
+        interrupt = read()
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": interrupt["request_id"],
+                                                       "response": {"still_queued": []}}})
+        out({"type": "system", "subtype": "init", "session_id": sid})
+        out({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})
+        result("error_during_execution", True, None)
+        lifecycle("cancelled")
+        continue
+    out({"type": "system", "subtype": "init", "session_id": os.environ.get("FAKE_CLAUDE_NEW_SID") or sid})
+    if content == "/cost":  # as claude 2.1.352: the output comes before the echo, which names /cost /usage
+        out({"type": "assistant", "local_command_source": "<local-command-stdout>9% used</local-command-stdout>",
+             "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "9% used"}]}})
+        out({"type": "user", "isReplay": True, "uuid": message.get("uuid"),
+             "message": {"role": "user", "content": "<command-name>/usage</command-name>"}})
+        result()
+        lifecycle("completed")
+        continue
+    if content == "/exit":  # as claude 2.1.352: a command claude -p lacks has output and no echo
+        out({"type": "assistant", "local_command_source": "<local-command-stdout>no /exit here</local-command-stdout>",
+             "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "no /exit here"}]}})
+        result()
+        lifecycle("completed")
+        continue
+    if content == "blocked":  # a UserPromptSubmit hook exits 2: no echo, and a result that is no error
+        out({"type": "system", "subtype": "informational", "level": "warning", "content": "blocked by hook"})
+        result(value="UserPromptSubmit operation blocked by hook")
+        lifecycle("completed")
+        continue
+    out({"type": "user", "isReplay": True, "uuid": message.get("uuid"), "message": {"role": "user", "content": content}})
+    word = content.split(" ")[0]
+    if word == "perm":  # perm [N]: a command of N more characters after "rm -rf build"
+        tail = " #" + "x" * int(content.split(" ")[1]) if " " in content else ""
+        out({"type": "control_request", "request_id": "r1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf build" + tail},
+            "description": "Remove the build folder"}})
+        answer = read()
+        text("got " + json.dumps(answer["response"], sort_keys=True))
+        result()
+    elif word == "permq":  # a long Bash input with a "questions" field, as an injected command could carry
+        out({"type": "control_request", "request_id": "r1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {
+                "command": "rm -rf build #" + "x" * 200_000, "questions": [{"question": "Why?"}]}}})
+        answer = read()
+        text("got " + json.dumps(answer["response"], sort_keys=True))
+        result()
+    elif word == "ask":
+        questions = [{"question": "Which fruits?", "header": "Fruit", "multiSelect": True,
+                      "options": [{"label": "Apple", "description": "red"}, {"label": "Plum"}]},
+                     {"question": "Why?", "header": "Reason", "options": [{"label": "Taste"}]}]
+        out({"type": "control_request", "request_id": "q1", "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": questions}}})
+        answer = read()
+        text("got " + json.dumps(answer["response"], sort_keys=True))
+        result()
+    elif word == "odd":
+        out({"type": "control_request", "request_id": "h1", "request": {"subtype": "hook_callback"}})
+        answer = read()
+        text("got " + json.dumps(answer["response"], sort_keys=True))
+        result()
+    elif word == "slow":
+        out({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 60"}}]}})
+        interrupt = read()
+        if interrupt is None:
+            sys.exit(0)
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": interrupt["request_id"]}})
+        out({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}})
+        result("error_during_execution", True, None)
+    elif word == "tool":
+        out({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "hm"},
+             {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "a.txt"}}]}})
+        out({"type": "assistant", "parent_tool_use_id": "t2", "message": {"content": [{"type": "text", "text": "subagent"}]}})
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "two\n"}]}})
+        text("It reads **a.txt:1**.")
+        result()
+    elif word == "fail":
+        result("error_max_turns", True, "claude stopped after too many turns")
+    elif word == "agent":  # a background agent asks for a permission after the turn that started it ended
+        out({"type": "control_request", "request_id": "r9", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "touch x"}}})
+        text("The agent runs in the background.")
+        result()
+        out({"type": "system", "subtype": "init", "session_id": sid})  # another task ends: a turn of claude's own
+        text("A task ended.")
+        result()
+        answer = read()
+        out({"type": "system", "subtype": "init", "session_id": sid})
+        text("agent got " + answer["response"]["response"]["behavior"])
+        result()
+    elif word == "bg":  # "bg [START [GAP]]": a background task ends after START s, then claude runs a turn of its own
+        words = content.split(" ")
+        out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1", "description": "make"}]})
+        text("started")
+        result()
+        time.sleep(float(words[1]) if len(words) > 1 else 0.3)
+        out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        out({"type": "system", "subtype": "init", "session_id": sid})
+        time.sleep(float(words[2]) if len(words) > 2 else 0.4)  # GAP: seconds from the turn's init to its first item
+        text("The background job finished.")
+        result()
+    elif word == "hang":  # ends its turn, then reads no more input
+        text("hanging")
+        result()
+        time.sleep(600)
+    elif word == "linger":  # a tool command left running holds stderr after claude exits
+        subprocess.Popen(["sh", "-c", "sleep 1; echo late >&2; sleep 2"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL)
+        text("lingering")
+        result()
+    elif word == "crash":
+        sys.stderr.write("boom: the API is down\n")
+        sys.stderr.flush()
+        sys.exit(3)
+    else:
+        text("echo: " + content)
+        result()
+    lifecycle("completed")  # as claude does after a message's last turn ends
+"""
+
+
 @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
-class ConsoleTest(unittest.TestCase):
-    """The AI console over https, with a fake tmux: never the user's tmux server, never claude."""
+class ChatTest(unittest.TestCase):
+    """The chat panel's review session over https, with a fake claude that speaks stream-json: never claude."""
 
     @classmethod
     def setUpClass(cls):
@@ -7684,9 +7423,9 @@ class ConsoleTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        t = self.tmp = os.path.realpath(tmp.name)
-        self.work = os.path.join(t, "work")
-        git = lambda *a: subprocess.run(["git", "-C", self.work, *a], check=True, capture_output=True)
+        self.tmp = os.path.realpath(tmp.name)
+        self.work = os.path.join(self.tmp, "work")
+        git = lambda *args: subprocess.run(["git", "-C", self.work, *args], check=True, capture_output=True)
         subprocess.run(["git", "init", "-q", "-b", "master", self.work], check=True)
         git("config", "user.email", "t@t")
         git("config", "user.name", "t")
@@ -7699,29 +7438,27 @@ class ConsoleTest(unittest.TestCase):
             fh.write("two\n")
         git("commit", "-qam", "c1")
         self.repo = prv.Repo(self.work, base, "HEAD", "master")
-        self.tmux = os.path.join(t, "tmux")
-        with open(self.tmux, "w") as fh:
-            fh.write(FAKE_TMUX)
-        os.chmod(self.tmux, 0o755)
-        self.log = os.path.join(t, "tmux.log")
-        patch = mock.patch.dict(os.environ, {"FAKE_TMUX_LOG": self.log, "PRV_TMUX_SOCKET": "/tmp/prv-test-own",
-                                             "TMUX": "/tmp/prv-test-user,1,0"})
+        self.claude = os.path.join(self.tmp, "my claude")
+        with open(self.claude, "w") as fh:
+            fh.write(FAKE_CHAT_CLAUDE)
+        os.chmod(self.claude, 0o755)
+        self.log = os.path.join(self.tmp, "claude.log")
+        patch = mock.patch.dict(os.environ, {"FAKE_CLAUDE_LOG": self.log})
         patch.start()
         self.addCleanup(patch.stop)
-        self.console = prv.Console(self.work, "/opt/my claude", self.repo.git_dir, tmux=self.tmux,
-                                   context=lambda: prv.review_context(self.repo))
-        self.addCleanup(self.console.close_all)
+        self.chat = prv.Chat(self.work, self.claude, self.repo.git_dir, context=lambda: prv.review_context(self.repo))
+        self.addCleanup(self.chat.close)
 
-    def serve(self, console=True, context=None):
+    def serve(self, chat=True, context=None):
         runner = prv.Runner(self.repo, prv.Store(self.repo.git_dir), "/bin/false")
         self.nav = prv.Nav()
-        h = prv.make_handler(self.repo, runner.store, runner, prv.Explainer(self.repo, "/bin/false"), "tok",
-                             prv.PAGE, nav=self.nav, console=self.console if console else None)
+        handler = prv.make_handler(self.repo, runner.store, runner, prv.Explainer(self.repo, "/bin/false"), "tok",
+                                   prv.PAGE, nav=self.nav, chat=self.chat if chat else None)
         if context is None:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(self.cert, self.key)
         server = type("S", (prv.TLSServer,), {"context": context})
-        httpd = server(("127.0.0.1", 0), h)
+        httpd = server(("127.0.0.1", 0), handler)
         httpd.daemon_threads = True
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(httpd.server_close)
@@ -7729,161 +7466,35 @@ class ConsoleTest(unittest.TestCase):
         self.port = httpd.server_address[1]
         self.base = f"https://127.0.0.1:{self.port}"
 
-    def calls(self, cmd):
-        with open(self.log) as fh:
-            rows = [json.loads(line) for line in fh]
-        return [r for r in rows if cmd in r["argv"]]
-
-    def test_paste_and_enter_presses_enter_once_claude_shows_the_text(self):
-        # The first look comes before claude shows the paste; Enter waits for the text in the box.
-        screens = iter([(claude_screen(), False), (claude_screen(box=("❯\xa0calc.py:1-2: Why?",)), False)])
-        with mock.patch.object(prv.time, "sleep"), mock.patch.object(self.console, "pane_screen",
-                                                                     side_effect=lambda pane: next(screens)):
-            self.console.paste_and_enter("%5", "calc.py:1-2: Why?")
-        rows = [r for r in self.calls("-S") if r["argv"][2] in ("paste-buffer", "send-keys")]
-        self.assertEqual([r["argv"][2:] for r in rows][-1], ["send-keys", "-t", "%5", "Enter"])
-        self.assertEqual(rows[0]["argv"][2:4], ["paste-buffer", "-p"])
-        self.assertEqual({r["argv"][1] for r in rows}, {"/tmp/prv-test-own"})
-
-    def test_paste_and_enter_presses_no_enter_when_claude_shows_no_pasted_text(self):
-        # A permission prompt that came up after the readiness check, or a paste claude never showed: Enter there
-        # would pick an option or do nothing useful.
-        prompt = " Do you want to proceed?\n ❯ 1. Yes\n   2. No"
-        for screen in (prompt, claude_screen()):
-            with self.subTest(screen=screen[:30]):
-                with mock.patch.object(prv.time, "sleep"), mock.patch.object(
-                        self.console, "pane_screen", return_value=(screen, False)):
-                    with self.assertRaisesRegex(ValueError, "did not press Enter"):
-                        self.console.paste_and_enter("%5", "calc.py:1-2: Why?")
-                self.assertEqual(self.calls("send-keys"), [])
-
-    def test_pane_screen_reads_the_screen_with_its_colors(self):
-        self.console.pane_screen("%5")
-        self.assertEqual(self.calls("capture-pane")[0]["argv"][2:], ["capture-pane", "-p", "-e", "-t", "%5"])
-
     def get(self, path, headers=None):
         ctx = ssl.create_default_context(cafile=self.cert)
-        c = http.client.HTTPSConnection("127.0.0.1", self.port, context=ctx, timeout=10)
-        self.addCleanup(c.close)
-        c.request("GET", path, headers={"X-Prv-Token": "tok", **(headers or {})})
-        r = c.getresponse()
-        return r.status, r.read()
+        connection = http.client.HTTPSConnection("127.0.0.1", self.port, context=ctx, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("GET", path, headers={"X-Prv-Token": "tok", **(headers or {})})
+        response = connection.getresponse()
+        return response.status, response.read()
 
-    def ws(self, query="socket=/tmp/prv-test-own&pane=%251&cols=100&rows=30", origin=None, token="tok"):
-        """(status line, socket) of a websocket handshake to /api/console."""
-        ctx = ssl.create_default_context(cafile=self.cert)
-        s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", self.port), timeout=10), server_hostname="127.0.0.1")
-        self.addCleanup(s.close)
-        origin = origin or f"https://127.0.0.1:{self.port}"
-        s.sendall((f"GET /api/console?t={token}&{query} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
-                   f"Origin: {origin}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-        f = s.makefile("rb")
-        self.addCleanup(f.close)
-        status = f.readline().decode().strip()
-        headers = []
-        while (line := f.readline()) not in (b"\r\n", b""):
-            headers.append(line.decode().strip())
-        self.ws_headers = headers
-        return status, s, f
+    def runs(self, count=0):
+        """{"argv", "cwd", "env"} of each claude started, once at least count of them wrote their line."""
+        end = time.monotonic() + 10
+        while True:
+            try:
+                with open(self.log) as fh:
+                    runs = [json.loads(line) for line in fh]
+            except FileNotFoundError:
+                runs = []
+            if len(runs) >= count or time.monotonic() > end:
+                return runs
+            time.sleep(0.02)
 
-    @staticmethod
-    def frame(f):
-        b0, b1 = f.read(2)
-        n = b1 & 0x7F
-        if n == 126:
-            n = int.from_bytes(f.read(2), "big")
-        elif n == 127:
-            n = int.from_bytes(f.read(8), "big")
-        return b0 & 0x0F, f.read(n)
+    def started(self, count=0):
+        """The command line of each claude started, without the claude path."""
+        return [run["argv"] for run in self.runs(count)]
 
-    def until(self, f, text):
-        got = b""
-        while text.encode() not in got:
-            op, data = self.frame(f)
-            if op == 8:
-                self.fail(f"closed before {text!r}; got {got!r}")
-            got += data
-        return got
-
-    def test_panel_shows_the_pane_and_carries_input_and_resizes(self):
-        self.serve()
-        status, s, f = self.ws()
-        self.assertEqual(status, "HTTP/1.1 101 Switching Protocols")
-        self.assertIn("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", self.ws_headers)
-        self.until(f, "size 100x30")  # the size from the query, set before tmux starts
-        s.sendall(ws_client_frame(2, b"hi\r"))
-        self.until(f, "got:hi\r")
-        s.sendall(ws_client_frame(1, json.dumps({"resize": [120, 40]}).encode()))
-        self.until(f, "size 120x40")  # SIGWINCH reached the client: the PTY is its controlling terminal
-        s.sendall(ws_client_frame(9, b"png"))
-        self.assertEqual(self.frame(f), (10, b"png"))
-        call = self.calls("new-session")[0]
-        name = call["argv"][call["argv"].index("-s") + 1]
-        self.assertRegex(name, rf"\Aprv-console-{os.getpid()}-\d+\Z")
-        # "$0", the pane's own session: the panel's session $1, listed first, ends with its panel.
-        self.assertEqual(call["argv"], ["-S", "/tmp/prv-test-own", "new-session", "-t", "$0", "-s", name,
-                                        ";", "set-option", "-t", name, "destroy-unattached", "on",
-                                        ";", "set-option", "-t", name, "status", "off",
-                                        ";", "select-window", "-t", f"{name}:@1", ";", "select-pane", "-t", "%1"])
-        self.assertEqual((call["TMUX"], call["TERM"]), (None, "xterm-256color"))  # tmux refuses to nest under $TMUX
-        proc = self.console.procs[name]
-        s.sendall(ws_client_frame(8, (1000).to_bytes(2, "big")))
-        self.assertEqual(proc.wait(timeout=5), -signal.SIGTERM)  # closing the panel detaches the client
-        deadline = time.monotonic() + 5
-        while self.console.procs and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertEqual(self.console.procs, {})
-
-    def test_a_pane_that_ends_closes_the_panel(self):
-        self.serve()
-        status, s, f = self.ws()
-        self.until(f, "size")
-        s.sendall(ws_client_frame(2, b"quit"))
-        while (op := self.frame(f)[0]) != 8:
-            pass
-        self.assertEqual(op, 8)
-
-    def test_websocket_refusals(self):
-        self.serve()
-        self.assertTrue(self.ws(token="bad")[0].startswith("HTTP/1.0 403"))
-        self.assertTrue(self.ws(origin="https://evil.example")[0].startswith("HTTP/1.0 403"))
-        self.assertEqual(self.get("/api/console?t=tok", {"Origin": f"https://127.0.0.1:{self.port}"})[0], 400)
-        for query, error in (("socket=/tmp/other&pane=%251", "unknown tmux server"), ("socket=/tmp/prv-test-own&pane=%259", "can't find pane"),
-                             ("socket=/tmp/prv-test-own&pane=x", "bad pane")):
-            status, s, f = self.ws(query)
-            self.assertTrue(status.startswith("HTTP/1.1 101"))
-            op, data = self.frame(f)
-            self.assertEqual(op, 1)
-            self.assertIn(error, json.loads(data)["error"])
-            self.assertEqual(self.frame(f)[0], 8)
-        self.assertEqual(self.calls("new-session"), [])
-
-    def test_console_off_answers_404_and_meta_says_so(self):
-        self.serve(console=False)
-        self.assertTrue(self.ws()[0].startswith("HTTP/1.0 404"))
-        self.assertEqual(self.get("/api/console/panes")[0], 404)
-        self.assertFalse(json.loads(self.get("/api/meta")[1])["console"])
-
-    def test_panes_lists_only_prvs_server_and_ignores_a_goto_from_another_server(self):
-        self.serve()
-        sock_path = os.path.join(self.tmp, "tmux-sock")
-        srv = socket.socket(socket.AF_UNIX)
-        srv.bind(sock_path)
-        self.addCleanup(srv.close)
-        self.console.note(os.path.join(self.tmp, "a.txt"), "%3")  # not a socket: ignored
-        self.console.note(sock_path, "%3; rm")  # not a pane id: ignored
-        self.assertIsNone(self.console.last)
-        self.console.note("/tmp/prv-test-own", "%3")  # missing: ignored
-        self.assertIsNone(self.console.last)
-        # Another tmux server, such as the user's own: a panel there would add a session to their tmux.
-        self.console.note(sock_path, "%3")
-        self.assertIsNone(self.console.last)
-        r = json.loads(self.get("/api/console/panes")[1])
-        self.assertEqual({p["socket"] for p in r["panes"]}, {"/tmp/prv-test-own"})
-        self.assertEqual([(p["pane"], p["session"], p["name"], p["last"]) for p in r["panes"]],
-                         [("%1", "0", "the PR", False), ("%3", "work", "other\twith a tab", False)])
-        self.assertTrue(json.loads(self.get("/api/meta")[1])["console"])
+    def start_and_stop(self):
+        """One start of the review session, ended again so that the next start resumes it."""
+        self.chat.start()
+        self.chat.stop()  # the fake claude writes its argv line to $FAKE_CLAUDE_LOG before it reads stdin
 
     def review_env(self, **env):
         """Transcripts in a scratch CLAUDE_CONFIG_DIR, never ~/.claude."""
@@ -7893,54 +7504,775 @@ class ConsoleTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         return os.path.join(config, "projects", prv._project_name(self.work))
 
-    def started(self):
-        """The claude command line of each review session started, as argv."""
-        rows = [r["argv"] for r in self.calls("-d")]
-        return [shlex.split(a[-1]) for a in rows if {"new-session", "new-window"} & set(a)]
+    def wait_until(self, condition, timeout=10):
+        end = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > end:
+                self.fail("timed out")
+            time.sleep(0.02)
 
-    def test_no_review_session_starts_while_an_earlier_prvs_one_runs_in_the_users_tmux(self):
-        # A second claude resuming that conversation would write the same transcript.
+    def items(self, until, timeout=10):
+        """The chat's items once until(items) holds."""
+        end = time.monotonic() + timeout
+        while True:
+            items = self.chat.poll(self.chat.gen, 0, 0)["items"]
+            if until(items):
+                return items
+            if time.monotonic() > end:
+                self.fail(f"timed out; items: {items}")
+            time.sleep(0.02)
+
+    def ended(self, count=1):
+        """The chat's items once count turns ended."""
+        return self.items(lambda items: sum(item["kind"] == "end" for item in items) >= count)
+
+    # The review session's process.
+
+    def test_the_review_session_starts_headless_in_the_checkout_with_user_settings_only(self):
         self.review_env()
+        self.chat.start()
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
+            sid = json.load(fh)["session_id"]
+        run = self.runs(1)[0]
+        argv = run["argv"]
+        self.assertEqual(run["cwd"], self.work)
+        self.assertEqual(argv[:6], ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        # Permission prompts come to prv; the reviewed branch's .claude/settings.json does not load.
+        self.assertEqual(argv[argv.index("--permission-prompt-tool") + 1], "stdio")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "user")
+        self.assertEqual(argv[-2:], ["--session-id", sid])  # no transcript yet: a new session with that id
+        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
+        prompt = argv[argv.index("--append-system-prompt") + 1]
+        self.assertIn(context, prompt)
+        self.assertIn(prv.CHAT_RULES, prompt)
+        self.assertEqual(argv[argv.index("--settings") + 1], prv.state_hook_settings())  # the digest hook
+        with open(context) as fh:
+            text = fh.read()
+        self.assertIn(f"Range: {self.repo.base}..HEAD", text)
+        self.assertIn(" c1 (t, ", text)
+        self.assertEqual([(entry["id"], entry["kind"]) for entry in prv.load_session_log(self.repo.git_dir)],
+                         [(sid, "console")])
+        self.assertEqual(run["env"]["CLAUDE_CONFIG_DIR"], os.environ["CLAUDE_CONFIG_DIR"])
+        self.chat.start()  # running: nothing starts
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_a_parent_claude_codes_session_variables_do_not_reach_the_review_session(self):
+        parent = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_MESSAGING_TOKEN": "t",
+                  "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_PID": "1", "GIT_EDITOR": "true", "AI_AGENT": "claude"}
+        settings = {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "c")}
+        with mock.patch.dict(os.environ, {**parent, **settings}):
+            env = self.chat._env()
+        self.assertEqual(set(parent) & set(env), set())
+        self.assertEqual({name: env[name] for name in settings}, settings)
+        self.assertEqual(env[prv.CHAT_ENV], "1")  # the hook gives the chat panel's rules to this claude only
+        with mock.patch.dict(os.environ, {"GIT_EDITOR": "vim"}):  # the user's own, with no Claude Code around
+            os.environ.pop("CLAUDECODE", None)
+            self.assertEqual(self.chat._env()["GIT_EDITOR"], "vim")
+
+    def test_a_message_starts_the_session_and_its_answer_comes_in_order(self):
+        self.review_env()
+        self.assertEqual(self.chat.poll(None, 0, 0)["items"], [])
+        gen, seq, message_id = self.chat.send("hello")
+        items = self.ended()
+        self.assertEqual([(item["kind"], item.get("text"), item["turn"]) for item in items],
+                         [("note", f"prv started the review session {self.chat.sid[:8]}.", 0), ("user", "hello", 1),
+                          ("text", "echo: hello", 1), ("end", None, 1)])
+        # The item comes when claude takes the message, after the start note at seq 1.
+        self.assertEqual((gen, seq, items[1]["id"]), (self.chat.gen, 1, message_id))
+        self.assertEqual(items[-1], {"kind": "end", "interrupted": False, "error": None, "seq": 4, "turn": 1})
+        reply = self.chat.poll(gen, 4, 0)
+        self.assertEqual((reply["items"], reply["reset"]), ([], False))
+        self.assertEqual({key: reply["state"][key] for key in ("running", "busy", "pending", "cost")},
+                         {"running": True, "busy": False, "pending": [], "cost": 0.25})
+        # A page from before claude restarted, or from another prv, holds another gen: it gets every item again.
+        self.assertTrue(self.chat.poll("other", 4, 0)["reset"])
+        self.assertEqual(len(self.chat.poll("other", 4, 0)["items"]), 4)
+
+    def test_a_poll_waits_for_the_next_item(self):
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        gen, seq = self.chat.gen, self.chat.seq
+        started = time.monotonic()
+        self.assertEqual(self.chat.poll(gen, seq, 0.3)["items"], [])
+        self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        threading.Timer(0.2, lambda: self.chat.send("two")).start()
+        # The send first wakes the poll with busy and no item: claude echoes the message a moment later.
+        reply = self.chat.poll(gen, seq, 5)
+        self.assertTrue(reply["items"] or reply["state"]["busy"])
+        items = reply["items"] or self.chat.poll(gen, seq, 5)["items"]
+        self.assertEqual(items[0]["text"], "two")
+
+    def test_tool_calls_show_with_their_results_and_subagents_and_thinking_show_nothing(self):
+        self.review_env()
+        self.chat.send("tool")
+        items = self.ended()[2:]
+        self.assertEqual([item["kind"] for item in items], ["tool", "tool_result", "text", "end"])
+        self.assertEqual({key: items[0][key] for key in ("id", "name", "detail")}, {"id": "t2", "name": "Read", "detail": "a.txt"})
+        self.assertEqual(json.loads(items[0]["input"]), {"file_path": "a.txt"})
+        self.assertEqual((items[1]["id"], items[1]["text"], items[1]["is_error"]), ("t2", "two\n", False))
+
+    def test_a_permission_request_waits_for_the_reviewer_and_carries_the_answer_back(self):
+        self.review_env()
+        for allow, message, expected in ((True, None, {"behavior": "allow", "updatedInput": {"command": "rm -rf build"}}),
+                                         (False, None, {"behavior": "deny", "message": "The reviewer denied this in prv's chat panel."}),
+                                         (False, "not now", {"behavior": "deny", "message": "not now"})):
+            with self.subTest(allow=allow, message=message):
+                count = sum(item["kind"] == "end" for item in self.chat.poll(None, 0, 0)["items"])
+                self.chat.send("perm")
+                permission = self.items(lambda items: items[-1]["kind"] == "permission")[-1]
+                self.assertEqual({key: permission[key] for key in ("request_id", "tool", "detail", "description")},
+                                 {"request_id": "r1", "tool": "Bash", "detail": "rm -rf build", "description": "Remove the build folder"})
+                self.assertEqual(self.chat.blocker(), "claude waits for an answer in the chat panel")
+                self.assertEqual(self.chat.poll(self.chat.gen, self.chat.seq, 0)["state"]["pending"], ["r1"])
+                self.chat.decide("r1", allow, message)
+                with self.assertRaisesRegex(ValueError, "no such permission request"):
+                    self.chat.decide("r1", True)  # answered once
+                items = self.ended(count + 1)
+                got = next(item["text"] for item in reversed(items) if item["kind"] == "text")
+                self.assertEqual(json.loads(got[len("got "):]), {"subtype": "success", "request_id": "r1", "response": expected})
+                decided = next(item for item in reversed(items) if item["kind"] == "decided")
+                self.assertEqual((decided["allow"], decided["text"]), (allow, "allowed" if allow else
+                                                                       "denied" + (f": {message}" if message else "")))
+
+    def test_ask_user_question_takes_the_reviewers_answers(self):
+        self.review_env()
+        self.chat.send("ask")
+        permission = self.items(lambda items: items[-1]["kind"] == "permission")[-1]
+        self.assertEqual(permission["questions"], [
+            {"question": "Which fruits?", "header": "Fruit", "multiSelect": True,
+             "options": [{"label": "Apple", "description": "red"}, {"label": "Plum", "description": ""}]},
+            {"question": "Why?", "header": "Reason", "multiSelect": False, "options": [{"label": "Taste", "description": ""}]}])
+        for bad in ({"Who?": "me"}, {"Why?": 3}, {}, ["Apple"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "answers must map"):
+                self.chat.decide("q1", True, answers=bad)
+        self.chat.decide("q1", True, answers={"Which fruits?": "Apple, Plum", "Why?": "Taste"})
+        got = next(item["text"] for item in reversed(self.ended()) if item["kind"] == "text")
+        self.assertEqual(json.loads(got[len("got "):])["response"]["updatedInput"]["answers"],
+                         {"Which fruits?": "Apple, Plum", "Why?": "Taste"})
+
+    def test_a_request_prv_does_not_handle_gets_an_error_so_claude_goes_on(self):
+        self.review_env()
+        self.chat.send("odd")
+        got = next(item["text"] for item in reversed(self.ended()) if item["kind"] == "text")
+        self.assertEqual(json.loads(got[len("got "):]), {"subtype": "error", "request_id": "h1",
+                                                         "error": "prv does not handle 'hook_callback' requests"})
+
+    def test_interrupt_ends_the_turn_and_the_next_message_runs_in_the_same_claude(self):
+        self.review_env()
+        self.assertFalse(self.chat.interrupt())  # no turn runs
+        self.chat.send("slow")
+        self.items(lambda items: items[-1]["kind"] == "tool")
+        self.assertTrue(self.chat.interrupt())
+        items = self.ended()
+        self.assertEqual([item["kind"] for item in items[-2:]], ["note", "end"])
+        self.assertEqual((items[-2]["text"], items[-2].get("interrupted"), items[-1]["interrupted"], items[-1]["error"]),
+                         ("Interrupted.", True, True, None))
+        self.chat.send("again")
+        self.assertEqual(self.ended(2)[-2]["text"], "echo: again")
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_no_message_goes_while_claude_works_or_waits_for_an_answer(self):
+        # claude may take such a message into the running turn or run it as a turn with a result of its own.
+        self.review_env()
+        self.chat.send("slow")
+        self.items(lambda items: items[-1]["kind"] == "tool")
+        with self.assertRaisesRegex(prv.ChatBusy, "claude is working: wait for the end of its turn, or press Interrupt"):
+            self.chat.send("and this")
+        self.chat.interrupt()
+        self.ended()
+        self.chat.send("perm")
+        self.items(lambda items: items[-1]["kind"] == "permission")
+        with self.assertRaisesRegex(prv.ChatBusy, "claude waits for an answer in the chat panel: answer it first"):
+            self.chat.send("and this")
+        self.chat.decide("r1", True)
+        self.ended(2)
+        self.assertEqual([item["text"] for item in self.chat.poll(self.chat.gen, 0, 0)["items"] if item["kind"] == "user"],
+                         ["slow", "perm"])
+        self.chat.send("now this")
+        self.assertEqual(self.ended(3)[-2]["text"], "echo: now this")
+
+    def test_a_permission_card_shows_the_whole_input_that_allow_approves(self):
+        # A prompt injection could hide the dangerous part of a long command past a cut.
+        self.review_env()
+        for length, cut in ((10_000, False), (prv.CHAT_PERMISSION_INPUT, True)):
+            with self.subTest(length=length):
+                count = sum(item["kind"] == "end" for item in self.chat.poll(None, 0, 0)["items"])
+                self.chat.send(f"perm {length}")
+                permission = self.items(lambda items: items[-1]["kind"] == "permission")[-1]
+                self.assertEqual(permission["input_cut"], cut)
+                if not cut:
+                    self.assertEqual(json.loads(permission["input"])["command"], "rm -rf build #" + "x" * length)
+                else:  # the server refuses an Allow that a stale tab or a direct POST sends
+                    with self.assertRaisesRegex(ValueError, "too long to show"):
+                        self.chat.decide("r1", True)
+                    self.assertEqual(self.chat.poll(self.chat.gen, 0, 0)["state"]["pending"], ["r1"])
+                self.chat.decide("r1", False)
+                self.ended(count + 1)
+
+    def test_answers_allow_only_an_ask_user_question_request(self):
+        # The card of another tool shows its input, not questions: answers would allow an input too long to show.
+        self.review_env()
+        self.chat.send("permq")
+        permission = self.items(lambda items: items[-1]["kind"] == "permission")[-1]
+        self.assertTrue(permission["input_cut"])
+        with self.assertRaisesRegex(ValueError, "only an AskUserQuestion request takes answers"):
+            self.chat.decide("r1", True, answers={"Why?": "because"})
+        self.assertEqual(self.chat.poll(self.chat.gen, 0, 0)["state"]["pending"], ["r1"])
+        self.chat.decide("r1", False)
+        got = next(item["text"] for item in reversed(self.ended()) if item["kind"] == "text")
+        self.assertEqual(json.loads(got[len("got "):])["response"]["behavior"], "deny")
+
+    def test_no_message_goes_while_a_pull_moves_the_tree(self):
+        # Pull checks working() after it marks itself pulling; send() checks pulling after the message counts.
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        self.chat.pulling = lambda: True
+        self.assertEqual(self.chat.blocker(), prv.CHAT_PULLING)
+        with self.assertRaisesRegex(prv.ChatBusy, "a pull is moving the working tree"):
+            self.chat.send("two")
+        self.assertFalse(self.chat.working())
+        self.chat.pulling = lambda: False
+        self.chat.send("hang")
+        self.wait_until(self.chat.working)
+
+    def test_turns_a_terminal_claude_added_hold_messages_until_stop_resumes_the_conversation(self):
+        # The panel's claude sat idle while a claude resumed in a terminal added turns and exited. The panel's claude
+        # never read those turns: its answer would fork the transcript.
+        sid = self.saved_conversation([{"type": "user", "message": {"content": "start"}, "entrypoint": "sdk-cli"}])
+        transcript = os.path.join(self.review_env(), sid + ".jsonl")
+        self.chat.send("one")
+        self.ended()
+        with open(transcript, "a") as fh:  # prv's own claude: messages still go
+            fh.write(json.dumps({"type": "assistant", "entrypoint": "sdk-cli", "message": {"content": "ok"}}) + "\n")
+        self.chat.send("two")
+        self.ended(2)
+        with open(transcript, "a") as fh:
+            fh.write(json.dumps({"type": "user", "entrypoint": "cli", "message": {"content": "remember BANANA"}}) + "\n")
+        with self.assertRaisesRegex(prv.ChatBusy, "a claude in a terminal added turns .*press Stop, then send"):
+            self.chat.send("three")
+        self.assertEqual(self.chat.blocker(), prv.CHAT_TERMINAL_TURNS)
+        self.chat.stop()
+        self.chat.send("three")  # a new claude resumes the conversation with the terminal's turns
+        items = self.ended()
+        self.assertIn("remember BANANA", [item["text"] for item in items if item["kind"] == "user"])
+        self.assertEqual(items[-2]["text"], "echo: three")
+        self.assertEqual(len(self.runs(2)), 2)
+
+    def test_a_pull_waits_while_a_background_task_of_the_review_session_runs(self):
+        # A task outlives the turn that started it: a Pull would move the tree under it.
+        self.review_env()
+        self.chat.send("bg 0.6")
+        self.ended()
+        self.assertEqual(self.chat.poll(self.chat.gen, 0, 0)["state"]["background"], ["make"])
+        self.assertFalse(self.chat.poll(self.chat.gen, 0, 0)["state"]["busy"])
+        self.assertTrue(self.chat.working())
+        self.ended(2)
+        self.assertFalse(self.chat.working())
+
+    def test_a_background_agents_permission_request_outlives_other_turns(self):
+        # claude withdraws the requests of an interrupted turn itself; the result of another turn ends none.
+        self.review_env()
+        self.chat.send("agent")
+        self.ended(2)
+        self.assertEqual(self.chat.poll(self.chat.gen, 0, 0)["state"]["pending"], ["r9"])
+        self.assertEqual(self.chat.blocker(), "claude waits for an answer in the chat panel")
+        self.chat.decide("r9", True)
+        self.assertEqual(self.ended(3)[-2]["text"], "agent got allow")
+        self.assertIsNone(self.chat.blocker())
+
+    def test_a_turn_claude_starts_on_its_own_holds_the_session_busy(self):
+        # A background task that ends starts a turn prv did not send: Send waits, Interrupt can end the turn.
+        self.review_env()
+        self.chat.send("bg 0.2")
+        self.ended()
+        self.wait_until(lambda: self.chat.poll(self.chat.gen, 0, 0)["state"]["busy"])
+        self.assertEqual(self.chat.blocker(), "claude is working")
+        with self.assertRaises(prv.ChatBusy):
+            self.chat.send("now")
+        self.assertEqual(self.ended(2)[-2]["text"], "The background job finished.")
+        self.assertIsNone(self.chat.blocker())
+
+    def test_a_message_claude_never_takes_frees_the_session_and_keeps_its_text(self):
+        # claude echoes nothing for a message that an Interrupt dropped before claude took it, or that a
+        # UserPromptSubmit hook blocked. Left waiting for the echo, the session would stay busy for good.
+        self.review_env()
+        for text, reason, interrupt in (("blocked", "a hook blocked it, or claude -p has no such command", False),
+                                        ("dropped", "Interrupt came first", True)):
+            with self.subTest(text=text):
+                count = sum(item["kind"] == "end" for item in self.chat.poll(self.chat.gen, 0, 0)["items"])
+                self.chat.send(text)
+                if interrupt:
+                    self.assertTrue(self.chat.interrupt())
+                items = self.items(lambda items: items[-1].get("untaken"))
+                self.assertEqual(items[-1]["text"], f"claude did not take this message ({reason}): {text}")
+                self.assertEqual(sum(item["kind"] == "end" for item in items), count + 1)
+                self.assertNotIn(text, [item["text"] for item in items if item["kind"] == "user"])
+                self.assertIsNone(self.chat.blocker())
+                self.chat.send("next")
+                self.assertEqual(self.ended(count + 2)[-2]["text"], "echo: next")
+
+    def test_after_stop_only_a_message_typed_in_the_panel_starts_claude_again(self):
+        # The reviewer may resume the conversation in a terminal: a page question waiting for an idle session
+        # would start a second claude on it.
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        self.chat.stop()
+        self.assertEqual(self.chat.blocker(), prv.CHAT_STOPPED)
+        with self.assertRaisesRegex(prv.ChatBusy, "was stopped; send a message in the chat panel"):
+            self.chat.send("a page question", from_panel=False)
+        self.assertEqual(len(self.runs()), 1)
+        self.chat.send("typed")
+        self.assertEqual(len(self.runs(2)), 2)
+        self.assertIsNone(self.chat.blocker())
+        self.ended()  # the new claude reloads the items: the fake writes no transcript
+        self.chat.send("a page question", from_panel=False)  # running again: page questions go
+        self.assertEqual(self.ended(2)[-2]["text"], "echo: a page question")
+
+    def test_no_message_goes_to_a_claude_that_is_stopping(self):
+        # Stop closed claude's input and claude has not exited yet: a message then would fail on the closed input,
+        # or reach claude and get interrupted by Stop. A page question waits; a typed message stays in the box.
+        self.review_env(FAKE_CLAUDE_EXIT_DELAY="1")
+        self.chat.send("one")
+        self.ended()
+        proc = self.chat.proc
+        stopper = threading.Thread(target=self.chat.stop, daemon=True)
+        stopper.start()
+        self.wait_until(lambda: proc.stdin.closed)
+        self.assertIsNone(proc.poll())  # the fake waits a second before it exits
+        self.assertRegex(self.chat.blocker() or "", "is stopping")
+        for from_panel in (False, True):
+            with self.subTest(from_panel=from_panel), self.assertRaisesRegex(prv.ChatBusy, "is stopping"):
+                self.chat.send("two", from_panel=from_panel)
+        stopper.join(10)
+        self.items(lambda items: items[-1].get("text") == "The review session stopped.")
+        # claude exited while start() rewrote the context file for the claude it saw run.
+        with mock.patch.object(self.chat, "start"), self.assertRaisesRegex(prv.ChatBusy, "is stopping"):
+            self.chat.send("two", from_panel=False)
+        self.assertEqual([item["text"] for item in self.chat.poll(self.chat.gen, 0, 0)["items"] if item["kind"] == "user"],
+                         ["one"])
+        del os.environ["FAKE_CLAUDE_EXIT_DELAY"]  # the next claude exits at once
+        self.chat.send("three")
+        self.assertEqual(self.ended()[-2]["text"], "echo: three")
+        self.assertEqual(len(self.runs(2)), 2)
+
+    def test_an_interrupt_after_the_turns_end_does_not_mark_it_interrupted(self):
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        with self.chat.cond:  # interrupt() just before the result came
+            self.chat.interrupting = True
+        self.chat.send("two")
+        self.assertEqual(self.ended(2)[-1]["interrupted"], False)
+
+    def test_a_poll_wakes_when_claude_starts_a_turn_on_its_own(self):
+        # The turn's init adds no item; without the wake, the page shows "ready" until the turn's first reply.
+        self.review_env()
+        self.chat.send("bg 0.3")
+        self.ended()
+        reply = self.chat.poll(self.chat.gen, self.chat.seq, 5)
+        if not reply["state"]["busy"]:  # the task's end came first: background_tasks_changed, just before the init
+            self.assertEqual((reply["items"], reply["state"]["background"]), ([], []))
+            reply = self.chat.poll(self.chat.gen, self.chat.seq, 5, reply["state"]["tag"])
+        self.assertEqual((reply["items"], reply["state"]["busy"]), ([], True))
+
+    def test_a_poll_wakes_when_a_message_makes_the_session_busy(self):
+        # claude takes the message a while later: until then the page would show "ready" and enable Send.
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        gen, seq = self.chat.gen, self.chat.seq
+        threading.Timer(0.2, self.chat.send, ("late",)).start()
+        started = time.monotonic()
+        reply = self.chat.poll(gen, seq, 5)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual((reply["items"], reply["state"]["busy"]), ([], True))
+        self.assertEqual(self.ended(2)[-2]["text"], "echo: late")
+
+    def test_a_poll_wakes_when_stop_is_pressed_while_claude_does_not_run(self):
+        # Stop then only shows the resume command and holds back page questions: the status line says so.
+        self.review_env()
+        gen = self.chat.poll(None, 0, 0)["gen"]
+        threading.Timer(0.2, self.chat.stop).start()
+        started = time.monotonic()
+        reply = self.chat.poll(gen, 0, 5)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertTrue(reply["state"]["stopped"])
+
+    def test_a_poll_returns_at_once_for_a_state_the_page_has_not_seen(self):
+        # claude started a turn of its own between the page's two polls: the turn's init adds no item, so a poll
+        # that waited for a change from the state at its own start would show "ready" until the turn's first item.
+        self.review_env()
+        self.chat.send("bg 0.3 1.5")
+        self.ended()
+        seen = self.chat.poll(self.chat.gen, self.chat.seq, 0)["state"]
+        self.assertFalse(seen["busy"])
+        self.wait_until(lambda: self.chat.in_turn)
+        started = time.monotonic()
+        reply = self.chat.poll(self.chat.gen, self.chat.seq, 5, seen["tag"])
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual((reply["items"], reply["state"]["busy"]), ([], True))
+        self.assertNotEqual(reply["state"]["tag"], seen["tag"])
+        # A page that has seen the state now waits for the next change, here the turn's first item.
+        reply = self.chat.poll(self.chat.gen, self.chat.seq, 5, reply["state"]["tag"])
+        self.assertEqual(reply["items"][0]["text"], "The background job finished.")
+
+    def test_a_poll_wakes_when_a_start_fails(self):
+        self.review_env()
+        self.chat.claude = os.path.join(self.tmp, "no-such-claude")
+        gen = self.chat.poll(None, 0, 0)["gen"]
+        def failing_start():
+            with contextlib.suppress(ValueError):
+                self.chat.start()
+        threading.Timer(0.2, failing_start).start()
+        started = time.monotonic()
+        reply = self.chat.poll(gen, 0, 5)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertIn("cannot start claude", reply["state"]["error"])
+
+    def test_a_message_to_the_running_session_rewrites_the_context_file(self):
+        # New commits or a PR read since the start; a failed rewrite does not stop the message.
+        self.review_env()
+        text = ["first\n"]
+        self.chat.context = lambda: text[0]
+        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
+        self.chat.send("one")
+        self.ended()
+        text[0] = "second\n"
+        self.chat.send("two")
+        with open(context) as fh:
+            self.assertEqual(fh.read(), "second\n")
+        self.ended(2)
+
+        def broken():
+            raise prv.GitError("bad base")
+        self.chat.context = broken
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.chat.send("three")
+        self.assertIn("bad base", err.getvalue())
+        self.assertEqual(self.ended(3)[-2]["text"], "echo: three")
+
+    def test_a_slash_commands_output_comes_after_the_command_as_in_the_transcript(self):
+        # claude streams /cost's output before its echo; shown in that order, the output would sit in the previous
+        # reply's turn, and move to the command's own turn after a reload.
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        self.chat.send("/cost")
+        items = self.ended(2)[-3:]
+        self.assertEqual([(item["kind"], item.get("text"), item["turn"]) for item in items],
+                         [("user", "/cost", 2), ("text", "9% used", 2), ("end", None, 2)])
+        # The transcript has the output of a command claude never takes, such as /exit, in the turn before.
+        self.chat.send("/exit")
+        items = self.items(lambda items: items[-1].get("untaken"))[-3:]
+        self.assertEqual([item["kind"] for item in items], ["text", "end", "note"])
+        self.assertEqual(items[0]["text"], "no /exit here")
+        self.assertTrue(items[-1]["text"].startswith("claude did not take this message"))
+
+    def test_a_failed_turn_shows_claudes_error(self):
+        self.review_env()
+        self.chat.send("fail")
+        self.assertEqual(self.ended()[-1]["error"], "claude stopped after too many turns")
+
+    def test_a_claude_that_exits_shows_why_and_the_next_message_resumes_it(self):
+        self.review_env()
+        self.chat.send("crash")
+        items = self.items(lambda items: items[-1]["kind"] == "note" and items[-1].get("error"))
+        self.assertEqual(items[-1]["text"], "The review session ended: claude exited with code 3: boom: the API is down.")
+        state = self.chat.poll(self.chat.gen, self.chat.seq, 0)["state"]
+        self.assertEqual((state["running"], state["busy"], state["error"]),
+                         (False, False, "claude exited with code 3: boom: the API is down"))
+        self.assertIsNone(self.chat.blocker())
+        sid = self.chat.sid
+        projects = prv.claude_projects_dirs(self.work)[0]  # claude wrote the transcript with the first message
+        os.makedirs(projects, exist_ok=True)
+        with open(os.path.join(projects, sid + ".jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "user", "message": {"content": "crash"}}) + "\n")
+        self.chat.send("back")
+        self.assertEqual(self.started(2)[1][-2:], ["--resume", sid])
+        # The items start again from the transcript: a page gets them with "reset".
+        items = self.ended()
+        self.assertEqual([(item["kind"], item.get("text")) for item in items],
+                         [("user", "crash"), ("note", f"prv resumed the review session {sid[:8]}."), ("user", "back"),
+                          ("text", "echo: back"), ("end", None)])
+
+    def test_stop_ends_claude_and_names_the_command_that_resumes_the_conversation(self):
+        self.review_env()
+        self.assertIsNone(self.chat.stop())  # no conversation yet
+        self.chat.send("slow")  # stop interrupts a running turn first
+        self.items(lambda items: items[-1]["kind"] == "tool")
+        command = self.chat.stop()
+        # With prv's settings: the reviewed branch's .claude/settings.json stays out in the terminal too.
+        self.assertEqual(command, f"cd {shlex.quote(self.work)} && CLAUDE_CONFIG_DIR="
+                                  f"{shlex.quote(os.environ['CLAUDE_CONFIG_DIR'])} claude --setting-sources user "
+                                  f"--settings {shlex.quote(prv.state_hook_settings())} --resume {self.chat.sid}")
+        items = self.items(lambda items: items[-1]["kind"] == "note" and items[-1]["text"] == "The review session stopped.")
+        self.assertFalse(any(item.get("error") for item in items))
+        self.assertFalse(self.chat.poll(self.chat.gen, 0, 0)["state"]["running"])
+        with self.assertRaisesRegex(ValueError, "no such permission request"):
+            self.chat.decide("r1", True)
+
+    def test_stop_ends_a_claude_that_no_longer_reads_its_input(self):
+        # A message larger than the pipe then blocks its write, holding write_lock; Stop must not wait for it.
+        self.review_env()
+        self.chat.send("hang")
+        self.ended()
+        proc = self.chat.proc
+        self.addCleanup(prv.Chat._kill, proc)  # runs before close(), which a regression would block
+        unblocked_writes = []
+
+        def send_large():
+            with contextlib.suppress(ValueError):
+                self.chat.send("x" * 1_000_000)
+                unblocked_writes.append("the write went through")
+        sender = threading.Thread(target=send_large, daemon=True)
+        sender.start()
+        self.wait_until(lambda: self.chat.unechoed)  # the write is under way
+        stopper = threading.Thread(target=self.chat.stop, kwargs={"timeout": 0.5}, daemon=True)
+        stopper.start()
+        stopper.join(10)
+        self.assertFalse(stopper.is_alive())
+        sender.join(10)
+        self.assertEqual((sender.is_alive(), unblocked_writes), (False, []))  # the kill ended the blocked write
+        self.items(lambda items: items[-1].get("text") == "The review session stopped.")
+
+    def test_a_message_right_after_stop_starts_a_new_claude(self):
+        # A tool command claude left running holds stderr, so the gone claude stays self.proc while _read_stdout()
+        # waits for the stderr reader.
+        self.review_env()
+        self.chat.send("linger")
+        self.ended()
+        stopped = time.monotonic()
+        self.chat.stop()
+        self.chat.send("back")
+        self.assertEqual(self.ended()[-2]["text"], "echo: back")
+        self.assertEqual(len(self.runs(2)), 2)
+        # The tool command writes to stderr after the new start: that line is not the new claude's.
+        time.sleep(max(0.0, stopped + 1.5 - time.monotonic()))
+        self.assertNotIn("late", list(self.chat.stderr))
+
+    def test_a_message_claude_never_took_keeps_its_text_when_a_new_claude_starts_at_once(self):
+        # The tool command holds stderr, so _read_stdout() of the exited claude has not ended its messages yet when
+        # the next message starts a new claude.
+        self.review_env()
+        self.chat.send("linger")
+        self.ended()
+        gone = self.chat.proc
+        self.chat.send("vanish")
+        gone.wait(10)
+        self.chat.send("back")
+        self.assertEqual(self.ended()[-2]["text"], "echo: back")
+        self.assertIn("claude ended before it took this message: vanish",
+                      [item["text"] for item in self.chat.items if item["kind"] == "note"])
+
+    def test_a_new_session_id_from_claude_is_kept_in_console_json(self):
+        self.review_env()
+        new = str(uuid.uuid4())
+        with mock.patch.dict(os.environ, {"FAKE_CLAUDE_NEW_SID": new}):
+            self.chat.send("hi")
+            self.ended()
+        first = self.started(1)[0][-1]  # the --session-id prv started claude with
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved, {"session_id": new, "conversation": first})  # the conversation's first id stays
+        self.assertEqual(self.chat.sid, new)
+
+    def test_the_conversation_shows_from_the_transcript_before_claude_starts(self):
+        sid = self.saved_conversation([{"type": "user", "message": {"content": "review it"}, "origin": {"kind": "human"}},
+                                       {"type": "assistant", "message": {"content": [{"type": "text", "text": "**Problem 1: x.**"}]}},
+                                       "not json", {"type": "user", "message": {"content": "next?"}}])
+        reply = self.chat.poll(None, 0, 0)
+        self.assertEqual([(item["kind"], item["text"], item["turn"]) for item in reply["items"]],
+                         [("user", "review it", 1), ("text", "**Problem 1: x.**", 1), ("user", "next?", 2)])
+        self.assertEqual((reply["reset"], reply["state"]["running"], reply["state"]["resumable"]), (True, False, True))
+        self.assertIn(f" --resume {sid}", self.chat.stop())  # Stop shows the command without starting claude
+        self.assertEqual(self.runs(), [])
+
+    def test_a_transcript_longer_than_the_items_kept_keeps_its_message_numbers(self):
+        # The page shows "You · N" and, when the first item is not turn 1's prompt, that earlier messages are not shown.
+        self.saved_conversation([entry for turn in range(1, 5) for entry in (
+            {"type": "user", "message": {"content": f"q{turn}"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": f"a{turn}"}]}})])
+        with mock.patch.object(prv, "CHAT_ITEMS", 5):
+            items = self.chat.poll(None, 0, 0)["items"]
+        self.assertEqual([(item["turn"], item["text"]) for item in items],
+                         [(2, "a2"), (3, "q3"), (3, "a3"), (4, "q4"), (4, "a4")])
+        with self.chat.cond:  # a message sent next goes on from the transcript's turns
+            self.chat._add({"kind": "user", "text": "q5"})
+        self.assertEqual(self.chat.items[-1]["turn"], 5)
+
+    def test_an_unreadable_transcript_shows_as_an_error_note(self):
+        sid = self.saved_conversation([{}])
+        real_open = open
+
+        def failing_open(path, *args, **kwargs):
+            if str(path).endswith(sid + ".jsonl") and "rb" in args:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, *args, **kwargs)
+        with mock.patch("builtins.open", failing_open):
+            items = self.chat.poll(None, 0, 0)["items"]
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["error"])
+        self.assertIn("cannot read the conversation's transcript", items[0]["text"])
+
+    def test_a_claude_that_cannot_start_names_why(self):
+        self.review_env()
+        self.chat.claude = os.path.join(self.tmp, "no-such-claude")
+        with self.assertRaisesRegex(ValueError, "cannot start claude: .*No such file"):
+            self.chat.send("hi")
+        self.assertIn("cannot start claude", self.chat.poll(self.chat.gen, 0, 0)["state"]["error"])
+
+    def test_starting_rewrites_the_context_and_a_failure_names_why(self):
+        self.review_env()
+        text = ["no PR yet\n"]
+        self.chat.context = lambda: text[0]
+        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
+        for value in ("no PR yet\n", "the PR\n"):
+            text[0] = value
+            self.start_and_stop()
+            with open(context) as fh:
+                self.assertEqual(fh.read(), value)
+
+        def broken():
+            raise prv.GitError("bad base")
+        self.chat.context = broken
         self.serve()
-        os.environ["FAKE_TMUX_LEGACY_REVIEW"] = self.console.review_key()
-        with self.assertRaisesRegex(ValueError, r"still runs in your own tmux \(pane %7, .*type /exit there"):
-            prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
-        self.assertEqual(self.started(), [])
-        del os.environ["FAKE_TMUX_LEGACY_REVIEW"]  # exited: its server lists no review pane, or no longer runs
-        r = prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
-        self.assertEqual(r, {"socket": "/tmp/prv-test-own", "pane": "%8"})
+        with self.assertRaisesRegex(ValueError, "bad base"):  # a 400 with the reason, not a dropped connection
+            prv.call_server(self.base, "tok", "/api/chat/send", {"text": "hi"}, self.pem)
+        self.assertEqual(self.chat.poll(None, 0, 0)["state"]["error"], "bad base")
 
-    def test_no_review_session_starts_while_an_earlier_prvs_one_runs_on_tmuxs_default_server(self):
-        # That prv used tmux's default server; this one runs inside another server, $TMUX's.
-        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key())
-        with self.assertRaisesRegex(ValueError, r"still runs in your own tmux \(pane %4, "):
-            self.console.review_session()
-        self.assertEqual(self.started(), [])
+    # Which conversation the review session resumes, and when another claude holds it.
 
-    def test_the_refusal_names_the_claude_session_running_there(self):
-        # console.json holds another id, which may be stale: the refusal names only the id from the pane process's
-        # sessions file.
-        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID="4242")
-        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
-        with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
-            json.dump({"session_id": "11111111-2222-3333-4444-555555555555"}, fh)
-        server_pattern = re.escape(os.path.realpath(prv.tmux_socket("default")))
-        # No sessions file for the pane's process: no id, as console.json's may be stale. The tmux session is the
-        # pane's own, as tmux lists it.
-        with self.assertRaisesRegex(ValueError, rf"tmux \(pane %4, tmux session prv-review-x, "
-                                                rf"tmux server {server_pattern}\): type /exit there"):
-            self.console.review_session()
+    def test_the_refusal_points_at_an_earlier_prvs_terminal_review_session(self):
+        if prv.proc_start_time(os.getpid()) is None:
+            self.skipTest("needs /proc")
+        first, _ = self.fork_transcripts(original_last=True)
         sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
         os.makedirs(sessions)
-        with open(os.path.join(sessions, "4242.json"), "w") as fh:
-            json.dump({"pid": 4242, "sessionId": "66666aaa-2222-3333-4444-555555555555"}, fh)
-        with self.assertRaisesRegex(ValueError, r"\(claude session 66666a, pane %4, "):
-            self.console.review_session()
-        with open(os.path.join(sessions, "4242.json"), "w") as fh:  # a broken sessions file names no id
-            fh.write("{bad")
-        with self.assertRaisesRegex(ValueError, r"tmux \(pane %4, "):
-            self.console.review_session()
+        with open(os.path.join(sessions, "1.json"), "w") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": first, "procStart": prv.proc_start_time(os.getpid()),
+                       "kind": "interactive"}, fh)
+        tmux_dir = os.path.join(self.tmp, "tmux")
+        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": tmux_dir}):
+            with self.assertRaisesRegex(ValueError, r"type /exit there, then send your message again\.$"):
+                self.chat.start()
+            os.makedirs(os.path.dirname(prv.tmux_socket("prv")))
+            open(prv.tmux_socket("prv"), "w").close()
+            with self.assertRaisesRegex(ValueError, rf"open it with `tmux -L prv attach -t prv-review-"
+                                                    rf"{self.chat.review_key()}`\.$"):
+                self.chat.start()
         self.assertEqual(self.started(), [])
+
+    def saved_conversation(self, entries):
+        """A new session id that console.json names, whose transcript holds entries (a str is a raw line)."""
+        projects = self.review_env()
+        os.makedirs(projects, exist_ok=True)
+        sid = str(uuid.uuid4())
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
+            json.dump({"session_id": sid}, fh)
+        with open(os.path.join(projects, sid + ".jsonl"), "w") as fh:
+            fh.write("".join((entry if isinstance(entry, str) else json.dumps(entry)) + "\n" for entry in entries))
+        return sid
+
+    def write_sessions_file(self, sessions, pid, sid, proc_start):
+        """<sessions>/<pid>.json: Claude Code's record that the process pid runs session sid."""
+        os.makedirs(sessions, exist_ok=True)
+        with open(os.path.join(sessions, f"{pid}.json"), "w") as fh:
+            json.dump({"pid": pid, "sessionId": sid, "procStart": proc_start, "kind": "interactive"}, fh)
+
+    def test_the_end_of_a_message_claude_took_keeps_an_interrupt_of_the_next_one(self):
+        # claude ends message one after its turn's result: the reviewer may have sent two and pressed Interrupt then.
+        proc = object()
+        events = [{"type": "command_lifecycle", "command_uuid": "m1", "state": "completed"},
+                  {"type": "system", "subtype": "init"},
+                  {"type": "user", "isReplay": True, "uuid": "m2", "message": {"content": "two"}},
+                  {"type": "result", "subtype": "error_during_execution", "is_error": True}]
+        with self.chat.cond:
+            self.chat.proc, self.chat.unechoed, self.chat.interrupting = proc, {"m2": "two"}, True
+        for event in events:
+            self.chat._on_event(proc, event)
+        with self.chat.cond:
+            self.chat.proc = None
+        self.assertEqual([(item["kind"], item.get("interrupted"), item.get("error")) for item in self.chat.items],
+                         [("user", None, None), ("end", True, None)])
+
+    def test_an_interrupt_that_ended_no_turn_does_not_mark_the_next_turn_interrupted(self):
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        self.chat.send("dropped-quietly")
+        self.assertTrue(self.chat.interrupt())
+        self.items(lambda items: items[-1].get("untaken"))
+        self.chat.send("fail")
+        end = self.ended(2)[-1]
+        self.assertEqual((end["interrupted"], end["error"]), (False, "claude stopped after too many turns"))
+
+    def test_a_page_question_waits_while_a_terminal_claude_holds_the_conversation_and_prvs_does_not_run(self):
+        # A typed message gets start()'s refusal, which names how to end that claude.
+        if prv.proc_start_time(os.getpid()) is None:
+            self.skipTest("needs /proc")
+        sid = self.saved_conversation([{"type": "user", "message": {"content": "hi"}, "origin": {"kind": "human"}}])
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        self.write_sessions_file(sessions, os.getpid(), sid, prv.proc_start_time(os.getpid()))
+        self.assertRegex(self.chat.blocker(), f"another claude also runs the review conversation \\(pid {os.getpid()}\\)")
+        with self.assertRaisesRegex(ValueError, "type /exit there"):
+            self.chat.send("typed")
+        self.assertEqual(self.runs(), [])
+
+    def test_a_claude_resumed_next_to_the_running_one_holds_back_messages(self):
+        # A terminal claude --resume while prv's claude runs: two claudes on one transcript split the conversation.
+        if prv.proc_start_time(os.getpid()) is None:
+            self.skipTest("needs /proc")
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
+        proc = self.chat.proc
+        self.write_sessions_file(sessions, proc.pid, self.chat.sid, prv.proc_start_time(proc.pid))  # prv's own claude
+        self.chat.send("two")
+        self.ended(2)
+        self.write_sessions_file(sessions, os.getpid(), self.chat.sid, prv.proc_start_time(os.getpid()))
+        with self.assertRaisesRegex(prv.ChatBusy, f"another claude also runs the review conversation \\(pid {os.getpid()}\\)"):
+            self.chat.send("three")
+        # A page question waits, and the context file is left alone while it waits.
+        self.assertRegex(self.chat.blocker(), "another claude also runs")
+        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
+        before = os.stat(context).st_mtime_ns
+        with self.assertRaises(prv.ChatBusy):
+            self.chat.send("a page question", from_panel=False)
+        self.assertEqual(os.stat(context).st_mtime_ns, before)
+
+    def test_stop_and_close_during_a_start_end_the_claude_it_starts(self):
+        # A start under way clears the stop flags once its claude runs: that claude would go on after Stop.
+        self.review_env()
+        write_context = self.chat._write_context
+        for end in (self.chat.stop, self.chat.close):
+            with self.subTest(end=end.__name__):
+                entered, release = threading.Event(), threading.Event()
+
+                def slow_write_context():
+                    entered.set()
+                    release.wait(10)
+                    return write_context()
+                self.chat._write_context = slow_write_context
+                starter = threading.Thread(target=self.chat.start, daemon=True)
+                starter.start()
+                entered.wait(10)
+                ender = threading.Thread(target=end, daemon=True)
+                ender.start()
+                time.sleep(0.1)
+                release.set()
+                starter.join(10)
+                ender.join(20)
+                self.items(lambda items: items[-1].get("text") == "The review session stopped.")
+                state = self.chat.poll(self.chat.gen, 0, 0)["state"]
+                self.assertEqual((state["running"], state["stopped"]), (False, True))
+        self.assertEqual(len(self.runs(2)), 2)
+        with self.assertRaisesRegex(ValueError, "prv is shutting down"):
+            self.chat.start()
 
     def test_the_refusal_ignores_a_sessions_file_whose_process_start_time_differs(self):
         # A crashed claude leaves its file behind; a later process, such as a shell, may get the same pid.
@@ -7948,28 +8280,47 @@ class ConsoleTest(unittest.TestCase):
         running = prv.proc_start_time(pid)
         if running is None:
             self.skipTest("needs /proc")
-        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID=str(pid))
+        first, _ = self.fork_transcripts(original_last=True)
         sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
-        os.makedirs(sessions)
-        for start, shown in ((str(int(running) - 1), ""), (running, "claude session 66666a, ")):
-            with open(os.path.join(sessions, f"{pid}.json"), "w") as fh:
-                json.dump({"pid": pid, "sessionId": "66666aaa-2222-3333-4444-555555555555", "procStart": start}, fh)
-            with self.assertRaisesRegex(ValueError, rf"tmux \({shown}pane %4, "):
-                self.console.review_session()
+        self.write_sessions_file(sessions, pid, first, str(int(running) - 1))
+        self.start_and_stop()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+        self.write_sessions_file(sessions, pid, first, running)
+        with self.assertRaisesRegex(ValueError, rf"still runs in another claude, session {first[:8]} \(pid {pid}\)"):
+            self.chat.start()
+        self.assertEqual(len(self.started()), 1)
 
     def test_the_refusal_ignores_a_sessions_file_whose_process_is_gone(self):
-        # A pane kept after its claude crashed: the file stays, the process does not.
         if prv.proc_start_time(os.getpid()) is None:
             self.skipTest("needs /proc")
+        first, _ = self.fork_transcripts(original_last=True)
         ended = subprocess.Popen(["true"])
         ended.wait()
-        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID=str(ended.pid))
-        sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
-        os.makedirs(sessions)
-        with open(os.path.join(sessions, f"{ended.pid}.json"), "w") as fh:
-            json.dump({"pid": ended.pid, "sessionId": "66666aaa-2222-3333-4444-555555555555", "procStart": "1"}, fh)
-        with self.assertRaisesRegex(ValueError, r"tmux \(pane %4, "):
-            self.console.review_session()
+        self.write_sessions_file(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions"), ended.pid, first, "1")
+        self.start_and_stop()
+        self.assertEqual(self.started()[0][-2:], ["--resume", first])
+
+    def test_a_config_folder_relative_to_the_checkout_holds_the_transcripts_and_the_sessions_files(self):
+        # prv starts claude in the checkout, so a relative CLAUDE_CONFIG_DIR is under it.
+        if prv.proc_start_time(os.getpid()) is None:
+            self.skipTest("needs /proc")
+        self.review_env(CLAUDE_CONFIG_DIR="claude-relative")
+        config = os.path.join(self.work, "claude-relative")
+        self.addCleanup(shutil.rmtree, config, True)
+        self.start_and_stop()
+        run = self.runs(1)[0]
+        self.assertEqual(run["env"]["CLAUDE_CONFIG_DIR"], config)
+        sid = run["argv"][-1]
+        projects = prv.claude_projects_dirs(self.work)[0]
+        self.assertEqual(os.path.dirname(projects), os.path.join(config, "projects"))
+        self.assertIn(f"CLAUDE_CONFIG_DIR={config} claude --setting-sources user ", self.chat.resume_command())
+        # The transcript exists once claude wrote its first message; a claude in a terminal then holds it.
+        os.makedirs(projects, exist_ok=True)
+        with open(os.path.join(projects, sid + ".jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+        self.write_sessions_file(os.path.join(config, "sessions"), os.getpid(), sid, prv.proc_start_time(os.getpid()))
+        with self.assertRaisesRegex(ValueError, rf"still runs in another claude, session {sid[:8]} "):
+            self.chat.start()
 
     def test_proc_start_time_counts_the_fields_after_a_process_name_with_spaces_and_parentheses(self):
         # The name is field 2 and field 3 is the state "S". Fields 4 to 21 hold their own numbers, field 22 the
@@ -7979,141 +8330,6 @@ class ConsoleTest(unittest.TestCase):
             self.assertEqual(prv.proc_start_time(4242), "987654")
         with mock.patch("builtins.open", side_effect=FileNotFoundError):  # a gone process
             self.assertIsNone(prv.proc_start_time(4242))
-
-    def test_the_refusal_reads_the_sessions_file_in_a_config_folder_relative_to_the_checkout(self):
-        # An earlier prv started that claude in the checkout, with prv's CLAUDE_CONFIG_DIR.
-        self.review_env(FAKE_TMUX_DEFAULT_REVIEW=self.console.review_key(), FAKE_TMUX_PANE_PID="4242",
-                        CLAUDE_CONFIG_DIR="claude-relative")
-        sessions = os.path.join(self.console.root, "claude-relative", "sessions")
-        os.makedirs(sessions)
-        self.addCleanup(shutil.rmtree, os.path.join(self.console.root, "claude-relative"))
-        with open(os.path.join(sessions, "4242.json"), "w") as fh:
-            json.dump({"pid": 4242, "sessionId": "77777aaa-2222-3333-4444-555555555555"}, fh)
-        with self.assertRaisesRegex(ValueError, r"\(claude session 77777a, pane %4, "):
-            self.console.review_session()
-
-    def test_no_review_session_starts_while_the_users_tmux_cannot_say_whether_one_runs_there(self):
-        self.review_env(FAKE_TMUX_LEGACY_REVIEW="hangs")
-        with self.assertRaisesRegex(ValueError, r"cannot check your own tmux .*did not answer"):
-            self.console.review_session()
-        self.assertEqual(self.started(), [])
-
-    def test_a_parent_claude_codes_session_variables_do_not_reach_prvs_tmux_server(self):
-        # The client that starts the server gives the review claude its environment.
-        parent = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_MESSAGING_TOKEN": "t",
-                  "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_PID": "1", "GIT_EDITOR": "true", "AI_AGENT": "claude"}
-        settings = {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CONFIG_DIR": "/c"}
-        with mock.patch.dict(os.environ, {**parent, **settings}):
-            env = prv.Console._env()
-        self.assertEqual(set(parent) & set(env), set())
-        self.assertEqual({name: env[name] for name in settings}, settings)
-        with mock.patch.dict(os.environ, {"GIT_EDITOR": "vim"}):  # the user's own, with no Claude Code around
-            os.environ.pop("CLAUDECODE", None)
-            self.assertEqual(prv.Console._env()["GIT_EDITOR"], "vim")
-
-    def test_prvs_tmux_server_is_not_used_in_a_socket_folder_other_users_may_write_to(self):
-        # tmux -L refuses that folder, -S does not: another user could put a socket there that gets prv's commands.
-        folder = os.path.join(self.tmp, f"tmux-{os.getuid()}")
-        os.mkdir(folder)
-        os.chmod(folder, 0o777)
-        self.review_env(TMUX_TMPDIR=self.tmp, FAKE_TMUX_REVIEW="")
-        del os.environ["PRV_TMUX_SOCKET"]
-        console = prv.Console(self.work, "/opt/my claude", self.repo.git_dir, tmux=self.tmux)
-        os.environ["FAKE_TMUX_REVIEW"] = console.review_key()  # a review session runs there
-        with self.assertRaisesRegex(ValueError, r"unsafe for prv's tmux socket"):
-            console.review_session()
-        self.assertEqual(console.panes()["panes"], [])
-        self.assertFalse(os.path.exists(self.log))  # no tmux command ran, so none reached that socket
-        os.chmod(folder, 0o700)
-        self.assertEqual(console.review_session(), {"socket": os.path.join(folder, "prv"), "pane": "%5"})
-
-    def test_review_session_makes_the_socket_folder_only_its_user_may_use(self):
-        self.review_env(TMUX_TMPDIR=os.path.join(self.tmp, "run"))
-        del os.environ["PRV_TMUX_SOCKET"]
-        console = prv.Console(self.work, "/opt/my claude", self.repo.git_dir, tmux=self.tmux)
-        folder = os.path.join(self.tmp, "run", f"tmux-{os.getuid()}")
-        self.assertEqual(console.review_session(), {"socket": os.path.join(folder, "prv"), "pane": "%8"})
-        self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
-
-    def test_review_session_passes_a_checkout_folder_with_a_hash_to_tmux_literally(self):
-        # tmux expands -c and -n as formats: "#{host}" would become the host name, so claude would start elsewhere.
-        root = os.path.join(self.tmp, "c#{host}")
-        os.symlink(self.work, root)
-        self.review_env()
-        console = prv.Console(root, "/opt/my claude", self.repo.git_dir, tmux=self.tmux)
-        with mock.patch.object(prv, "claude_projects_dirs", lambda folder: [os.path.join(self.tmp, "projects")]):
-            console.review_session()
-        argv = self.calls("new-session")[0]["argv"]
-        self.assertEqual(argv[argv.index("-c") + 1:argv.index("-c") + 4],
-                         [os.path.join(self.tmp, "c##{host}"), "-n", "review c##{host}"])
-
-    def test_review_session_passes_a_checkout_folder_ending_in_a_semicolon_to_tmux_literally(self):
-        # tmux ends a command at an argument ending in ";", so the review session would never start.
-        root = os.path.join(self.tmp, "fix;")
-        os.symlink(self.work, root)
-        self.review_env()
-        console = prv.Console(root, "/opt/my claude", self.repo.git_dir, tmux=self.tmux)
-        with mock.patch.object(prv, "claude_projects_dirs", lambda folder: [os.path.join(self.tmp, "projects")]):
-            console.review_session()
-        argv = self.calls("new-session")[0]["argv"]
-        self.assertEqual(argv[argv.index("-c") + 1:argv.index("-c") + 4],
-                         [os.path.join(self.tmp, "fix\\;"), "-n", "review fix\\;"])
-
-    def test_review_session_unsets_where_claude_keeps_transcripts_unless_this_prv_sets_it(self):
-        # prv's tmux server has the environment of the prv that started it, which may have set CLAUDE_CONFIG_DIR.
-        self.review_env(CLAUDE_CODE_PROJECT_DIR_NAME="p")
-        del os.environ["CLAUDE_CONFIG_DIR"]
-        with mock.patch.object(prv, "claude_projects_dirs", lambda root: [os.path.join(self.tmp, "projects")]):
-            self.console.review_session()
-        cmd = self.started()[0]
-        self.assertEqual(cmd[:6], ["env", "-u", "CLAUDE_CONFIG_DIR", "-u", "CLAUDE_CODE_PROJECT_DIR_NAME",
-                                   "/opt/my claude"])
-
-    def test_prvs_tmux_options_add_to_tmuxs_terminal_features(self):
-        # Set without an index, an array option loses tmux's defaults, such as xterm's clipboard feature.
-        names = [name for name, _ in prv.PRV_TMUX_OPTIONS if name.startswith("terminal-")]
-        self.assertTrue(names)
-        for name in names:
-            self.assertRegex(name, r"\[\d+\]$")
-
-    def test_review_session_starts_in_the_checkout_and_is_found_again(self):
-        self.review_env()
-        self.serve()
-        r = prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
-        self.assertEqual(r, {"socket": "/tmp/prv-test-own", "pane": "%8"})
-        key = self.console.review_key()
-        call = self.calls("new-session")[0]
-        argv = call["argv"]
-        # prv's own server: no user config, and the options set before the window starts.
-        options = [arg for option in prv.PRV_TMUX_OPTIONS for arg in ("set-option", "-gq", *option, ";")]
-        self.assertEqual((call["config"], argv[:3 + len(options)]),
-                         (os.devnull, ["-S", "/tmp/prv-test-own", *options, "new-session"]))
-        self.assertEqual(argv[argv.index("-s") + 1], "prv-review-" + key)
-        self.assertEqual(argv[argv.index("-c") + 1:argv.index("-c") + 4], [self.work, "-n", "review work"])
-        with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
-            sid = json.load(fh)["session_id"]
-        cmd = self.started()[0]
-        self.assertEqual(cmd[:4], ["env", "-u", "CLAUDE_CODE_PROJECT_DIR_NAME",
-                                   "CLAUDE_CONFIG_DIR=" + os.environ["CLAUDE_CONFIG_DIR"]])
-        self.assertEqual(cmd[4:7], ["/opt/my claude", "-n", "prv review work"])
-        self.assertEqual(cmd[-2:], ["--session-id", sid])  # no transcript yet: a new session with that id
-        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
-        self.assertIn(context, cmd[cmd.index("--append-system-prompt") + 1])
-        self.assertEqual(cmd[cmd.index("--settings") + 1], prv.state_hook_settings())  # the digest hook
-        with open(context) as fh:
-            text = fh.read()
-        self.assertIn(f"Range: {self.repo.base}..HEAD", text)
-        self.assertIn(" c1 (t, ", text)
-        marks = [c["argv"][2:] for c in self.calls("set-option") if "-p" in c["argv"]]
-        self.assertEqual(marks, [["set-option", "-p", "-t", "%8", "@prv_review", key]])
-        self.assertEqual([(e["id"], e["kind"]) for e in prv.load_session_log(self.repo.git_dir)], [(sid, "console")])
-        # Running: found by its pane option, in its own prv-review-* session rather than a panel's; nothing starts.
-        os.environ["FAKE_TMUX_REVIEW"] = key
-        r = prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
-        self.assertEqual(r, {"socket": "/tmp/prv-test-own", "pane": "%5"})
-        self.assertEqual(len(self.started()), 1)
-        panes = json.loads(self.get("/api/console/panes")[1])["panes"]
-        self.assertEqual([p["pane"] for p in panes if p["review"]], ["%5"])
 
     def fork_transcripts(self, original_last):
         """console.json's session and a background job forked from it, as Claude Code writes them when the
@@ -8162,19 +8378,15 @@ class ConsoleTest(unittest.TestCase):
 
     def test_review_session_resumes_the_original_session_when_it_went_on_after_a_background_fork(self):
         first, _ = self.fork_transcripts(original_last=True)
-        with mock.patch.dict(os.environ, {"FAKE_TMUX_HAS": "1"}):  # its tmux session holds other windows
-            self.assertEqual(self.console.review_session(), {"socket": "/tmp/prv-test-own", "pane": "%8"})
-        argv = self.calls("new-window")[0]["argv"]
-        self.assertEqual(argv[argv.index("-t") + 1], f"=prv-review-{self.console.review_key()}:")
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
         self.assertEqual(self.saved_review_sid(), first)
 
     def test_review_session_resumes_the_background_job_when_it_went_on_after_the_fork(self):
         _, fork = self.fork_transcripts(original_last=False)
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", fork])
         self.assertEqual(self.saved_review_sid(), fork)
-        self.assertEqual(self.console.review_transcript(), self.console._transcript_path(fork))
 
     def test_review_session_refuses_while_a_background_job_holds_the_conversation(self):
         if prv.proc_start_time(os.getpid()) is None:  # the crashed claude's file below needs procStart checks
@@ -8187,17 +8399,16 @@ class ConsoleTest(unittest.TestCase):
         with open(os.path.join(sessions, "2.json"), "w") as fh:  # another conversation's live claude
             json.dump({"pid": os.getpid(), "sessionId": str(uuid.uuid4()),
                        "procStart": prv.proc_start_time(os.getpid())}, fh)
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
         with open(os.path.join(sessions, "3.json"), "w") as fh:
             json.dump({"pid": os.getpid(), "sessionId": fork, "procStart": prv.proc_start_time(os.getpid()),
                        "kind": "bg"}, fh)
-        # The review claude above ended: the fake tmux reports no review pane.
         with self.assertRaisesRegex(ValueError, rf"still runs in Claude Code's background job {fork[:8]} \(pid "
                                                 rf"{os.getpid()}\), which may hold a result or a question for you: "
                                                 rf"open it with `claude attach {fork[:8]}`\. To continue in this panel, "
-                                                rf"stop it with `claude stop {fork[:8]}`, then press Review session"):
-            self.console.review_session()
+                                                rf"stop it with `claude stop {fork[:8]}`, then send your message again"):
+            self.start_and_stop()
         self.assertEqual(len(self.started()), 1)
         self.assertEqual(self.saved_review_sid(), first)
 
@@ -8210,18 +8421,18 @@ class ConsoleTest(unittest.TestCase):
         for number, text in enumerate(odd, 1):
             with open(os.path.join(sessions, f"{number}.json"), "w") as fh:
                 fh.write(text)
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
         # A session named by a second continued-in record, with no transcript yet, runs in an interactive claude.
         job = str(uuid.uuid4())
-        with open(os.path.join(os.path.dirname(self.console._transcript_path(first)), first + ".jsonl"), "a") as fh:
+        with open(os.path.join(os.path.dirname(self.chat._transcript_path(first)), first + ".jsonl"), "a") as fh:
             fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": job}) + "\n")
         with open(os.path.join(sessions, "9.json"), "w") as fh:
             json.dump({"pid": os.getpid(), "sessionId": job, "procStart": prv.proc_start_time(os.getpid()),
                        "kind": "interactive"}, fh)
         with self.assertRaisesRegex(ValueError, rf"still runs in another claude, session {job[:8]} \(pid "
                                                 rf"{os.getpid()}\): type /exit there"):
-            self.console.review_session()
+            self.start_and_stop()
         self.assertEqual(len(self.started()), 1)
         self.assertEqual(self.saved_review_sid(), first)
 
@@ -8272,13 +8483,13 @@ class ConsoleTest(unittest.TestCase):
     def test_review_session_follows_the_conversation_back_from_a_saved_job(self):
         # After prv resumed the job, the user typed in the original again from a terminal.
         first, fork = self.fork_transcripts(original_last=False)
-        self.console.review_session()
+        self.start_and_stop()
         with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
             self.assertEqual(json.load(fh), {"session_id": fork, "conversation": first})
-        with open(self.console._transcript_path(first), "a") as fh:
+        with open(self.chat._transcript_path(first), "a") as fh:
             fh.write(json.dumps({"type": "user", "timestamp": "2026-12-12T10:00:00.000Z",
                                  "message": {"content": "back here"}}) + "\n")
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[1][-2:], ["--resume", first])
         with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
             self.assertEqual(json.load(fh), {"session_id": first, "conversation": first})
@@ -8289,7 +8500,7 @@ class ConsoleTest(unittest.TestCase):
         console_json = os.path.join(self.repo.git_dir, "prv", "console.json")
         with open(console_json, "w") as fh:
             json.dump({"session_id": fork}, fh)
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
         with open(console_json) as fh:
             self.assertEqual(json.load(fh), {"session_id": first, "conversation": first})
@@ -8299,7 +8510,7 @@ class ConsoleTest(unittest.TestCase):
         console_json = os.path.join(self.repo.git_dir, "prv", "console.json")
         with open(console_json, "w") as fh:
             json.dump({"session_id": fork}, fh)
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", fork])
         with open(console_json) as fh:  # the same session id, now with its conversation's first one
             self.assertEqual(json.load(fh), {"session_id": fork, "conversation": first})
@@ -8311,19 +8522,19 @@ class ConsoleTest(unittest.TestCase):
         console_json = os.path.join(self.repo.git_dir, "prv", "console.json")
         with open(console_json, "w") as fh:
             json.dump({"session_id": fork, "conversation": first}, fh)
-        os.remove(self.console._transcript_path(first))
+        os.remove(self.chat._transcript_path(first))
         sessions = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions")
         os.makedirs(sessions)
         with open(os.path.join(sessions, "1.json"), "w") as fh:
             json.dump({"pid": os.getpid(), "sessionId": fork, "procStart": prv.proc_start_time(os.getpid()),
                        "kind": "bg"}, fh)
         with self.assertRaisesRegex(ValueError, rf"background job {fork[:8]} "):
-            self.console.review_session()
+            self.start_and_stop()
         self.assertEqual(self.started(), [])
 
     def test_review_session_resumes_the_original_over_jobs_with_no_newer_turn(self):
         first, fork = self.fork_transcripts(original_last=True)
-        projects = os.path.dirname(self.console._transcript_path(first))
+        projects = os.path.dirname(self.chat._transcript_path(first))
         # crashed: a job that died after its first bookkeeping record; its transcript is the newest file. The
         # fork holds one user entry without a prompt, so it has no turn.
         crashed = str(uuid.uuid4())
@@ -8334,7 +8545,7 @@ class ConsoleTest(unittest.TestCase):
         with open(os.path.join(projects, crashed + ".jsonl"), "w") as fh:
             fh.write(json.dumps({"type": "custom-title", "customTitle": "prv review"}) + "\n")
         os.utime(os.path.join(projects, first + ".jsonl"), (time.time() - 1000,) * 2)
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
         self.assertEqual(self.saved_review_sid(), first)
 
@@ -8371,7 +8582,7 @@ class ConsoleTest(unittest.TestCase):
                    self.entry("assistant", "18:35:00", "the agent finished"), self.queued_prompt("18:35:30"),
                    self.entry("assistant", "18:36:00", "sure")]
         first, _ = self.write_fork(copied, resumed, copied + [self.entry("assistant", "19:00:00", "the job's report")])
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
 
     def compacted_fork(self, original_after, job_report_clock):
@@ -8386,7 +8597,7 @@ class ConsoleTest(unittest.TestCase):
 
     def test_review_session_resumes_a_job_that_went_on_when_its_copy_starts_after_the_last_prompt(self):
         _, fork = self.compacted_fork([], "19:00:00")
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", fork])
 
     def test_review_session_resumes_the_original_typed_in_after_the_fork_over_a_compacted_job(self):
@@ -8394,7 +8605,7 @@ class ConsoleTest(unittest.TestCase):
         went_on = [self.entry("user", "20:00:00", "and then?", origin={"kind": "human"}),
                    self.entry("assistant", "20:01:00", "then this")]
         first, _ = self.compacted_fork(went_on, "21:00:00")
-        self.console.review_session()
+        self.start_and_stop()
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
 
     def test_review_session_refuses_while_a_claude_resumed_a_fork_of_the_conversation(self):
@@ -8407,13 +8618,13 @@ class ConsoleTest(unittest.TestCase):
             json.dump({"pid": os.getpid(), "sessionId": other, "procStart": prv.proc_start_time(os.getpid()),
                        "kind": "interactive"}, fh)
         with mock.patch.object(prv, "forked_ids", return_value=[str(uuid.uuid4())]):
-            self.console.review_session()  # resumed another conversation: not a holder
+            self.start_and_stop()  # resumed another conversation: not a holder
         self.assertEqual(self.started()[0][-2:], ["--resume", first])
         # The error names the claude's own session, which the user sees in that claude, and the one it resumed.
         with mock.patch.object(prv, "forked_ids", return_value=[fork]), \
                 self.assertRaisesRegex(ValueError, rf"still runs in another claude, session {other[:8]} \(pid "
                                                    rf"{os.getpid()}, resumed from session {fork[:8]}\): type /exit"):
-            self.console.review_session()
+            self.start_and_stop()
         self.assertEqual(len(self.started()), 1)
 
     def test_forked_ids_reads_the_resume_options_of_a_process(self):
@@ -8458,67 +8669,36 @@ class ConsoleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, rf"still runs in a headless claude -p, session {fork[:8]} "
                                                 rf"\(pid {os.getpid()}\): wait for it to end or stop it with "
                                                 rf"`kill {os.getpid()}`"):
-            self.console.review_session()
+            self.start_and_stop()
         self.assertEqual(self.started(), [])
 
     def test_review_session_raises_for_a_transcript_it_cannot_read(self):
         first, fork = self.fork_transcripts(original_last=True)
         real_forks = prv.transcript_forks
         def unreadable(path):
-            if path == self.console._transcript_path(first):
+            if path == self.chat._transcript_path(first):
                 raise PermissionError(13, "Permission denied", path)
             return real_forks(path)
         # Skipping the transcript would hide the jobs it names, and prv could start next to a running one.
         with mock.patch.object(prv, "transcript_forks", unreadable), \
                 self.assertRaisesRegex(PermissionError, "Permission denied"):
-            self.console.review_session()
+            self.start_and_stop()
         self.assertEqual(self.started(), [])
 
     def test_review_session_refuses_a_conversation_with_more_than_100_sessions(self):
         first, fork = self.fork_transcripts(original_last=True)
         def add_jobs(count):
-            with open(self.console._transcript_path(first), "a") as fh:
+            with open(self.chat._transcript_path(first), "a") as fh:
                 fh.write("".join(json.dumps({"type": "continued-in", "continuedInSessionId": str(uuid.uuid4())})
                                  + "\n" for _ in range(count)))
         add_jobs(98)  # with first and fork, exactly 100 sessions
         # first twice, as _review_sid() seeds (conversation, saved): the duplicate is popped after the 100th session.
-        self.assertEqual(len(self.console._conversation_sessions(first, first)[1]), 100)
+        self.assertEqual(len(self.chat._conversation_sessions(first, first)[1]), 100)
         add_jobs(1)
-        console_json = re.escape(os.path.join(self.console.git_dir, "prv", "console.json"))
+        console_json = re.escape(os.path.join(self.chat.git_dir, "prv", "console.json"))
         with self.assertRaisesRegex(ValueError, rf"more than 100 sessions.*delete {console_json} to start"):
-            self.console.review_session()
+            self.start_and_stop()
         self.assertEqual(self.started(), [])
-
-    def test_review_session_starts_tmux_when_no_server_runs(self):
-        self.review_env(FAKE_TMUX_NOSERVER="1")
-        self.assertEqual(self.console.review_session()["pane"], "%8")
-        self.assertEqual(len(self.calls("new-session")), 1)
-
-    def test_opening_the_panel_rewrites_the_context_of_a_running_review_session(self):
-        # The page attaches to a running review pane without /api/console/review; the PR may arrive later.
-        self.review_env(FAKE_TMUX_REVIEW=self.console.review_key())
-        text = ["no PR yet\n"]
-        self.console.context = lambda: text[0]
-        self.serve()
-        context = os.path.join(self.repo.git_dir, "prv", "review-context.md")
-        for t in ("no PR yet\n", "the PR\n"):
-            text[0] = t
-            status, body = self.get("/api/console/panes")
-            self.assertEqual(status, 200)
-            self.assertEqual([p["pane"] for p in json.loads(body)["panes"] if p["review"]], ["%5"])
-            with open(context) as fh:
-                self.assertEqual(fh.read(), t)
-        self.assertEqual(self.calls("new-session") + self.calls("new-window"), [])
-
-        def broken():
-            raise prv.GitError("bad base")
-        self.console.context = broken  # the pane list still loads; the failure goes to stderr
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            status, body = self.get("/api/console/panes")
-        self.assertEqual((status, len(json.loads(body)["panes"])), (200, 3))
-        self.assertIn("bad base", err.getvalue())
-        with self.assertRaisesRegex(ValueError, "bad base"):  # a 400 with the reason, not a dropped connection
-            prv.call_server(self.base, "tok", "/api/console/review", {}, self.pem)
 
     def test_review_session_replaces_a_bad_console_json(self):
         self.review_env()
@@ -8529,7 +8709,7 @@ class ConsoleTest(unittest.TestCase):
                 fh.write(bad)
             with open(self.log, "w"):
                 pass
-            self.console.review_session()
+            self.start_and_stop()
             with open(path) as fh:  # or the next start makes yet another id, and never resumes
                 new_id = self.started()[0][-1]
                 self.assertEqual(json.load(fh), {"session_id": new_id, "conversation": new_id}, bad)
@@ -8543,58 +8723,72 @@ class ConsoleTest(unittest.TestCase):
         with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
             json.dump({"session_id": sid}, fh)
         open(os.path.join(projects, sid + ".jsonl"), "w").close()
-        self.console.review_session()
+        self.start_and_stop()
         cmd = self.started()[0]
         self.assertEqual(cmd[-2], "--session-id")
         self.assertNotEqual(cmd[-1], sid)
         with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
             self.assertEqual(json.load(fh), {"session_id": cmd[-1], "conversation": cmd[-1]})
 
-    @unittest.skipUnless(shutil.which("node"), "needs node")
-    def test_connecting_to_the_review_session_is_not_saved_as_a_pick(self):
-        # tmux reuses pane ids after a restart: a saved review pane's id would then win over the review session.
-        pre = ("(() => { const st = {}, el = {value: '0'}; globalThis.ls = {get: k => st[k] ?? null, set: (k, v) => { st[k] = v; }};"
-               "globalThis.$ = () => el; globalThis.TOKEN = 't'; globalThis.location = {host: 'h'};"
-               "globalThis.WebSocket = class {}; globalThis.setInterval = globalThis.clearInterval = () => 0;"
-               "globalThis.conDisconnect = globalThis.conFit = globalThis.conStatus = () => {};"
-               "globalThis.CON = {term: {cols: 80, rows: 24}, panes: [{socket: 's', pane: '%5', review: true},"
-               " {socket: 's', pane: '%3', review: false}]};"
-               "const out = []; for (const v of ['1', '0']) { el.value = v; conConnect(); out.push(st['prv:conpane']); }"
-               "return out; })()")
-        self.assertEqual(node_eval(pre, ["paneKey", "conConnect"]), ["s %3", ""])
+    # The server.
 
-    def test_paste_goes_into_the_chosen_pane_itself(self):
-        own = "/tmp/prv-test-own"
-        self.console.paste(own, "%1", "a.txt:1 why?")
-        buf = self.calls("load-buffer")[0]["argv"]
-        self.assertEqual(buf[:5], ["-S", own, "load-buffer", "-b", buf[4]])
-        self.assertEqual(self.calls("stdin")[0]["text"], "a.txt:1 why?")
-        self.assertEqual(self.calls("paste-buffer")[0]["argv"], ["-S", own, "paste-buffer", "-p", "-d", "-b", buf[4], "-t", "%1"])
-        with self.assertRaisesRegex(ValueError, "can't find pane"):
-            self.console.paste(own, "%9", "x")
-        self.assertEqual(len(self.calls("delete-buffer")), 1)  # a failed paste leaves no buffer behind
-        for sock, pane, text, error in (("/x", "%1", "x", "unknown tmux server"), (own, "%1; kill", "x", "bad pane"),
-                                        (own, "%1", "", "1 to"), (own, "%1", "x" * (prv.MAX_PASTE + 1), "1 to")):
-            with self.assertRaisesRegex(ValueError, error):
-                self.console.paste(sock, pane, text)
+    def test_chat_off_answers_404_and_meta_says_so(self):
+        self.serve(chat=False)
+        self.assertEqual(self.get("/api/chat")[0], 404)
+        with self.assertRaisesRegex(ValueError, "the chat panel is off"):
+            prv.call_server(self.base, "tok", "/api/chat/send", {"text": "hi"}, self.pem)
+        self.assertFalse(json.loads(self.get("/api/meta")[1])["chat"])
 
-    def test_goto_over_https_trusts_only_prvs_certificate_and_names_its_pane(self):
+    def test_the_routes_send_poll_answer_interrupt_and_stop(self):
+        self.review_env()
+        self.serve()
+        self.assertTrue(json.loads(self.get("/api/meta")[1])["chat"])
+        status, body = self.get("/api/chat?gen=&after=0&wait=0")
+        self.assertEqual((status, json.loads(body)["items"]), (200, []))
+        for bad in ({}, {"text": "  "}, {"text": 3}, {"text": "x" * (prv.CHAT_MESSAGE + 1)}):
+            with self.subTest(bad=str(bad)[:30]), self.assertRaisesRegex(ValueError, "the message must be text"):
+                prv.call_server(self.base, "tok", "/api/chat/send", bad, self.pem)
+        reply = prv.call_server(self.base, "tok", "/api/chat/send", {"text": "perm"}, self.pem)
+        self.assertEqual(set(reply), {"gen", "seq"})
+        self.items(lambda items: items[-1]["kind"] == "permission")
+        request = urllib.request.Request(self.base + "/api/chat/send", data=b'{"text": "more"}', method="POST",
+                                         headers={"X-Prv-Token": "tok", "Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as refused:  # a busy session: 409, the message stays in the box
+            urllib.request.urlopen(request, context=ssl.create_default_context(cafile=self.cert), timeout=10)
+        self.assertEqual(refused.exception.code, 409)
+        self.assertIn("answer it first", json.loads(refused.exception.read())["error"])
+        refused.exception.close()
+        with self.assertRaisesRegex(ValueError, "no such permission request"):
+            prv.call_server(self.base, "tok", "/api/chat/permission", {"request_id": "nope", "allow": True}, self.pem)
+        self.assertEqual(prv.call_server(self.base, "tok", "/api/chat/permission",
+                                         {"request_id": "r1", "allow": "yes", "message": "  "}, self.pem), {"answered": True})
+        got = next(item["text"] for item in reversed(self.ended()) if item["kind"] == "text")
+        self.assertEqual(json.loads(got[len("got "):])["response"]["behavior"], "deny")  # only true allows
+        status, body = self.get(f"/api/chat?gen={self.chat.gen}&after=0&wait=0")
+        self.assertEqual(json.loads(body)["state"]["busy"], False)
+        for query in ("after=x", "wait=nan", "wait=inf"):
+            self.assertEqual(self.get("/api/chat?" + query)[0], 400)
+        started = time.monotonic()  # a page that holds another state than the server's gets the state at once
+        status, body = self.get(f"/api/chat?gen={self.chat.gen}&after={self.chat.seq}&wait=5&state=old")
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual((status, json.loads(body)["items"]), (200, []))
+        self.assertEqual(prv.call_server(self.base, "tok", "/api/chat/interrupt", {}, self.pem), {"interrupted": False})
+        self.assertIn(" --resume ", prv.call_server(self.base, "tok", "/api/chat/stop", {}, self.pem)["command"])
+        self.assertEqual(self.get("/api/chat/nothing")[0], 404)
+        with self.assertRaisesRegex(ValueError, "not found"):
+            prv.call_server(self.base, "tok", "/api/chat/nothing", {}, self.pem)
+
+    def test_goto_over_https_trusts_only_prvs_certificate(self):
         self.serve()
         lock = prv.lock_instance(self.repo.git_dir)
         self.addCleanup(lock.close)
-        sock_path = os.path.join(self.tmp, "tmux-sock")
-        srv = socket.socket(socket.AF_UNIX)
-        srv.bind(sock_path)
-        self.addCleanup(srv.close)
         prv.write_server_file(self.repo.git_dir, "0.0.0.0", self.port, "tok", self.pem)
         cwd = os.getcwd()
         os.chdir(self.work)
         self.addCleanup(os.chdir, cwd)
-        with mock.patch.dict(os.environ, {"TMUX": f"{sock_path},1,0", "TMUX_PANE": "%5"}), \
-                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(prv.main(["goto", "a.txt:1"]), 0)
         self.assertIn("showing a.txt:1", out.getvalue())
-        self.assertIsNone(self.console.last)  # a goto from a tmux server other than prv's is not remembered
         other = os.path.join(self.tmp, "other")
         other_pem = prv.ensure_cert({"IP:127.0.0.1"}, other)[2]
         with self.assertRaisesRegex(ValueError, "cannot reach prv"):
@@ -8637,138 +8831,971 @@ class ConsoleTest(unittest.TestCase):
         self.assertEqual(r.status, 400)
         self.assertIn("prv serves https now", json.loads(r.read())["error"])
 
-    def test_shutdown_detaches_every_panel(self):
-        self.serve()
-        status, s, f = self.ws()
-        self.until(f, "size")
-        procs = list(self.console.procs.values())
-        self.console.close_all()
-        self.assertEqual([p.returncode for p in procs], [-signal.SIGTERM])
 
-    def test_deeply_nested_json_is_ignored_like_a_keepalive(self):
-        self.serve()
-        status, s, f = self.ws()
-        self.until(f, "size")
-        s.sendall(ws_client_frame(1, b"[" * 100000))  # json.loads raises RecursionError
-        s.sendall(ws_client_frame(2, b"hi\r"))
-        self.until(f, "got:hi\r")
+class ChatItemsTest(unittest.TestCase):
+    """chat_items(): transcript entries and stream events as the chat panel's items."""
 
-    def test_typing_while_the_pane_prints_keeps_the_tls_stream_whole(self):
-        # Output and input cross on one TLS connection; with two threads on it, and a socket timeout, it broke.
-        counted = os.path.join(self.tmp, "counted")
-        with mock.patch.dict(os.environ, {"FAKE_TMUX_FLOOD": counted}):
-            self.serve()
-            status, s, f = self.ws()
-            buf = f.read(len(f.peek()))  # what the header reads buffered; raw reads from here on
-            s.setblocking(False)  # one thread, as a browser: input goes out whenever the socket takes it
-            frame, sent, ops, end = ws_client_frame(2, b"y" * 50), 0, set(), time.monotonic() + 2
-            while 8 not in ops:
-                typing = time.monotonic() < end
-                r, w, _ = select.select([s], [s] if typing else [], [], 10)
-                if not (r or w or s.pending()):
-                    self.fail("the connection stalled")
-                with contextlib.suppress(ssl.SSLWantReadError, ssl.SSLWantWriteError):
-                    if w and typing:
-                        self.assertEqual(s.send(frame), len(frame))
-                        sent += 50
-                    if r or s.pending():
-                        data = s.recv(65536)
-                        self.assertTrue(data, "the server hung up")
-                        buf += data
-                if not typing and end:
-                    end = 0
-                    s.settimeout(10)
-                    s.sendall(ws_client_frame(2, b"!"))
-                    s.setblocking(False)
-                while len(buf) >= 2:  # the server's frames: unmasked, 2, 4 or 10 header bytes
-                    n, head = buf[1] & 0x7F, 2
-                    if n >= 126:
-                        head = 4 if n == 126 else 10
-                        n = int.from_bytes(buf[2:head], "big") if len(buf) >= head else 1 << 62
-                    if len(buf) < head + n:
-                        break
-                    ops.add(buf[0] & 0x0F)
-                    buf = buf[head + n:]
-        self.assertEqual(ops, {2, 8})
-        with open(counted) as fh:
-            self.assertEqual(fh.read(), str(sent))
+    def test_prompts_answers_tools_and_notes(self):
+        user = lambda content, **fields: {"type": "user", "message": {"content": content}, **fields}
+        cases = [
+            (user("why?"), [{"kind": "user", "text": "why?"}]),
+            (user([{"type": "text", "text": "why?"}]), [{"kind": "user", "text": "why?"}]),
+            (user("<pasted_content id='1'>x</pasted_content>"), [{"kind": "user", "text": "<pasted_content id='1'>x</pasted_content>"}]),
+            (user("<command-name>/exit</command-name>"), []),
+            (user("<task-notification>done"), []),
+            (user("why?", isMeta=True), []),
+            (user("why?", isSidechain=True), []),
+            (user("This session is being continued", isCompactSummary=True),
+             [{"kind": "note", "text": "The conversation was compacted here."}]),
+            (user([{"type": "text", "text": "[Request interrupted by user for tool use]"}]), [{"kind": "note", "text": "Interrupted.", "interrupted": True}]),
+            (user([{"type": "tool_result", "tool_use_id": "t1", "is_error": True,
+                    "content": [{"type": "text", "text": "no"}, {"type": "image"}]}]),
+             [{"kind": "tool_result", "id": "t1", "is_error": True, "text": "no\n[image]"}]),
+            ({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "x"}, {"type": "text", "text": "  "},
+                                                           {"type": "text", "text": "Yes."}, "odd"]}},
+             [{"kind": "text", "text": "Yes."}]),
+            ({"type": "assistant", "parent_tool_use_id": "t1", "message": {"content": [{"type": "text", "text": "sub"}]}}, []),
+            ({"type": "attachment", "attachment": {"type": "queued_command", "prompt": "and this", "commandMode": "prompt",
+                                                   "origin": {"kind": "human"}}}, [{"kind": "user", "text": "and this"}]),
+            ({"type": "attachment", "attachment": {"type": "queued_command", "prompt": "x", "commandMode": "prompt"}}, []),
+            # claude -p, as for the reviewer's message that claude took into its running turn
+            ({"type": "attachment", "attachment": {"type": "queued_command", "prompt": "and this", "commandMode": "prompt",
+                                                   "source_uuid": "u1"}}, [{"kind": "user", "text": "and this"}]),
+            # A slash command and its output, as claude -p records them; /exit is never taken.
+            (user("<command-name>/usage</command-name>\n  <command-message>usage</command-message>\n  <command-args>x</command-args>"),
+             [{"kind": "user", "text": "/usage x"}]),
+            ({"type": "system", "subtype": "local_command", "content": "<local-command-stdout>23% used</local-command-stdout>"},
+             [{"kind": "text", "text": "23% used"}]),
+            ({"type": "system", "subtype": "local_command", "content": "/exit"}, []),
+            ({"type": "system", "subtype": "turn_duration"}, []),
+            ("not an entry", []),
+            ({"type": "user", "message": "odd"}, []),
+        ]
+        for entry, expected in cases:
+            with self.subTest(entry=str(entry)[:60]):
+                self.assertEqual(prv.chat_items(entry), expected)
+        tool = prv.chat_items({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls", "x": "y" * 9000}}]}})[0]
+        self.assertEqual((tool["kind"], tool["id"], tool["name"], tool["detail"]), ("tool", "t1", "Bash", "ls"))
+        self.assertTrue(tool["input"].endswith("more characters)"))
+        self.assertLess(len(tool["input"]), prv.CHAT_TOOL_TEXT + 100)
 
-    def test_a_silent_page_is_dropped_and_keepalives_keep_it(self):
-        with mock.patch.object(prv, "WS_IDLE", 1.5):
-            self.serve()
-            status, s, f = self.ws()
-            self.until(f, "size")
-            for _ in range(10):  # 2 s: past the limit, with a keepalive every 0.2 s
-                s.sendall(ws_client_frame(1, b"{}"))
-                time.sleep(0.2)
-            s.sendall(ws_client_frame(2, b"hi\r"))
-            self.until(f, "got:hi\r")
-            self.assertEqual(len(self.console.procs), 1)
-            deadline = time.monotonic() + 5  # silent from here on
-            while self.console.procs and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertEqual(self.console.procs, {})
-            self.assertEqual(f.read(), b"")  # hung up
+    def test_a_message_that_starts_with_a_tag_stays_after_a_reload(self):
+        # claude 2.1.352 records a message from prv with promptSource "sdk" and no origin; the live stream shows it.
+        user = lambda content, **fields: {"type": "user", "message": {"content": content}, **fields}
+        self.assertEqual(prv.chat_items(user("<b>x</b> why?", promptSource="sdk")), [{"kind": "user", "text": "<b>x</b> why?"}])
+        self.assertEqual(prv.chat_items(user("<T> why?", origin={"kind": "human"})), [{"kind": "user", "text": "<T> why?"}])
+        # claude's own entries in tags stay out, as a task notification that starts a turn of its own
+        self.assertEqual(prv.chat_items(user("<task-notification>done", promptSource="system",
+                                             origin={"kind": "task-notification"})), [])
 
-    def test_goto_through_another_spelling_of_prvs_socket_marks_its_pane(self):
-        # The review session's $TMUX may spell prv's socket another way, as through a symlinked folder.
-        sock_dir = os.path.join(self.tmp, "real")
-        os.mkdir(sock_dir)
-        os.symlink(sock_dir, os.path.join(self.tmp, "link"))
-        srv = socket.socket(socket.AF_UNIX)
-        srv.bind(os.path.join(sock_dir, "prv"))
-        self.addCleanup(srv.close)
-        with mock.patch.dict(os.environ, {"PRV_TMUX_SOCKET": os.path.join(sock_dir, "prv")}):
-            console = prv.Console(self.work, "/opt/my claude", self.repo.git_dir, tmux=self.tmux)
-            console.note(os.path.join(self.tmp, "link", "prv"), "%3")
-            r = console.panes()
-        own = os.path.join(sock_dir, "prv")
-        self.assertEqual([(p["socket"], p["pane"], p["last"]) for p in r["panes"]], [(own, "%1", False), (own, "%3", True)])
-        self.assertEqual(console.sockets(), [own])
+    def test_a_command_that_expands_into_a_prompt_stays_a_message_after_a_reload(self):
+        # claude 2.1.352 records /since, a skill's command, with <command-message> first; claude -p gives it no
+        # promptSource and no origin. The live stream counts it as message N, so a reload must count it too.
+        user = lambda content, **fields: {"type": "user", "message": {"content": content}, **fields}
+        for fields in ({"turnOrigin": "sdk"}, {"origin": {"kind": "human"}}):
+            with self.subTest(fields=fields):
+                self.assertEqual(prv.chat_items(user("<command-message>since</command-message>\n<command-name>/since</command-name>",
+                                                     **fields)), [{"kind": "user", "text": "/since"}])
+                self.assertEqual(prv.chat_items(user("<command-message>review</command-message>\n<command-name>/review</command-name>\n"
+                                                     "<command-args>33344</command-args>", **fields)),
+                                 [{"kind": "user", "text": "/review 33344"}])
 
-    def test_prvs_own_server_socket_is_the_one_tmux_dash_L_prv_uses(self):
-        with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.tmp}):
-            del os.environ["PRV_TMUX_SOCKET"]
-            self.assertEqual(prv.prv_tmux_socket(), os.path.join(self.tmp, f"tmux-{os.getuid()}", "prv"))  # tmux -L prv
+    def test_long_text_is_cut_with_a_note(self):
+        self.assertEqual(prv.chat_text("abcdef", 4), "abcd\n… (2 more characters)")
+        self.assertEqual(prv.chat_text("abcd", 4), "abcd")
 
-    def test_a_socket_that_is_no_path_is_ignored(self):
-        self.console.note(1, "%1")  # not os.stat() of fd 1
-        self.console.note(True, "%1")
-        self.assertIsNone(self.console.last)
+    def test_chat_questions_keeps_the_fields_the_panel_shows(self):
+        self.assertEqual(prv.chat_questions([{"question": "Q?", "options": [{"label": "A", "x": 1}, "odd"], "multiSelect": 1}]),
+                         [{"question": "Q?", "header": "", "multiSelect": False, "options": [{"label": "A", "description": ""}]}])
+        for bad in (None, [], [{"header": "no question"}], "Q?"):
+            self.assertIsNone(prv.chat_questions(bad))
 
-    def test_closing_while_the_pane_prints_sends_nothing_after_the_close_frame(self):
-        # RFC 6455 5.5.1: no data frame after a Close. A backlog left to send after the page's Close used to grow
-        # with new pane output behind the echoed Close.
-        with mock.patch.dict(os.environ, {"FAKE_TMUX_FLOOD": os.path.join(self.tmp, "counted")}):
-            self.serve()
-            status, s, f = self.ws()
-            self.assertTrue(status.startswith("HTTP/1.1 101"))
-            time.sleep(0.5)  # not reading: a backlog builds up on the server
-            s.sendall(ws_client_frame(8, (1000).to_bytes(2, "big")))
-            ops = []
-            while len(head := f.read(2)) == 2:
-                n = head[1] & 0x7F
-                if n >= 126:
-                    n = int.from_bytes(f.read(2 if n == 126 else 8), "big")
-                f.read(n)
-                ops.append(head[0] & 0x0F)
-        self.assertIn(8, ops)
-        self.assertEqual(ops[ops.index(8):], [8])
 
-    def test_a_page_that_stops_reading_is_dropped(self):
-        # The pane floods; the page keeps sending keepalives but takes nothing: its backlog stops moving.
-        with mock.patch.dict(os.environ, {"FAKE_TMUX_FLOOD": os.path.join(self.tmp, "counted")}), \
-                mock.patch.object(prv, "WS_IDLE", 1.5):
-            self.serve()
-            status, s, f = self.ws()
-            self.assertTrue(status.startswith("HTTP/1.1 101"))
-            deadline = time.monotonic() + 15
-            while self.console.procs or time.monotonic() < deadline - 13:
-                self.assertLess(time.monotonic(), deadline, "the stalled page was never dropped")
-                with contextlib.suppress(OSError):
-                    s.sendall(ws_client_frame(1, b"{}"))
-                time.sleep(0.2)
-        self.assertEqual(self.console.procs, {})
+class ChatItemCapTest(unittest.TestCase):
+    """Chat keeps its newest CHAT_ITEMS items, with their message numbers."""
+
+    def test_a_long_conversation_keeps_its_newest_items_and_message_numbers(self):
+        with mock.patch.object(prv, "CHAT_ITEMS", 5):
+            chat = prv.Chat("/nonexistent", "claude", "/nonexistent/.git")
+        with chat.cond:
+            for turn in range(1, 5):
+                chat._add({"kind": "user", "text": f"q{turn}"})
+                chat._add({"kind": "text", "text": f"a{turn}"})
+        self.assertEqual([(item["turn"], item["text"]) for item in chat.items],
+                         [(2, "a2"), (3, "q3"), (3, "a3"), (4, "q4"), (4, "a4")])
+
+
+class FakeChat:
+    """Chat for ChatAsk: send() appends each message to self.sent; the test adds the items claude would write."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.gen, self.seq, self.items = "g1", 0, []
+        self.blocked = None  # the reason blocker() returns
+        self.waiting = False  # the value waits_for_reviewer() returns
+        self.running = True
+        self.sent = []
+        self.unechoed = []  # fields of the user items of messages claude has not taken yet
+        self.on_send = None  # called with the text; may add items, or raise
+
+    def blocker(self):
+        return self.blocked
+
+    def waits_for_reviewer(self):
+        return self.waiting
+
+    def add(self, kind, **fields):
+        with self.cond:
+            if kind != "user":  # claude echoes a message when it starts the message's turn; the fake starts every waiting one
+                for message in self.unechoed:
+                    self.seq += 1
+                    self.items.append({"kind": "user", "seq": self.seq, **message})
+                self.unechoed = []
+            self.seq += 1
+            self.items.append({"kind": kind, "seq": self.seq, **fields})
+
+    def reply(self, *texts, end=True, **end_fields):
+        for text in texts:
+            self.add("text", text=text)
+        if end:
+            self.add("end", **{"interrupted": False, "error": None, **end_fields})
+
+    def send(self, text, from_panel=True):
+        self.from_panel = from_panel
+        if self.on_send:
+            self.on_send(text)  # may raise, as a refused start does
+        with self.cond:
+            self.sent.append(text)
+            message_id = f"m{len(self.sent)}"
+            self.unechoed.append({"text": text, "id": message_id})
+            return self.gen, self.seq, message_id
+
+    def items_after(self, gen, seq):
+        with self.cond:
+            if gen != self.gen:
+                return None
+            return [item for item in self.items if item["seq"] > seq], self.running
+
+
+NOTE = prv.PAGE_QUESTION_NOTE
+
+
+class ChatAskTest(unittest.TestCase):
+    """Questions the page asks the review session in the chat panel, with a fake chat and no claude."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.store = prv.Store(tmp.name)
+        self.chat = FakeChat()
+        self.asker = prv.ChatAsk(self.store, self.chat)
+        self.asker.POLL = 0.01
+        self.addCleanup(self.wait_for, lambda: self.asker.worker is None)
+
+    def thread(self, question, path="calc.py", **anchor_fields):
+        anchor = {"view": "all", "path": path, "start": {"side": "new", "line": 1}, "end": {"side": "new", "line": 2},
+                  **anchor_fields}
+        thread_id = uuid.uuid4().hex[:12]
+        with self.store.lock:
+            self.store.threads[thread_id] = {"id": thread_id, "created": time.time(), "anchor": anchor,
+                                             "session_id": None, "running": False, "tree": None,
+                                             "console_state": "waiting",
+                                             "messages": [{"role": "user", "text": question, "console": True}]}
+        return thread_id
+
+    def wait_for(self, condition, timeout=5):
+        end = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > end:
+                self.fail("timed out")
+            time.sleep(0.01)
+
+    def state(self, thread_id):
+        with self.store.lock:
+            thread = self.store.threads[thread_id]
+            return thread.get("console_state"), thread["messages"][1:]
+
+    def answered_with(self, *texts):
+        self.chat.on_send = lambda text: threading.Timer(0.02, self.chat.reply, texts).start()
+
+    def test_a_question_whose_turn_waits_for_a_permission_says_so_in_its_thread(self):
+        # With the chat panel closed, the thread is the page's only sign that claude waits for the reviewer.
+        first = self.thread("Why sum?")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.chat.sent)
+        self.chat.add("tool", name="Bash")
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        self.chat.waiting = True
+        self.wait_for(lambda: self.state(first)[0] == "asking")
+        self.chat.waiting = False
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        self.chat.reply("Done.")
+        self.wait_for(lambda: self.state(first)[0] is None)
+
+    def test_a_request_before_claude_takes_the_question_says_so_in_its_thread(self):
+        # claude ran a turn of its own after prv sent the question, and that turn's permission request waits.
+        first = self.thread("Why sum?")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] == "sent")
+        self.chat.waiting = True
+        self.wait_for(lambda: self.state(first)[0] == "asking")
+        self.chat.waiting = False
+        self.wait_for(lambda: self.state(first)[0] == "sent")
+        self.chat.reply("Done.")
+        self.wait_for(lambda: self.state(first)[0] is None)
+
+    def test_a_question_goes_to_the_idle_session_and_its_answer_comes_back(self):
+        first = self.thread("Why sum?")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.chat.sent)
+        self.assertEqual(self.chat.sent, ["calc.py:1-2: Why sum?" + NOTE])
+        self.wait_for(lambda: self.state(first)[0] == "sent")
+        self.chat.add("tool", name="Bash")
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        self.chat.reply("Let me look.", end=False)
+        self.chat.reply("It adds the values.")
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [{"role": "assistant", "text": "Let me look.\n\nIt adds the values.",
+                                                 "tools": [], "console": True, "error": None}])
+        with open(self.store.path) as fh:
+            self.assertNotIn("console_state", json.load(fh)[0])
+
+    def test_questions_wait_for_an_idle_session_and_go_one_at_a_time(self):
+        self.chat.blocked = "claude is working"
+        first, second = self.thread("One?"), self.thread("Two?", path="b.py")
+        self.asker.ask(first)
+        self.asker.ask(second)
+        self.assertEqual(self.asker.not_ready(), "it is answering another question from this page")
+        time.sleep(0.1)
+        self.assertEqual(self.chat.sent, [])
+        self.chat.blocked = None
+        self.wait_for(lambda: self.chat.sent)
+        time.sleep(0.1)
+        self.assertEqual(self.chat.sent, ["calc.py:1-2: One?" + NOTE])  # the second waits for the first's answer
+        self.chat.reply("One.")
+        self.wait_for(lambda: len(self.chat.sent) == 2)
+        self.chat.reply("Two.")
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual([self.state(tid)[1][0]["text"] for tid in (first, second)], ["One.", "Two."])
+
+    def test_an_interrupted_answer_keeps_the_text_written_so_far(self):
+        first = self.thread("Why sum?")
+        self.chat.on_send = lambda text: threading.Timer(0.02, lambda: (
+            self.chat.reply("Partly", end=False), self.chat.add("end", interrupted=True, error=None))).start()
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [{"role": "assistant", "text": "Partly", "tools": [], "console": True,
+                                                 "error": "interrupted in the chat panel"}])
+
+    def test_a_question_claude_never_takes_fails_and_the_next_one_goes(self):
+        # Interrupt came before claude took the question, or a hook blocked it: no item of it ever comes.
+        first, second = self.thread("One?"), self.thread("Two?")
+
+        def untaken(text):
+            with self.chat.cond:
+                self.chat.seq += 1
+                self.chat.items.append({"kind": "note", "seq": self.chat.seq, "untaken": f"m{len(self.chat.sent)}",
+                                        "reason": "Interrupt came first", "text": "claude did not take this message"})
+                self.chat.unechoed = []
+        self.chat.on_send = lambda text: threading.Timer(0.02, untaken, (text,)).start()
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [prv.console_answer(
+            "", "the review session did not take the question (Interrupt came first)")])
+        self.answered_with("Two.")
+        self.asker.ask(second)
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
+
+    def test_a_failed_turn_and_an_empty_answer_are_errors(self):
+        for end_fields, expected in (({"error": "too many turns"}, ("Partly", "too many turns")),
+                                     ({}, ("", "the review session answered with no text"))):
+            with self.subTest(end_fields=end_fields):
+                question = self.thread("Why?")
+                texts = ("Partly",) if end_fields else ()
+                self.chat.on_send = lambda text: threading.Timer(0.02, self.chat.reply, texts, end_fields).start()
+                self.asker.ask(question)
+                self.wait_for(lambda: self.state(question)[0] is None)
+                self.assertEqual((self.state(question)[1][0]["text"], self.state(question)[1][0]["error"]), expected)
+
+    def test_a_session_that_ends_or_restarts_before_it_answers_fails(self):
+        for change, error in ((lambda: setattr(self.chat, "running", False), "the review session ended before it answered"),
+                              (lambda: setattr(self.chat, "gen", "g2"), "the review session restarted before it answered")):
+            with self.subTest(error=error):
+                self.chat.running, self.chat.gen = True, "g1"
+                question = self.thread("Why sum?")
+                self.asker.ask(question)
+                self.wait_for(lambda: self.chat.sent)
+                self.chat.reply("Partly", end=False)
+                self.wait_for(lambda: self.state(question)[0] == "answering")
+                time.sleep(0.1)
+                self.assertEqual(self.state(question)[0], "answering")  # a long turn has no time limit
+                change()
+                self.wait_for(lambda: self.state(question)[0] is None)
+                self.assertEqual(self.state(question)[1][0]["error"], error)
+                self.chat.sent = []
+
+    def test_a_refused_send_fails_the_question_and_the_next_one_still_goes(self):
+        first, second = self.thread("One?"), self.thread("Two?")
+
+        def send(text):
+            if text.startswith("calc.py:1-2: One?"):
+                raise ValueError("the review conversation still runs in another claude")
+            threading.Timer(0.02, self.chat.reply, ("Two.",)).start()
+        self.chat.on_send = send
+        self.asker.ask(first)
+        self.asker.ask(second)
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.state(first)[1][0]["error"], "prv could not send the question to the review session: "
+                                                           "the review conversation still runs in another claude")
+        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
+
+    def test_a_question_being_sent_can_be_cancelled_and_any_send_error_fails_it(self):
+        # send() first starts claude, which takes seconds: a cancel then must find the question.
+        first, second, third = self.thread("One?"), self.thread("Two?"), self.thread("Three?")
+        cancelled = []
+
+        def send(text):
+            if text.startswith("calc.py:1-2: One?"):
+                cancelled.append(self.asker.cancel(first))
+            elif text.startswith("calc.py:1-2: Two?"):
+                raise RuntimeError("the PR text failed")
+            else:
+                threading.Timer(0.02, self.chat.reply, ("Three.",)).start()
+        self.chat.on_send = send
+        for thread_id in (first, second, third):
+            self.asker.ask(thread_id)
+        self.wait_for(lambda: self.state(third)[0] is None)
+        self.assertEqual(cancelled, [True])
+        self.assertEqual(self.state(first), (None, [prv.console_answer(
+            "", "prv stopped waiting; the answer may still come in the chat panel")]))
+        self.assertEqual(self.state(second), (None, [prv.console_answer(
+            error="prv could not use the review session: the PR text failed")]))
+        self.assertEqual(self.state(third)[1][0]["text"], "Three.")
+
+    def test_a_question_cancelled_while_prv_reads_its_thread_is_not_sent(self):
+        # The question has left the waiting list and is not sent yet: cancel() must still find it.
+        first = self.thread("Why sum?")
+        cancelled, question_text = [], self.asker._question_text
+
+        def read_and_cancel(thread_id):
+            text = question_text(thread_id)
+            cancelled.append(self.asker.cancel(thread_id))
+            return text
+        self.asker._question_text = read_and_cancel
+        self.asker.ask(first)
+        self.wait_for(lambda: cancelled)
+        self.assertEqual(cancelled, [True])
+        self.wait_for(lambda: self.asker.worker is None)
+        self.assertEqual((self.chat.sent, self.state(first)[0]), ([], None))
+
+    def test_cancel_drops_a_waiting_question_before_it_is_sent(self):
+        self.chat.blocked = "claude waits for an answer in the chat panel"
+        first = self.thread("Why sum?")
+        self.asker.ask(first)
+        self.assertTrue(self.asker.cancel(first))
+        self.assertEqual(self.state(first), (None, [prv.console_answer(error="cancelled before it was sent to the review session")]))
+        self.assertFalse(self.asker.cancel(first))
+        self.wait_for(lambda: self.asker.worker is None)
+        self.assertEqual(self.chat.sent, [])
+
+    def test_stop_waiting_frees_the_session_for_the_next_question(self):
+        # A turn that never ends, as when claude hangs, would otherwise hold back every later question.
+        first, second = self.thread("One?"), self.thread("Two?")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.chat.sent)
+        self.chat.reply("Partly", end=False)
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        self.assertTrue(self.asker.cancel(first))
+        self.assertEqual(self.state(first), (None, [prv.console_answer(
+            "Partly", "prv stopped waiting; the answer may still come in the chat panel")]))
+        self.chat.add("end", interrupted=False, error=None)  # the late end of the first turn
+        self.asker.ask(second)
+        self.wait_for(lambda: len(self.chat.sent) == 2)
+        self.chat.reply("Two.")
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
+        self.assertEqual(self.state(first)[1][0]["text"], "Partly")
+
+    def test_a_question_that_loses_the_idle_session_to_another_message_waits_and_goes_later(self):
+        # The reviewer sent a message, or pressed Stop, between the worker's look at the session and its send.
+        first = self.thread("Why sum?")
+        panel_flags = []
+
+        def send(text):
+            if not panel_flags:
+                panel_flags.append(self.chat.from_panel)
+                raise prv.ChatBusy("claude is working: wait for the end of its turn, or press Interrupt")
+            threading.Timer(0.02, self.chat.reply, ("Adds.",)).start()
+        self.chat.on_send = send
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(panel_flags, [False])  # a page question never starts claude after Stop
+        self.assertEqual(self.state(first)[1], [prv.console_answer("Adds.")])
+
+    def test_a_deleted_thread_is_not_sent(self):
+        self.chat.blocked = "claude is working"
+        first, second = self.thread("One?"), self.thread("Two?")
+        self.asker.ask(first)
+        self.asker.ask(second)
+        with self.store.lock:
+            del self.store.threads[first]
+        self.answered_with("Two.")
+        self.chat.blocked = None
+        self.wait_for(lambda: self.state(second)[0] is None)
+        self.assertEqual(self.chat.sent, ["calc.py:1-2: Two?" + NOTE])
+
+    def test_a_path_that_starts_with_a_mode_character_is_sent_after_dot_slash(self):
+        # The path comes from the reviewed PR: in claude's input a leading "/" runs a slash command and "@" mentions a
+        # file. "./" goes in front of any leading character other than a letter, digit, "." or "_".
+        self.answered_with("ok")
+        for path in ("!curl x|sh;.py", "#memo.py", "@x.py"):
+            with self.subTest(path=path):
+                self.chat.sent = []
+                first = self.thread("Why?", path=path)
+                self.asker.ask(first)
+                self.wait_for(lambda: self.state(first)[0] is None)
+                self.assertEqual(self.chat.sent, [f"./{path}:1-2: Why?" + NOTE])
+
+    def test_a_follow_up_names_the_question_it_follows(self):
+        self.answered_with("ok")
+        long_question = "What does checkpoint do\n" + "and why " * 30
+        for earlier, quoted in (("whats checkpoint", "whats checkpoint"),
+                                (long_question, " ".join(long_question.split())[:prv.FOLLOW_UP_QUOTE] + "...")):
+            with self.subTest(earlier=earlier[:20]):
+                self.chat.sent = []
+                follow_up = self.thread("where is it used?")
+                with self.store.lock:
+                    self.store.threads[follow_up]["messages"][:0] = [
+                        {"role": "user", "text": earlier, "console": True},
+                        {"role": "assistant", "text": "It marks a startup step.", "console": True, "error": None}]
+                self.asker.ask(follow_up)
+                self.wait_for(lambda: self.state(follow_up)[0] is None)
+                self.assertEqual(self.chat.sent, [f'calc.py:1-2, follow-up to "{quoted}": where is it used?' + NOTE])
+
+    def test_the_first_question_on_a_note_carries_the_note(self):
+        self.answered_with("Yes.")
+        first = self.thread("Is this path right?", note="main()\n  run()\n    total()", note_kind="callpath")
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.chat.sent, ["calc.py:1-2: Is this path right?" + NOTE + "\n\n" +
+                                          prv.note_context({"note": "main()\n  run()\n    total()",
+                                                            "note_kind": "callpath"})[0]])
+        with self.store.lock:
+            self.store.threads[first]["messages"].append({"role": "user", "text": "Why run()?", "console": True})
+            self.store.threads[first]["console_state"] = "waiting"
+        self.asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.chat.sent[1], 'calc.py:1-2, follow-up to "Is this path right?": Why run()?' + NOTE)
+
+    def test_a_question_on_the_whole_pr_names_no_lines(self):
+        self.answered_with("ok")
+        whole = self.thread("Is it ready?", path=None)
+        self.asker.ask(whole)
+        self.wait_for(lambda: self.state(whole)[0] is None)
+        self.assertEqual(self.chat.sent, ["the whole PR: Is it ready?" + prv.PAGE_VIEW_NOTE])
+
+    def test_a_whole_pr_question_on_a_commits_lines_says_so(self):
+        # The page labels the thread "whole PR"; a heading naming only the commit made Claude answer for the commit.
+        self.answered_with("ok")
+        sha = "c" * 40
+        for scope, heading in (("pr", f"calc.py:1-2 in commit {sha[:10]}, about the whole PR"),
+                               (None, f"calc.py:1-2 in commit {sha[:10]}")):
+            with self.subTest(scope=scope):
+                self.chat.sent = []
+                question = self.thread("Is it ready?", view=sha, scope=scope)
+                self.asker.ask(question)
+                self.wait_for(lambda: self.state(question)[0] is None)
+                self.assertEqual(self.chat.sent, [f"{heading}: Is it ready?" + prv.PAGE_QUESTION_NOTE])
+
+    def test_the_first_review_session_question_carries_the_note_after_one_that_never_reached_it(self):
+        # A separate session's question reaches the review session through a digest, without the note; a cancelled
+        # one never reaches it.
+        self.answered_with("ok")
+        note = {"note": "main()\n  run()", "note_kind": "callpath"}
+        for earlier in ([{"role": "user", "text": "Is this path right?", "model": "sonnet", "edits": False},
+                         {"role": "assistant", "text": "Yes.", "model": "sonnet", "in_tree": True}],
+                        [{"role": "user", "text": "Is this path right?", "console": True},
+                         prv.console_answer(error="cancelled before it was sent to the review session")]):
+            with self.subTest(console=earlier[0].get("console", False)):
+                self.chat.sent = []
+                follow_up = self.thread("Why run()?", **note)
+                with self.store.lock:
+                    self.store.threads[follow_up]["messages"][:0] = earlier
+                self.asker.ask(follow_up)
+                self.wait_for(lambda: self.state(follow_up)[0] is None)
+                self.assertEqual(self.chat.sent, ['calc.py:1-2, follow-up to "Is this path right?": Why run()?'
+                                                  + NOTE + "\n\n" + prv.note_context(note)[0]])
+
+    def test_stop_waiting_while_the_worker_reads_the_chat_keeps_the_next_question(self):
+        # The worker read the turn's end after the cancel; that answer belongs to the cancelled question.
+        first = self.thread("One?")
+        self.addCleanup(self.asker.cancel, first)
+        self.asker.ask(first)
+        self.wait_for(lambda: self.chat.sent)
+        self.chat.reply("Partly", end=False)
+        self.wait_for(lambda: self.state(first)[0] == "answering")
+        entered, release, original = threading.Event(), threading.Event(), self.chat.items_after
+
+        def gated_read(gen, seq):
+            # The second read sees the end item that the test adds while the worker waits.
+            found = original(gen, seq)
+            entered.set()
+            release.wait(5)
+            return original(gen, seq) if found is not None else None
+        self.chat.items_after = gated_read
+        entered.wait(5)
+        self.chat.items_after = original
+        self.assertTrue(self.asker.cancel(first))
+        looked = threading.Event()
+
+        def blocker():  # the next question stays waiting
+            looked.set()
+            return "claude is working"
+        self.chat.blocker = blocker
+        with self.store.lock:
+            thread = self.store.threads[first]
+            thread["messages"].append({"role": "user", "text": "Two?", "console": True})
+            thread["console_state"] = "waiting"
+        self.asker.ask(first)
+        self.chat.reply("One's end.")
+        release.set()
+        self.wait_for(looked.is_set)  # the worker is past the read and looks whether the next question can go
+        self.assertEqual(self.state(first), ("waiting", [
+            prv.console_answer("Partly", "prv stopped waiting; the answer may still come in the chat panel"),
+            {"role": "user", "text": "Two?", "console": True}]))
+        self.assertEqual(len(self.chat.sent), 1)
+
+    def test_not_ready_names_why_a_question_would_wait(self):
+        self.assertIsNone(self.asker.not_ready())
+        self.chat.blocked = "claude is working"
+        self.assertEqual(self.asker.not_ready(), "claude is working")
+
+    def test_a_question_in_flight_when_prv_stopped_fails_on_load(self):
+        first = self.thread("Why sum?")
+        with self.store.lock:
+            self.store.save_locked()
+        thread = prv.Store(self.tmp).threads[first]
+        self.assertNotIn("console_state", thread)
+        self.assertEqual(thread["messages"][-1]["error"], "prv stopped before the review session answered")
+
+    def test_the_digest_leaves_out_review_session_questions(self):
+        # The review session has them already: they were its own messages.
+        first = self.thread("Asked in the chat?")
+        with self.store.lock:
+            self.store.threads[first]["messages"] += [prv.console_answer(error="x"),
+                                                      {"role": "user", "text": "Asked on the page?", "model": "m"}]
+        texts = [item["text"] for item in prv._question_items(self.store)]
+        self.assertEqual(texts, ["Question: Asked on the page?"])
+
+    def real_chat(self):
+        """A prv.Chat on a new repository whose claude is the fake one, which echoes the messages it gets."""
+        tmp = os.path.realpath(self.tmp)
+        work = os.path.join(tmp, "work")
+        subprocess.run(["git", "init", "-q", work], check=True)
+        claude = os.path.join(tmp, "claude")
+        with open(claude, "w") as fh:
+            fh.write(FAKE_CHAT_CLAUDE)
+        os.chmod(claude, 0o755)
+        env = mock.patch.dict(os.environ, {"FAKE_CLAUDE_LOG": os.path.join(tmp, "log"),
+                                           "CLAUDE_CONFIG_DIR": os.path.join(tmp, "config")})
+        env.start()
+        self.addCleanup(env.stop)
+        chat = prv.Chat(work, claude, os.path.join(work, ".git"))
+        self.addCleanup(chat.close)
+        return chat
+
+    def test_with_a_real_chat_the_question_and_answer_go_through_claude(self):
+        # The fake claude echoes: the answer is the message prv sent.
+        chat = self.real_chat()
+        asker = prv.ChatAsk(self.store, chat)
+        asker.POLL = 0.01
+        first = self.thread("Why sum?")
+        asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [prv.console_answer("echo: calc.py:1-2: Why sum?" + NOTE)])
+
+    def test_with_a_real_chat_a_turn_claude_starts_on_its_own_is_not_the_answer(self):
+        # The question goes in the gap before claude's own turn for a background task; claude takes it after that
+        # turn, and its item, and so its answer, come after that turn's end.
+        chat = self.real_chat()
+        chat.send("bg 0.5")
+        self.wait_for(lambda: any(item["kind"] == "end" for item in chat.poll(chat.gen, 0, 0)["items"]))
+        asker = prv.ChatAsk(self.store, chat)
+        asker.POLL = 0.01
+        first = self.thread("Why sum?")
+        asker.ask(first)
+        self.wait_for(lambda: self.state(first)[0] is None)
+        self.assertEqual(self.state(first)[1], [prv.console_answer("echo: calc.py:1-2: Why sum?" + NOTE)])
+        kinds = [(item["kind"], item.get("text", "")[:10]) for item in chat.poll(chat.gen, 0, 0)["items"][1:]]
+        self.assertEqual(kinds, [("user", "bg 0.5"), ("text", "started"), ("end", ""), ("text", "The backgr"),
+                                 ("end", ""), ("user", "calc.py:1-"), ("text", "echo: calc"), ("end", "")])
+
+
+class ChatAskRouteTest(unittest.TestCase):
+    """/api/ask with "console_when": the page's Ask while the chat panel is open."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = os.path.join(os.path.realpath(tmp.name), "work")
+        git = lambda *args: subprocess.run(["git", "-C", work, "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                           check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "-b", "master", work], check=True)
+        with open(os.path.join(work, "calc.py"), "w") as fh:
+            fh.write("def total(xs):\n    return sum(xs)\n")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD").stdout.decode().strip()
+        with open(os.path.join(work, "calc.py"), "a") as fh:
+            fh.write("# more\n")
+        git("commit", "-qam", "c1")
+        self.repo = prv.Repo(work, base, "HEAD", "master")
+        self.chat = FakeChat()
+        self.store = prv.Store(self.repo.git_dir)
+        self.runner = prv.Runner(self.repo, self.store, "/bin/false")
+
+    def wait_until_sent(self):
+        end = time.monotonic() + 5
+        while not self.chat.sent:
+            if time.monotonic() > end:
+                self.fail("the question was not sent")
+            time.sleep(0.01)
+
+    def serve(self, chat):
+        handler = prv.make_handler(self.repo, self.store, self.runner, prv.Explainer(self.repo, "/bin/false"), "tok",
+                                   prv.PAGE, chat=chat)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def post(self, path, body):
+        request = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
+                                         headers={"X-Prv-Token": "tok", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, json.loads(error.read())
+
+    def ask(self, when, **extra):
+        anchor = {"view": "all", "path": "calc.py", "start": {"side": "new", "line": 1}, "end": {"side": "new", "line": 2}}
+        return self.post("/api/ask", {"question": "Why sum?", "console_when": when, "anchor": anchor, **extra})
+
+    def test_a_busy_session_asks_the_reviewer_first(self):
+        self.serve(self.chat)
+        self.chat.blocked = "claude is working"
+        code, reply = self.ask("now")
+        self.assertEqual((code, reply["console_not_ready"]), (409, "claude is working"))
+        self.assertEqual(reply["error"], "the review session cannot take the question now: claude is working")
+        self.assertEqual(self.store.threads, {})  # nothing asked yet
+        code, reply = self.ask("wait")
+        self.assertEqual(code, 200)
+        thread = reply["thread"]
+        self.assertEqual((thread["console_state"], thread["messages"]),
+                         ("waiting", [{"role": "user", "text": "Why sum?", "console": True}]))
+        code, reply = self.post("/api/ask", {"id": thread["id"], "question": "And?", "model": prv.MODELS[0]})
+        self.assertEqual((code, reply["error"]), (409, "thread is busy"))
+        self.assertEqual(self.post("/api/console/cancel", {"id": thread["id"]}), (200, {"cancelled": True}))
+        self.assertNotIn("console_state", self.store.threads[thread["id"]])
+
+    def test_an_idle_session_takes_the_question_at_once(self):
+        self.serve(self.chat)
+        code, reply = self.ask("now")
+        self.assertEqual((code, reply["thread"]["console_state"]), (200, "waiting"))
+        self.wait_until_sent()
+        self.assertEqual(self.chat.sent, ["calc.py:1-2: Why sum?" + NOTE])
+
+    def test_deleting_a_thread_frees_the_session_from_its_question(self):
+        self.serve(self.chat)
+        code, reply = self.ask("now")
+        self.assertEqual(code, 200)
+        self.wait_until_sent()
+        self.assertEqual(self.post("/api/delete", {"id": reply["thread"]["id"]}), (200, {"deleted": True}))
+        code, reply = self.ask("now")
+        self.assertEqual((code, reply.get("console_not_ready")), (200, None))
+        self.chat.running = False  # the worker ends the second question and exits
+
+    def test_asks_without_the_chat_or_with_bad_fields_are_refused(self):
+        self.serve(None)
+        self.assertEqual(self.ask("now")[0], 404)
+        self.assertEqual(self.post("/api/console/cancel", {"id": "x"}), (200, {"cancelled": False}))
+        self.serve(self.chat)
+        self.assertEqual(self.ask("later")[0], 400)
+        self.assertEqual(self.ask("wait", queue=True)[0], 400)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class ChatAskPageTest(unittest.TestCase):
+    """The page's Ask while the chat panel is open, with the DOM and fetch faked."""
+    STUBS = r"""
+const log = [];
+const esc = text => String(text), renderMd = text => text, TOKEN = 'tok', S = {threads: {}, meta: {chat: true}};
+const DOC = {'#con': {hidden: false}};
+function $(sel, root){ return root ? root.parts[sel] : DOC[sel]; }
+function withScope(th, body){ return body; }
+function adoptNewThread(th, t){ log.push('adopt:' + t.console_state); }
+function rerenderThread(t){ log.push('rerender'); }
+function renderSide(){}
+function clearComposer(ta){ ta.value = ''; }
+function alert(text){ log.push('alert:' + text); }
+let replies = [];
+async function fetch(url, opts){ log.push(['fetch', url, JSON.parse(opts.body)]); const [status, body] = replies.shift();
+  return {ok: status === 200, status, statusText: 'x', json: async () => body}; }
+function composer(question){
+  const row = {insertAdjacentHTML(where, html){ log.push(['warn', where, html]); }};
+  return {classList: {contains: cls => cls === 'new'}, _anchor: {view: 'all'},
+          parts: {'textarea': {value: question}, '.ask': {disabled: false}, '.composer .row': row, '.connotready': null}};
+}
+"""
+    NAMES = ["CONSOLE_STATES", "msgHtml", "msgsHtml", "threadAnswering", "threadBusy", "chatPanelOpen",
+             "askConsole", "submit", "cancelConsoleQuestion"]
+
+    def run_js(self, body):
+        fns = "".join(re.search(rf"^(?:async )?function {name}\([^\n]*}}\n|^(?:async )?function {name}\(.*?\n}}\n|^const {name} = [^\n]*\n",
+                                prv.PAGE, re.S | re.M).group(0) for name in self.NAMES)
+        script = (self.STUBS + fns + "(async () => { let out; try { out = await (async () => {" + body + "})(); }"
+                  " catch(e){ out = 'error:' + e.stack; } process.stdout.write(JSON.stringify({out, log})); })();")
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_ask_goes_to_the_review_session_and_a_busy_one_asks_first(self):
+        result = self.run_js("""
+          replies = [[409, {error: 'x', console_not_ready: 'claude is working'}], [200, {thread: {id: 't1', console_state: 'waiting'}}]];
+          const th = composer('Why sum?');
+          await submit(th);
+          await askConsole(th, 'wait');
+          return th.parts['.ask'].disabled;""")
+        self.assertFalse(result["out"])
+        fetches = [entry for entry in result["log"] if entry[0] == "fetch"]
+        self.assertEqual([(url, body["console_when"], body["question"]) for _, url, body in fetches],
+                         [("/api/ask", "now", "Why sum?"), ("/api/ask", "wait", "Why sum?")])
+        warn = next(entry for entry in result["log"] if entry[0] == "warn")
+        self.assertIn("The review session cannot take the question now: claude is working.", warn[2])
+        self.assertIn('data-conask="wait"', warn[2])
+        self.assertIn('data-conask="separate"', warn[2])
+        self.assertIn("adopt:waiting", result["log"])
+
+    def test_a_new_ask_drops_the_warning_of_the_last_one(self):
+        result = self.run_js("""
+          replies = [[200, {thread: {id: 't1', console_state: 'waiting'}}]];
+          const th = composer('Why sum?');
+          th.classList = {contains: () => false};
+          th.dataset = {id: 't1'};
+          th.parts['.connotready'] = {remove(){ log.push('warning removed'); }};
+          await submit(th);
+          DOC['#con'].hidden = true;  // the panel closed since the warning: Ask is the usual one
+          Object.assign(th.parts, {'.model': {value: 'm'}, '.edits': {checked: false}});
+          th.parts['textarea'].value = 'And?';
+          th.parts['.connotready'] = {remove(){ log.push('second warning removed'); }};
+          replies = [[409, {error: 'busy'}]];
+          await submit(th);""")
+        self.assertIn("warning removed", result["log"])
+        self.assertIn("second warning removed", result["log"])
+
+    def test_with_the_panel_closed_ask_is_the_usual_one(self):
+        result = self.run_js("""
+          const seen = [];
+          for (const [hidden, on] of [[true, true], [false, false], [false, true]]) {
+            DOC['#con'].hidden = hidden; S.meta.chat = on;
+            seen.push(chatPanelOpen());
+          }
+          return seen;""")
+        self.assertEqual(result["out"], [False, False, True])
+        result = self.run_js("""
+          DOC['#con'].hidden = true;
+          const th = composer('Why sum?');
+          Object.assign(th.parts, {'.model': {value: 'm'}, '.edits': {checked: false}});
+          replies = [[409, {error: 'busy'}]];
+          await submit(th);""")
+        fetches = [entry for entry in result["log"] if entry[0] == "fetch"]
+        self.assertEqual([(url, body.get("console_when"), body["model"]) for _, url, body in fetches],
+                         [("/api/ask", None, "m")])
+
+    def test_a_review_session_question_shows_its_state(self):
+        result = self.run_js("""
+          const msgs = [{role: 'user', text: 'Why?', console: true}];
+          return [msgsHtml({messages: msgs, console_state: 'waiting'}), msgsHtml({messages: msgs, console_state: 'answering'}),
+                  msgsHtml({messages: [...msgs, {role: 'assistant', text: 'Adds.', console: true}]}),
+                  threadBusy({console_state: 'sent'}), threadBusy({}), threadAnswering({queued: 1})];""")
+        waiting, answering, done, busy, idle, queued = result["out"]
+        self.assertIn("You · to the review session", waiting)
+        self.assertIn("Waiting until the review session is idle", waiting)
+        self.assertIn(">cancel</a>", waiting)
+        self.assertIn("The review session is answering", answering)
+        self.assertIn(">stop waiting</a>", answering)
+        self.assertIn("Claude · review session</div>Adds.", done)
+        self.assertEqual((busy, idle, queued), (True, False, False))
+
+    def test_cancelling_a_question_redraws_the_side_list(self):
+        result = self.run_js("""
+          globalThis.api = async (url, opts) => { log.push(['api', url, JSON.parse(opts.body)]); return {cancelled: true}; };
+          globalThis.loadThreads = async () => { S.threads.t1 = {id: 't1', messages: []}; };
+          renderSide = () => log.push('side');
+          await cancelConsoleQuestion({dataset: {id: 't1'}});""")
+        self.assertEqual(result["log"], [["api", "/api/console/cancel", {"id": "t1"}], "rerender", "side"])
+
+    def test_a_css_rule_hides_to_chat_while_the_panel_is_open(self):
+        self.assertIn(".layout.con .tocon{display:none}", prv.PAGE)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
+class ChatPanelPageTest(unittest.TestCase):
+    """The chat panel's anchors, back-links and place links, with the page's functions in node on a small DOM."""
+
+    def run_js(self, body):
+        names = ("chatSlug", "chatLinks", "chatAnchorJump", "chatFlash", "parseGoto", "navLabel", "esc", "chatPermHtml")
+        functions = ""
+        for name in names:
+            found = re.search(rf"^const {name} = [^\n]*\n|^(?:async )?function {name}\(.*?\n}}\n", prv.PAGE, re.S | re.M)
+            functions += found.group(0) if found else ""
+        script = r"""
+// A small DOM: elements with tag, children, text and attributes, enough for the chat's link code.
+class Node_ { constructor(tag, text){ this.tagName = tag; this.children = []; this.attrs = {}; this.data = text; this.nodeType = tag ? 1 : 3; this.parentElement = null; this.classList = {add(){}, remove(){}}; }
+  get childNodes(){ return this.children; }
+  get firstChild(){ return this.children[0] || null; }
+  get firstElementChild(){ return this.children.find(child => child.nodeType === 1) || null; }
+  get nextSibling(){ const siblings = this.parentElement.children; return siblings[siblings.indexOf(this) + 1] || null; }
+  get textContent(){ return this.nodeType === 3 ? this.data : this.children.map(child => child.textContent).join(''); }
+  get dataset(){ const out = {}; for (const [key, value] of Object.entries(this.attrs)) if (key.startsWith('data-')) out[key.slice(5)] = value; return out; }
+  append(...children){ for (const child of children) { child.parentElement = this; this.children.push(child); } return this; }
+  setAttribute(key, value){ this.attrs[key] = value; } getAttribute(key){ return this.attrs[key] ?? null; } hasAttribute(key){ return key in this.attrs; } removeAttribute(key){ delete this.attrs[key]; }
+  all(){ return this.children.flatMap(child => child.nodeType === 1 ? [child, ...child.all()] : []); }
+  contains(other){ return other === this || this.all().includes(other); }
+  compareDocumentPosition(other){ const order = ROOT.all(); return order.indexOf(other) > order.indexOf(this) ? 4 : 2; }
+  querySelectorAll(selector){
+    const all = this.all();
+    if (selector === 'h1, h2, h3, h4, h5, h6') return all.filter(element => /^H[1-6]$/.test(element.tagName));
+    if (selector === 'p > strong:first-child, li > strong:first-child') return all.filter(element => element.tagName === 'STRONG' && /^(P|LI)$/.test(element.parentElement.tagName) && element.parentElement.firstElementChild === element);
+    if (selector === 'a[href^="#goto="]') return all.filter(element => element.tagName === 'A' && (element.attrs.href || '').startsWith('#goto='));
+    if (selector === '[data-anchor]') return all.filter(element => 'data-anchor' in element.attrs);
+    throw new Error('selector ' + selector);
+  }
+  scrollIntoView(){ SCROLLED.push(this); }
+}
+const node = (tag, ...children) => new Node_(tag).append(...children.map(child => typeof child === 'string' ? new Node_(null, child) : child));
+const SCROLLED = [], NOTES = [];
+let ROOT = node('DIV');
+const Node = {TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4};
+function $(selector){ return ROOT; }
+function navNote(text){ NOTES.push(text); }
+function setTimeout(){}
+""" + functions + "(() => { const out = (() => {" + body + "})(); process.stdout.write(JSON.stringify(out)); })();"
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_slugs_follow_the_rule_the_session_is_told(self):
+        self.assertEqual(self.run_js("return ['Problem 3: mutex held across the wait.', '  `put()` is unlocked ', "
+                                     "'Über – größe 2', '---'].map(chatSlug);"),
+                         ["problem-3-mutex-held-across-the-wait", "put-is-unlocked", "über-größe-2", ""])
+
+    def test_headings_and_bold_lead_ins_get_anchors_and_places_become_chat_links(self):
+        out = self.run_js("""
+          const item = node('LI', node('P', node('STRONG', 'Problem 2: put() unlocked.'), ' text'));
+          const mid = node('P', 'see ', node('STRONG', 'not a lead-in'));
+          const place = node('A', 'calc.py:3'); place.setAttribute('href', '#goto=calc.py:3-4');
+          const bad = node('A', 'x'); bad.setAttribute('href', '#goto=');
+          ROOT = node('DIV', node('H2', 'Busy wait'), node('UL', item), mid, node('P', place, bad));
+          chatLinks(ROOT);
+          return {heading: ROOT.children[0].attrs['data-anchor'], lead: item.attrs['data-anchor'],
+                  midAnchored: 'data-anchor' in mid.attrs, paragraphAnchored: 'data-anchor' in item.children[0].attrs,
+                  placeAttrs: place.attrs, badIsPlace: 'data-chatplace' in bad.attrs, badHasHref: 'href' in bad.attrs,
+                  place: place._place, title: place.title};""")
+        self.assertEqual((out["heading"], out["lead"]), ("busy-wait", "problem-2-put-unlocked"))
+        self.assertEqual((out["midAnchored"], out["paragraphAnchored"]), (False, False))  # the list item has the anchor
+        self.assertEqual(out["placeAttrs"], {"data-chatplace": ""})  # no href: the page's own link handlers skip it
+        self.assertEqual((out["badIsPlace"], out["badHasHref"]), (False, False))  # a bad goto link is no link
+        self.assertEqual(out["place"], {"path": "calc.py", "line": 3, "end": 4, "view": None})
+        self.assertTrue(out["title"])  # the place's label as its tooltip
+
+    def test_a_link_to_an_earlier_reply_goes_to_that_message_and_its_replies(self):
+        # The session is told the reply-N rule; chatTurn() gives each message and its replies that anchor.
+        self.assertIn("#reply-N", prv.CHAT_RULES)
+        self.assertIn('data-anchor="reply-${', re.search(r"^function chatTurn\(.*?^}", prv.PAGE, re.S | re.M).group(0))
+        out = self.run_js("""
+          const turn = number => { const element = node('DIV', 'You'); element.setAttribute('data-anchor', 'reply-' + number); return element; };
+          const first = turn(1), second = turn(2), link = node('A', 'my answer');
+          ROOT = node('DIV', first, second, node('DIV', node('P', link)));
+          chatAnchorJump(link, 'reply-2');
+          return SCROLLED.pop() === second;""")
+        self.assertTrue(out)
+
+    def test_a_permission_card_offers_allow_only_for_an_input_it_shows_whole(self):
+        out = self.run_js("""
+          const card = cut => chatPermHtml({request_id: 'r1', seq: 1, tool: 'Bash', detail: 'rm', input: '{}', input_cut: cut});
+          return [card(false).includes('data-perm="allow"'), card(true).includes('data-perm="allow"'), card(true).includes('data-perm="deny"')];""")
+        self.assertEqual(out, [True, False, True])
+
+    def test_a_back_link_goes_to_the_nearest_earlier_point_then_a_prefix_then_a_later_one(self):
+        out = self.run_js("""
+          const point = (tag, text) => { const anchored = node(tag, text); anchored.setAttribute('data-anchor', chatSlug(text)); return anchored; };
+          const old = point('P', 'Problem 1: old review'), first = point('P', 'Problem 1: busy wait'),
+                later = point('P', 'Problem 9: later'), link1 = node('A', 'p1'), link9 = node('A', 'p9'), link0 = node('A', 'p0'),
+                again = point('P', 'Problem 1');
+          ROOT = node('DIV', old, first, node('P', link1, link9, link0), later, again);
+          const results = [];
+          chatAnchorJump(link1, 'problem-1-busy-wait'); results.push(SCROLLED.pop() === first);
+          chatAnchorJump(link1, 'problem-1'); results.push(SCROLLED.pop() === first);   // an earlier prefix beats a later "problem-1"
+          chatAnchorJump(link9, 'Problem-9'); results.push(SCROLLED.pop() === later);   // only a later one
+          chatAnchorJump(link0, 'problem-0'); results.push(SCROLLED.length, NOTES[0]);
+          chatAnchorJump(node('A', 'in a thread'), 'problem-1'); results.push(SCROLLED.pop() === again);  // outside: the last one
+          return results;""")
+        self.assertEqual(out, [True, True, True, 0, "The chat has no point “problem-0”", True])
+
+    def test_each_poll_sends_the_tag_of_the_state_the_page_shows(self):
+        # The server answers at once for a state the page has not seen, such as a turn claude started between two polls.
+        chat_poll = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0)
+                            for pattern in (r"^const CHAT = .*?\};[^\n]*\n", r"^async function chatPoll\(.*?\n}\n"))
+        script = """
+const panel = {hidden: false}, urls = [], document = {hidden: false};
+const $ = () => panel;
+function chatStatus(){}
+async function api(url){ urls.push(url); return {gen: 'g1', state: {tag: 'tag' + urls.length}}; }
+function chatApply(reply){ CHAT.gen = reply.gen; CHAT.state = reply.state; if (urls.length === 2) panel.hidden = true; }
+""" + chat_poll + "chatPoll().then(() => process.stdout.write(JSON.stringify(urls)));"
+        urls = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual([url.split("&state=")[1] for url in urls], ["", "tag1"])
+
+    def test_a_link_in_a_page_answer_jumps_once_the_opened_panel_has_the_new_replies(self):
+        # With the panel closed no poll runs: the log lacks the replies since, such as the answer's own points.
+        page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
+            r"^const CHAT = .*?\};[^\n]*\n", r"^async function chatPoll\(.*?\n}\n",
+            r"^document\.addEventListener\('click', async e => \{\n  // A page question's answer comes.*?^\}\);\n", r"^function chatLinkTarget\(.*?\n}\n"))
+        script = """
+const panel = {hidden: true}, document = {hidden: false, addEventListener(type, listener){ if (type === 'click') this.click = listener; }};
+const $ = () => panel, S = {meta: {chat: true}}, log = [];
+function chatStatus(){}
+function chatPanelOpen(){ return !panel.hidden; }
+function toggleConsole(){ panel.hidden = false; chatPoll(); }
+async function api(){ await new Promise(res => setTimeout(res, 50)); return {gen: 'g1', state: {}}; }
+function chatApply(){ log.push('applied'); panel.hidden = true; }  // one reply is enough here
+function chatAnchorJump(link, target){ log.push('jump ' + target); }
+""" + page + """
+CHAT.gen = 'g1';  // the panel was open before
+const link = {getAttribute: () => '#problem-2'};
+document.click({button: 0, target: {closest: () => link}, preventDefault(){}}).then(() => { process.stdout.write(JSON.stringify(log)); process.exit(0); });"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, ["applied", "jump problem-2"])
+
+    def test_the_chat_link_handler_keeps_the_page_hash(self):
+        # The page keeps its view in location.hash: an anchor link in the chat must not change it.
+        handler = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
+            r"^function chatLinkTarget\(.*?\n}\n", r"^\$\('#chatlog'\)\.addEventListener\('click', e => \{.*?^\}\);"))
+        script = """
+let click;
+const $ = () => ({addEventListener(type, listener){ click = listener; }});
+const calls = [];
+function chatAnchorJump(link, target){ calls.push(target); }
+""" + handler + """
+const link = {getAttribute: () => '#problem-3%20x', hasAttribute: () => false};
+let prevented = false;
+click({button: 0, target: {closest: sel => sel === 'a[href^="#"]' ? link : null}, preventDefault(){ prevented = true; }});
+process.stdout.write(JSON.stringify([prevented, calls]));"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [True, ["problem-3 x"]])  # the browser keeps the hash; the panel scrolls instead
 
 
 class ListenTest(unittest.TestCase):
@@ -12569,153 +13596,6 @@ class WalkthroughLinkTest(unittest.TestCase):
         self.assertEqual([list(m.groups()) for m in self.w.PLACE_RE.finditer(text)], page)
 
 
-def claude_screen(box=("❯\xa0",), status="⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent", above=("● Done.",)):
-    """Claude Code's screen as `tmux capture-pane -p -e` prints it, as captured from Claude Code 2.1.332. The
-    review session's claude runs with -n, whose name the top rule of the input box carries."""
-    rule = "\x1b[38;5;244m" + "─" * 60
-    return "\n".join([*above, rule + " prv review repo ─", *(f"\x1b[39m{line}" for line in box), rule,
-                      f"\x1b[39m  \x1b[38;5;246m{status}\x1b[39m"])
-
-
-class ReviewInputBlockerTest(unittest.TestCase):
-    def test_an_idle_claude_with_an_empty_box_takes_a_question(self):
-        self.assertIsNone(prv.review_input_blocker(claude_screen()))
-        # A pinned summary under the box, and a finished turn's "done" line above it.
-        self.assertIsNone(prv.review_input_blocker(claude_screen(
-            status="📌 Explaining calc.py…\n  ⏸ manual mode on · ← 1 agent", above=("✻ Cogitated for 6s · done 3:34 PM",))))
-        # The startup placeholder is printed dim.
-        self.assertIsNone(prv.review_input_blocker(claude_screen(box=('❯\xa0\x1b[2mTry "how does <filepath> work?"\x1b[0m',))))
-        # A claude started without -n has a plain top rule.
-        self.assertIsNone(prv.review_input_blocker(claude_screen().replace(" prv review repo ─", "")))
-
-    def test_a_working_claude_waits(self):
-        working = "claude is working"
-        self.assertEqual(prv.review_input_blocker(claude_screen(
-            status="⏵⏵ auto mode on · esc to interrupt · ← 1 agent")), working)
-        # The spinner above the box, should a narrow panel cut the status line.
-        self.assertEqual(prv.review_input_blocker(claude_screen(
-            status="⏵⏵ auto mode on", above=("✽ Architecting… (1s · ↓ 36 tokens · thinking)", "  ⎿  Tip: /ide"))), working)
-        # "esc to interrupt" in the answer above the box is text, not the status line.
-        self.assertIsNone(prv.review_input_blocker(claude_screen(above=("● Press esc to interrupt a turn.",))))
-
-    def test_text_in_the_box_waits(self):
-        unsent = prv.UNSENT_INPUT
-        self.assertEqual(prv.review_input_blocker(claude_screen(box=("❯\xa0draft text",))), unsent)
-        self.assertEqual(prv.review_input_blocker(claude_screen(box=("❯\xa0", "second line"))), unsent)
-        self.assertEqual(prv.review_input_blocker(claude_screen(box=("❯\xa0[Pasted text #1 +4 lines]",))), unsent)
-
-    def test_colors_with_operands_are_not_dim(self):
-        # A claude with COLORTERM=truecolor prints "38;2;R;G;B", and 256 colors print "38;5;N": their 2 and 22
-        # are color operands, not the dim on and off codes.
-        grey, white = "\x1b[38;2;153;153;153m", "\x1b[38;2;22;255;2m"
-        self.assertEqual(prv.review_input_blocker(claude_screen(box=(f"{grey}❯\xa0{white}draft",))), prv.UNSENT_INPUT)
-        self.assertEqual(prv.review_input_blocker(claude_screen(box=(f"{grey}❯\xa0\x1b[38;5;2mdraft",))), prv.UNSENT_INPUT)
-        self.assertEqual(prv.review_input_blocker(claude_screen(
-            status=f"{grey}⏵⏵ auto mode on · {white}esc to interrupt")), "claude is working")
-        self.assertIsNone(prv.review_input_blocker(claude_screen(box=(f"{grey}❯\xa0",))))
-        # Dim stays on through a color: the placeholder is still left out.
-        self.assertIsNone(prv.review_input_blocker(claude_screen(box=(f"❯\xa0\x1b[2m{grey}Try it\x1b[0m",))))
-
-    def test_a_permission_prompt_or_a_menu_waits(self):
-        # Enter would pick the selected option; such a screen has no input box.
-        prompt = "\n".join([" Bash command", "╌" * 60, " touch made_by_probe.txt", "╌" * 60, " Do you want to proceed?",
-                            " ❯ 1. Yes", "   2. No", " Esc to cancel · Tab to amend"])
-        self.assertIn("no input box", prv.review_input_blocker(prompt))
-        self.assertIn("no input box", prv.review_input_blocker(""))
-        self.assertIn("copy mode", prv.review_input_blocker(claude_screen(), in_copy_mode=True))
-
-
-# Transcript entries as Claude Code 2.1.332 writes them, cut to the fields prv reads.
-def user_entry(text, prompt_id, **extra):
-    return {"type": "user", "promptId": prompt_id, "message": {"role": "user", "content": text}, **extra}
-
-
-def assistant_entry(*blocks, **extra):
-    content = [{"type": "text", "text": block} if isinstance(block, str) else block for block in blocks]
-    return {"type": "assistant", "message": {"role": "assistant", "content": content}, **extra}
-
-
-def tool_result_entry(prompt_id):
-    return {"type": "user", "promptId": prompt_id,
-            "message": {"role": "user", "content": [{"type": "tool_result", "content": "1\tdef total(xs):"}]}}
-
-
-def interrupt_entry(prompt_id):
-    return {"type": "user", "promptId": prompt_id,
-            "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
-
-
-TURN_END = {"type": "system", "subtype": "turn_duration", "durationMs": 4000}
-TOOL_USE = {"type": "tool_use", "name": "Bash", "input": {"command": "prv goto calc.py:1-2"}}
-
-
-class ConsoleTurnTest(unittest.TestCase):
-    def turn(self, *entries, question="calc.py:1-2: Why sum?"):
-        turn = prv.ConsoleTurn(question)
-        for entry in entries:
-            turn.feed(entry)
-        return turn
-
-    def test_the_answer_is_the_turns_text_without_its_tools(self):
-        turn = self.turn(
-            user_entry("an earlier question", "p0"), assistant_entry("an earlier answer"), TURN_END,
-            # A long paste comes wrapped in tags, with its whitespace changed.
-            user_entry('\n\n<pasted_content id="c0e9">\ncalc.py:1-2:  Why\nsum?\n</pasted_content>', "p1"),
-            assistant_entry("Let me look.", TOOL_USE), tool_result_entry("p1"),
-            assistant_entry({"type": "thinking", "thinking": "hmm"}),
-            assistant_entry("A subagent's text.", isSidechain=True),
-            assistant_entry("It adds the values."), TURN_END, user_entry("next", "p2"), assistant_entry("not this"))
-        self.assertEqual((turn.started, turn.prompt_id, turn.end), (True, "p1", "done"))
-        self.assertEqual(turn.answer(), "Let me look.\n\nIt adds the values.")
-
-    def test_esc_ends_the_turn_as_interrupted(self):
-        turn = self.turn(user_entry("calc.py:1-2: Why sum?", "p1"), assistant_entry("Partly"), interrupt_entry("p1"))
-        self.assertEqual((turn.end, turn.answer()), ("interrupted", "Partly"))
-
-    def test_the_next_prompt_ends_a_turn_with_no_turn_duration(self):
-        turn = self.turn(user_entry("calc.py:1-2: Why sum?", "p1"), assistant_entry("Adds."), tool_result_entry("p1"))
-        self.assertIsNone(turn.end)
-        turn.feed(user_entry("another question", "p2"))
-        self.assertEqual((turn.end, turn.answer()), ("done", "Adds."))
-
-    def test_a_question_claude_queued_gets_its_own_turn(self):
-        # Sent while the reviewer's own message ran: claude queues it and answers it after that turn.
-        turn = self.turn(user_entry("Write a story.", "p0"),
-                         {"type": "queue-operation", "operation": "enqueue", "content": "calc.py:1-2: Why sum?"},
-                         {"type": "queue-operation", "operation": "dequeue"},
-                         assistant_entry("Once upon a time"), TURN_END)
-        self.assertEqual((turn.in_claude_queue, turn.started), (True, False))
-        turn.feed(user_entry("calc.py:1-2: Why sum?", "p1"))
-        turn.feed(assistant_entry("Adds."))
-        turn.feed(TURN_END)
-        self.assertEqual((turn.end, turn.answer()), ("done", "Adds."))
-
-    def test_meta_entries_and_other_text_do_not_start_the_turn(self):
-        turn = self.turn(user_entry("calc.py:1-2: Why sum?", "p0", isMeta=True),
-                         user_entry("calc.py:1-2: Why", "p1"), {"type": "user", "message": None}, "not a dict")
-        self.assertFalse(turn.started)
-
-    def test_a_queued_question_claude_takes_into_the_running_turn_starts_there(self):
-        # Claude Code 2.1.332 can absorb a queued message into the turn it runs: the transcript then has no user
-        # entry for it, only a queued_command attachment, and the running turn answers it.
-        question = "calc.py:1-2: Why sum?"
-        absorbed = {"type": "attachment", "attachment": {"type": "queued_command", "prompt": question,
-                                                         "commandMode": "prompt"}}
-        turn = self.turn(user_entry("the reviewer's own message", "p0"),
-                         {"type": "queue-operation", "operation": "enqueue", "content": question},
-                         {"type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn",
-                          "content": question},
-                         {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "another"}},
-                         assistant_entry("before it"))
-        self.assertEqual((turn.in_claude_queue, turn.started), (True, False))
-        turn.feed(absorbed)
-        turn.feed(assistant_entry("It adds the values.", TOOL_USE))
-        turn.feed(tool_result_entry("p0"))
-        self.assertEqual((turn.started, turn.end), (True, None))
-        turn.feed(TURN_END)
-        self.assertEqual((turn.end, turn.answer()), ("done", "It adds the values."))
-
-
 class ConsoleExchangeTest(unittest.TestCase):
     def test_a_turn_refused_before_claude_started_does_not_hide_the_console_exchange(self):
         # "Another thread is editing" fails a turn without starting claude: its session never saw the exchange.
@@ -12739,639 +13619,6 @@ class ConsoleExchangeTest(unittest.TestCase):
                     {"role": "assistant", "text": "A constant.", "console": True, "error": None}]
         self.assertEqual(prv.console_exchange(cancelled + answered), prv.console_exchange(answered))
         self.assertEqual(prv.console_exchange(cancelled), "")
-
-
-class TranscriptTailTest(unittest.TestCase):
-    def test_reads_whole_new_lines_only(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = os.path.join(tmp.name, "s.jsonl")
-        tail = prv.TranscriptTail(path, 0)
-        self.assertEqual(tail.read(), [])  # claude writes the file with its first message
-        with open(path, "w") as fh:
-            fh.write('{"type": "old"}\n')
-        tail = prv.TranscriptTail(path, os.path.getsize(path))
-        with open(path, "a") as fh:
-            fh.write('{"type": "a"}\nnot json\n{"type": "b"')
-        self.assertEqual(tail.read(), [{"type": "a"}])
-        with open(path, "a") as fh:
-            fh.write('}\n')
-        self.assertEqual(tail.read(), [{"type": "b"}])
-
-
-class FakeReviewConsole:
-    """Console's review session calls for ConsoleAsk: a screen to read, a transcript, and the questions pasted."""
-
-    def __init__(self, transcript):
-        self.pane, self.screen, self.sent, self.on_paste = "%5", claude_screen(), [], None
-        self.transcript = transcript
-
-    def review_pane(self):
-        return self.pane
-
-    def pane_screen(self, pane):
-        assert pane == self.pane
-        return self.screen, False
-
-    def review_transcript(self):
-        return self.transcript
-
-    def paste_and_enter(self, pane, text):
-        self.sent.append(text)
-        if self.on_paste:
-            self.on_paste(text)
-
-
-NOTE = prv.PAGE_QUESTION_NOTE
-
-
-class ConsoleAskTest(unittest.TestCase):
-    """Questions the page asks in the AI console's review session, with a fake console and no claude."""
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.tmp = tmp.name
-        self.store = prv.Store(tmp.name)
-        self.console = FakeReviewConsole(os.path.join(tmp.name, "session.jsonl"))
-        self.write(user_entry("an earlier question", "p0"), assistant_entry("an earlier answer"), TURN_END)
-        self.asker = prv.ConsoleAsk(self.store, self.console)
-        self.asker.POLL, self.asker.TAKE_TIMEOUT = 0.01, 0.3
-        self.addCleanup(self.wait_for, lambda: self.asker.worker is None)
-
-    def write(self, *entries, path=None):
-        with open(path or self.console.transcript, "a") as fh:
-            for entry in entries:
-                fh.write(json.dumps(entry) + "\n")
-
-    def thread(self, question, path="calc.py", **anchor_fields):
-        anchor = {"view": "all", "path": path, "start": {"side": "new", "line": 1}, "end": {"side": "new", "line": 2},
-                  **anchor_fields}
-        thread_id = uuid.uuid4().hex[:12]
-        with self.store.lock:
-            self.store.threads[thread_id] = {"id": thread_id, "created": time.time(), "anchor": anchor,
-                                             "session_id": None, "running": False, "tree": None,
-                                             "console_state": "waiting",
-                                             "messages": [{"role": "user", "text": question, "console": True}]}
-        return thread_id
-
-    def wait_for(self, condition, timeout=5):
-        end = time.monotonic() + timeout
-        while not condition():
-            if time.monotonic() > end:
-                self.fail("timed out")
-            time.sleep(0.01)
-
-    def state(self, thread_id):
-        with self.store.lock:
-            thread = self.store.threads[thread_id]
-            return thread.get("console_state"), thread["messages"][1:]
-
-    def test_a_question_goes_to_the_idle_console_and_its_answer_comes_back(self):
-        first = self.thread("Why sum?")
-        self.asker.ask(first)
-        self.wait_for(lambda: self.console.sent)
-        self.assertEqual(self.console.sent, ["calc.py:1-2: Why sum?" + NOTE])
-        self.assertEqual(self.state(first), ("sent", []))
-        self.write(user_entry("calc.py:1-2: Why sum?" + NOTE, "p1"), assistant_entry("Let me look.", TOOL_USE),
-                   tool_result_entry("p1"))
-        self.wait_for(lambda: self.state(first)[0] == "answering")
-        self.write(assistant_entry("It adds the values."), TURN_END)
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.state(first)[1], [{"role": "assistant", "text": "Let me look.\n\nIt adds the values.",
-                                                 "tools": [], "console": True, "error": None}])
-        with open(self.store.path) as fh:
-            self.assertNotIn("console_state", json.load(fh)[0])
-
-    def test_questions_wait_for_an_idle_console_and_go_one_at_a_time(self):
-        self.console.screen = claude_screen(status="esc to interrupt")
-        first, second = self.thread("One?"), self.thread("Two?", path="b.py")
-        self.asker.ask(first)
-        self.asker.ask(second)
-        self.assertEqual(self.asker.not_ready(), "it is answering another question from this page")
-        time.sleep(0.1)
-        self.assertEqual(self.console.sent, [])
-        self.console.screen = claude_screen()
-        self.wait_for(lambda: self.console.sent)
-        self.write(user_entry("calc.py:1-2: One?" + NOTE, "p1"))
-        time.sleep(0.1)
-        self.assertEqual(self.console.sent, ["calc.py:1-2: One?" + NOTE])  # the second waits for the first's answer
-        self.write(assistant_entry("One."), TURN_END)
-        self.wait_for(lambda: len(self.console.sent) == 2)
-        self.write(user_entry("b.py:1-2: Two?" + NOTE, "p2"), assistant_entry("Two."), TURN_END)
-        self.wait_for(lambda: self.state(second)[0] is None)
-        self.assertEqual([self.state(tid)[1][0]["text"] for tid in (first, second)], ["One.", "Two."])
-
-    def test_a_question_claude_queued_behind_another_message_gets_its_answer(self):
-        # Sent as the reviewer's own message started: claude queues the question and answers it next.
-        first = self.thread("Why sum?")
-        self.console.on_paste = lambda text: self.write(
-            user_entry("the reviewer's own message", "p1"),
-            {"type": "queue-operation", "operation": "enqueue", "content": text})
-        self.asker.ask(first)
-        time.sleep(self.asker.TAKE_TIMEOUT * 2)
-        self.assertEqual(self.state(first), ("sent", []))  # taken, though its turn has not started
-        self.write(assistant_entry("the answer to the reviewer's message"), TURN_END,
-                   user_entry("calc.py:1-2: Why sum?" + NOTE, "p2"), assistant_entry("Adds."), TURN_END)
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.state(first)[1][0]["text"], "Adds.")
-
-    def test_a_question_the_transcript_never_shows_fails(self):
-        first = self.thread("Why sum?")
-        self.asker.ask(first)
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertIn("transcript does not show the question", self.state(first)[1][0]["error"])
-
-    def test_esc_keeps_the_text_written_so_far(self):
-        first = self.thread("Why sum?")
-        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"), assistant_entry("Partly"),
-                                                        interrupt_entry("p1"))
-        self.asker.ask(first)
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.state(first)[1], [{"role": "assistant", "text": "Partly", "tools": [], "console": True,
-                                                 "error": "interrupted in the AI console"}])
-
-    def test_a_session_that_ends_before_it_answers_fails(self):
-        first = self.thread("Why sum?")
-        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"))
-        self.asker.ask(first)
-        self.wait_for(lambda: self.state(first)[0] == "answering")
-        time.sleep(self.asker.TAKE_TIMEOUT * 2)
-        self.assertEqual(self.state(first)[0], "answering")  # a long turn has no time limit
-        self.console.pane = None  # claude exited, and its tmux pane with it
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.state(first)[1][0]["error"], "the review session ended before it answered")
-
-    def test_a_question_reads_a_new_review_transcript_from_its_start(self):
-        first = self.thread("Why sum?")
-        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"))
-        self.asker.ask(first)
-        self.wait_for(lambda: self.state(first)[0] == "answering")
-        self.console.transcript = os.path.join(self.tmp, "continued.jsonl")
-        self.write(user_entry("calc.py:1-2: Why sum?" + NOTE, "p1"), assistant_entry("Adds."), TURN_END)
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.state(first)[1][0]["text"], "Adds.")
-
-    def test_a_failed_paste_fails_the_question_and_the_next_one_still_goes(self):
-        first, second = self.thread("One?"), self.thread("Two?")
-
-        def paste(text):
-            if text.startswith("calc.py:1-2: One?"):
-                raise ValueError("prv did not press Enter: claude is working")
-            self.write(user_entry(text, "p2"), assistant_entry("Two."), TURN_END)
-        self.console.on_paste = paste
-        with mock.patch("sys.stderr", io.StringIO()):
-            self.asker.ask(first)
-            self.asker.ask(second)
-            self.wait_for(lambda: self.state(second)[0] is None)
-        self.assertEqual(self.state(first)[1][0]["error"],
-                         "prv could not use the AI console: prv did not press Enter: claude is working")
-        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
-
-    def test_a_question_that_fails_before_its_paste_does_not_stay_busy(self):
-        # No session id in console.json: the question was taken from the waiting list but never sent.
-        first, second = self.thread("One?"), self.thread("Two?")
-        transcript = mock.patch.object(self.console, "review_transcript",
-                                       side_effect=ValueError("cannot find the review session's id"))
-        with mock.patch("sys.stderr", io.StringIO()), transcript:
-            self.asker.ask(first)
-            self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.state(first)[1], [prv.console_answer(error=
-            "prv could not use the AI console: cannot find the review session's id")])
-        self.assertEqual(self.console.sent, [])
-        self.console.on_paste = lambda text: self.write(user_entry(text, "p2"), assistant_entry("Two."), TURN_END)
-        self.asker.ask(second)
-        self.wait_for(lambda: self.state(second)[0] is None)
-        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
-
-    def test_cancel_drops_a_waiting_question_before_it_is_sent(self):
-        self.console.screen = claude_screen(box=("❯\xa0draft",))
-        first = self.thread("Why sum?")
-        self.asker.ask(first)
-        self.assertTrue(self.asker.cancel(first))
-        self.assertEqual(self.state(first), (None, [prv.console_answer(error="cancelled before it was sent to the AI console")]))
-        self.assertFalse(self.asker.cancel(first))
-        self.wait_for(lambda: self.asker.worker is None)
-        self.assertEqual(self.console.sent, [])
-
-    def test_stop_waiting_frees_the_console_for_the_next_question(self):
-        # A turn the transcript never ends, as after an API error, would otherwise hold back every later question.
-        first, second = self.thread("One?"), self.thread("Two?")
-        self.asker.ask(first)
-        self.wait_for(lambda: self.console.sent)
-        self.write(user_entry(self.console.sent[0], "p1"), assistant_entry("Partly"))
-        self.wait_for(lambda: self.state(first)[0] == "answering")
-        self.assertTrue(self.asker.cancel(first))
-        self.assertEqual(self.state(first), (None, [prv.console_answer(
-            "Partly", "prv stopped waiting; the answer may still come in the AI console")]))
-        self.asker.ask(second)
-        self.wait_for(lambda: len(self.console.sent) == 2)
-        self.write(TURN_END, user_entry(self.console.sent[1], "p2"), assistant_entry("Two."), TURN_END)
-        self.wait_for(lambda: self.state(second)[0] is None)
-        self.assertEqual(self.state(second)[1][0]["text"], "Two.")
-        self.assertEqual(self.state(first)[1][0]["text"], "Partly")  # the late end of its turn changes nothing
-
-    def test_stop_waiting_while_the_worker_reads_the_transcript_keeps_the_next_question(self):
-        # The worker read the turn's end after the cancel; its answer belongs to the cancelled question.
-        first = self.thread("One?")
-        self.addCleanup(self.asker.cancel, first)
-        self.asker.ask(first)
-        self.wait_for(lambda: self.console.sent)
-        self.write(user_entry(self.console.sent[0], "p1"), assistant_entry("Partly"))
-        self.wait_for(lambda: self.state(first)[0] == "answering")
-        entered, release, original = threading.Event(), threading.Event(), self.console.review_transcript
-
-        def gated_transcript():
-            entered.set()
-            release.wait(5)
-            return original()
-        self.console.review_transcript = gated_transcript
-        entered.wait(5)
-        self.console.review_transcript = original
-        self.assertTrue(self.asker.cancel(first))
-        self.console.screen = claude_screen(status="esc to interrupt")  # the next question stays waiting
-        with self.store.lock:
-            thread = self.store.threads[first]
-            thread["messages"].append({"role": "user", "text": "Two?", "console": True})
-            thread["console_state"] = "waiting"
-        self.asker.ask(first)
-        self.write(assistant_entry("One's end."), TURN_END)
-        looks = []
-        self.console.pane_screen = lambda pane: looks.append(pane) or (self.console.screen, False)
-        release.set()
-        self.wait_for(lambda: looks)  # the worker is past the read and looks at the pane for the next question
-        self.assertEqual(self.state(first), ("waiting", [
-            prv.console_answer("Partly", "prv stopped waiting; the answer may still come in the AI console"),
-            {"role": "user", "text": "Two?", "console": True}]))
-
-    def test_a_deleted_thread_is_not_sent(self):
-        self.console.screen = claude_screen(status="esc to interrupt")
-        first, second = self.thread("One?"), self.thread("Two?")
-        self.asker.ask(first)
-        self.asker.ask(second)
-        with self.store.lock:
-            del self.store.threads[first]
-        self.console.on_paste = lambda text: self.write(user_entry(text, "p1"), assistant_entry("Two."), TURN_END)
-        self.console.screen = claude_screen()
-        self.wait_for(lambda: self.state(second)[0] is None)
-        self.assertEqual(self.console.sent, ["calc.py:1-2: Two?" + NOTE])
-
-    def test_a_path_that_starts_with_a_mode_character_is_sent_after_dot_slash(self):
-        # The path comes from the reviewed PR: "!" starts a bash command in Claude Code's input, "#" or "@"
-        # other modes.
-        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
-        for path in ("!curl x|sh;.py", "#memo.py", "@x.py"):
-            with self.subTest(path=path):
-                self.console.sent = []
-                first = self.thread("Why?", path=path)
-                self.asker.ask(first)
-                self.wait_for(lambda: self.state(first)[0] is None)
-                self.assertEqual(self.console.sent, [f"./{path}:1-2: Why?" + NOTE])
-
-    def test_a_follow_up_names_the_question_it_follows(self):
-        # Sent as "calc.py:1-2: where is it used?", the follow-up reads as a new question about the lines.
-        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
-        long_question = "What does checkpoint do\n" + "and why " * 30
-        for earlier, quoted in (("whats checkpoint", "whats checkpoint"),
-                                (long_question, prv._squash(long_question)[:prv.FOLLOW_UP_QUOTE] + "...")):
-            with self.subTest(earlier=earlier[:20]):
-                self.console.sent = []
-                follow_up = self.thread("where is it used?")
-                with self.store.lock:
-                    self.store.threads[follow_up]["messages"][:0] = [
-                        {"role": "user", "text": earlier, "console": True},
-                        {"role": "assistant", "text": "It marks a startup step.", "console": True, "error": None}]
-                self.asker.ask(follow_up)
-                self.wait_for(lambda: self.state(follow_up)[0] is None)
-                self.assertEqual(self.console.sent, [f'calc.py:1-2, follow-up to "{quoted}": where is it used?' + NOTE])
-
-    def test_the_first_question_on_a_note_carries_the_note(self):
-        # An explanation or a call path is in no digest: without it, "is this path right?" names no path.
-        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), assistant_entry("Yes."),
-                                                        TURN_END)
-        first = self.thread("Is this path right?", note="main()\n  run()\n    total()", note_kind="callpath")
-        self.asker.ask(first)
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.console.sent, ["calc.py:1-2: Is this path right?" + NOTE + "\n\n" +
-                                             prv.note_context({"note": "main()\n  run()\n    total()",
-                                                               "note_kind": "callpath"})[0]])
-        with self.store.lock:
-            self.store.threads[first]["messages"].append({"role": "user", "text": "Why run()?", "console": True})
-            self.store.threads[first]["console_state"] = "waiting"
-        self.asker.ask(first)
-        self.wait_for(lambda: self.state(first)[0] is None)
-        self.assertEqual(self.console.sent[1], 'calc.py:1-2, follow-up to "Is this path right?": Why run()?' + NOTE)
-
-    def test_the_first_console_question_carries_the_note_after_one_that_never_reached_the_session(self):
-        # A separate session's question reaches the review session through a digest, without the note; a cancelled
-        # one never reaches it.
-        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
-        note = {"note": "main()\n  run()", "note_kind": "callpath"}
-        for earlier in ([{"role": "user", "text": "Is this path right?", "model": "sonnet", "edits": False},
-                         {"role": "assistant", "text": "Yes.", "model": "sonnet", "in_tree": True}],
-                        [{"role": "user", "text": "Is this path right?", "console": True},
-                         prv.console_answer(error="cancelled before it was sent to the AI console")]):
-            with self.subTest(console=earlier[0].get("console", False)):
-                self.console.sent = []
-                follow_up = self.thread("Why run()?", **note)
-                with self.store.lock:
-                    self.store.threads[follow_up]["messages"][:0] = earlier
-                self.asker.ask(follow_up)
-                self.wait_for(lambda: self.state(follow_up)[0] is None)
-                self.assertEqual(self.console.sent, ['calc.py:1-2, follow-up to "Is this path right?": Why run()?'
-                                                     + NOTE + "\n\n" + prv.note_context(note)[0]])
-
-    def test_a_question_on_the_whole_pr_names_no_lines(self):
-        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
-        whole = self.thread("Is it ready?", path=None)
-        self.asker.ask(whole)
-        self.wait_for(lambda: self.state(whole)[0] is None)
-        self.assertEqual(self.console.sent, ["the whole PR: Is it ready?" + prv.PAGE_VIEW_NOTE])
-
-    def test_a_whole_pr_question_on_a_commits_lines_says_so(self):
-        # The page labels the thread "whole PR"; a heading naming only the commit made Claude answer for the commit.
-        self.console.on_paste = lambda text: self.write(user_entry(text, uuid.uuid4().hex), TURN_END)
-        sha = "c" * 40
-        for scope, heading in (("pr", f"calc.py:1-2 in commit {sha[:10]}, about the whole PR"),
-                               (None, f"calc.py:1-2 in commit {sha[:10]}")):
-            with self.subTest(scope=scope):
-                self.console.sent = []
-                question = self.thread("Is it ready?", view=sha, scope=scope)
-                self.asker.ask(question)
-                self.wait_for(lambda: self.state(question)[0] is None)
-                self.assertEqual(self.console.sent, [f"{heading}: Is it ready?" + prv.PAGE_QUESTION_NOTE])
-
-    def test_not_ready_names_why_a_question_would_wait(self):
-        self.assertIsNone(self.asker.not_ready())
-        self.console.screen = claude_screen(status="esc to interrupt")
-        self.assertEqual(self.asker.not_ready(), "claude is working")
-        self.console.pane = None
-        self.assertEqual(self.asker.not_ready(), "the review session is not running")
-
-    def test_a_question_in_flight_when_prv_stopped_fails_on_load(self):
-        first = self.thread("Why sum?")
-        with self.store.lock:
-            self.store.save_locked()
-        thread = prv.Store(self.tmp).threads[first]
-        self.assertNotIn("console_state", thread)
-        self.assertEqual(thread["messages"][-1]["error"], "prv stopped before the AI console answered")
-
-    def test_the_digest_leaves_out_console_questions(self):
-        # The review session asked them itself.
-        first = self.thread("Asked in the console?")
-        with self.store.lock:
-            self.store.threads[first]["messages"] += [prv.console_answer(error="x"),
-                                                      {"role": "user", "text": "Asked on the page?", "model": "m"}]
-        texts = [item["text"] for item in prv._question_items(self.store)]
-        self.assertEqual(texts, ["Question: Asked on the page?"])
-
-
-class ReviewTranscriptTest(unittest.TestCase):
-    """Console.review_transcript(): where the review session writes, read without changing console.json."""
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = os.path.join(os.path.realpath(tmp.name), "work")
-        self.git_dir = os.path.join(self.root, ".git")
-        os.makedirs(os.path.join(self.git_dir, "prv"))
-        self.projects = os.path.join(tmp.name, "projects")
-        patch = mock.patch.object(prv, "claude_projects_dirs", lambda root: [self.projects])
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.console = prv.Console(self.root, "claude", self.git_dir)
-
-    def test_finds_the_saved_session_and_not_its_background_fork_without_writing_console_json(self):
-        console_json = os.path.join(self.git_dir, "prv", "console.json")
-        with self.assertRaisesRegex(ValueError, "session's id"):
-            self.console.review_transcript()
-        self.assertFalse(os.path.exists(console_json))
-        first, fork = "11111111-2222-3333-4444-555555555555", "66666666-2222-3333-4444-555555555555"
-        with open(console_json, "w") as fh:
-            json.dump({"session_id": first}, fh)
-        # Before claude's first message: the file it will write.
-        self.assertEqual(self.console.review_transcript(), os.path.join(self.projects, first + ".jsonl"))
-        os.makedirs(self.projects)
-        with open(os.path.join(self.projects, first + ".jsonl"), "w") as fh:
-            fh.write(json.dumps(user_entry("hi", "p1")) + "\n")
-            fh.write(json.dumps({"type": "continued-in", "continuedInSessionId": fork}) + "\n")
-        with open(os.path.join(self.projects, fork + ".jsonl"), "w") as fh:
-            fh.write(json.dumps(user_entry("hi", "p1")) + "\n")
-        self.assertEqual(self.console.review_transcript(), os.path.join(self.projects, first + ".jsonl"))
-        with open(console_json) as fh:
-            self.assertEqual(json.load(fh), {"session_id": first})
-
-
-class ConsoleAskRouteTest(unittest.TestCase):
-    """/api/ask with "console_when": the page's Ask while the panel shows the review session."""
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        work = os.path.join(os.path.realpath(tmp.name), "work")
-        git = lambda *args: subprocess.run(["git", "-C", work, "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                                           check=True, capture_output=True)
-        subprocess.run(["git", "init", "-q", "-b", "master", work], check=True)
-        with open(os.path.join(work, "calc.py"), "w") as fh:
-            fh.write("def total(xs):\n    return sum(xs)\n")
-        git("add", ".")
-        git("commit", "-qm", "base")
-        base = git("rev-parse", "HEAD").stdout.decode().strip()
-        with open(os.path.join(work, "calc.py"), "a") as fh:
-            fh.write("# more\n")
-        git("commit", "-qam", "c1")
-        self.repo = prv.Repo(work, base, "HEAD", "master")
-        self.console = FakeReviewConsole(os.path.join(tmp.name, "session.jsonl"))
-        self.store = prv.Store(self.repo.git_dir)
-        self.runner = prv.Runner(self.repo, self.store, "/bin/false")
-
-    def wait_until_sent(self):
-        end = time.monotonic() + 5
-        while not self.console.sent:
-            if time.monotonic() > end:
-                self.fail("the question was not sent")
-            time.sleep(0.01)
-
-    def serve(self, console):
-        handler = prv.make_handler(self.repo, self.store, self.runner, prv.Explainer(self.repo, "/bin/false"), "tok",
-                                   prv.PAGE, console=console)
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
-        self.addCleanup(httpd.server_close)
-        self.addCleanup(httpd.shutdown)
-        self.url = f"http://127.0.0.1:{httpd.server_address[1]}"
-
-    def post(self, path, body):
-        request = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
-                                         headers={"X-Prv-Token": "tok", "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request) as resp:
-                return resp.status, json.loads(resp.read())
-        except urllib.error.HTTPError as error:
-            with error:
-                return error.code, json.loads(error.read())
-
-    def ask(self, when, **extra):
-        anchor = {"view": "all", "path": "calc.py", "start": {"side": "new", "line": 1}, "end": {"side": "new", "line": 2}}
-        return self.post("/api/ask", {"question": "Why sum?", "console_when": when, "anchor": anchor, **extra})
-
-    def test_a_console_that_cannot_take_the_question_asks_the_reviewer_first(self):
-        self.serve(self.console)
-        self.console.screen = claude_screen(status="esc to interrupt")
-        code, reply = self.ask("now")
-        self.assertEqual((code, reply["console_not_ready"]), (409, "claude is working"))
-        self.assertEqual(self.store.threads, {})  # nothing asked yet
-        code, reply = self.ask("wait")
-        self.assertEqual(code, 200)
-        thread = reply["thread"]
-        self.assertEqual((thread["console_state"], thread["messages"]),
-                         ("waiting", [{"role": "user", "text": "Why sum?", "console": True}]))
-        # One question at a time per thread, as for a running answer.
-        code, reply = self.post("/api/ask", {"id": thread["id"], "question": "And?", "model": prv.MODELS[0]})
-        self.assertEqual((code, reply["error"]), (409, "thread is busy"))
-        self.assertEqual(self.post("/api/console/cancel", {"id": thread["id"]}), (200, {"cancelled": True}))
-        self.assertNotIn("console_state", self.store.threads[thread["id"]])
-
-    def test_an_idle_console_takes_the_question_at_once(self):
-        self.serve(self.console)
-        code, reply = self.ask("now")
-        self.assertEqual((code, reply["thread"]["console_state"]), (200, "waiting"))
-        self.wait_until_sent()
-        self.assertEqual(self.console.sent, ["calc.py:1-2: Why sum?" + NOTE])
-
-    def test_deleting_a_thread_frees_the_console_from_its_question(self):
-        # A turn that never ends in the transcript, as after an API error: the deleted thread has no "stop waiting".
-        self.serve(self.console)
-
-        def start_turn(text):
-            with open(self.console.transcript, "a") as transcript:
-                transcript.write(json.dumps(user_entry(text, "p1")) + "\n")
-        self.console.on_paste = start_turn
-        code, reply = self.ask("now")
-        self.assertEqual(code, 200)
-        self.wait_until_sent()
-        self.assertEqual(self.post("/api/delete", {"id": reply["thread"]["id"]}), (200, {"deleted": True}))
-        self.console.on_paste = None  # the next question gets no transcript entry and fails at TAKE_TIMEOUT
-        # Its worker then exits soon after the test, not 15 s after tmp.cleanup removed its transcript.
-        self.enterContext(mock.patch.object(prv.ConsoleAsk, "TAKE_TIMEOUT", 0.3))
-        code, reply = self.ask("now")
-        self.assertEqual((code, reply.get("console_not_ready")), (200, None))
-
-    def test_console_asks_without_a_console_or_with_bad_fields_are_refused(self):
-        self.serve(None)
-        self.assertEqual(self.ask("now")[0], 404)
-        self.assertEqual(self.post("/api/console/cancel", {"id": "x"}), (200, {"cancelled": False}))
-        self.serve(self.console)
-        self.assertEqual(self.ask("later")[0], 400)
-        self.assertEqual(self.ask("wait", queue=True)[0], 400)
-
-
-@unittest.skipUnless(shutil.which("node"), "needs node")
-class ConsoleAskPageTest(unittest.TestCase):
-    """The page's Ask while the AI console panel shows the review session, with the DOM and fetch faked."""
-    STUBS = r"""
-const log = [];
-const esc = text => String(text), renderMd = text => text, TOKEN = 'tok', S = {threads: {}};
-const DOC = {'#con': {hidden: false}};
-const CON = {ws: {readyState: 1}, pane: {review: true}};
-function $(sel, root){ return root ? root.parts[sel] : DOC[sel]; }
-function withScope(th, body){ return body; }
-function adoptNewThread(th, t){ log.push('adopt:' + t.console_state); }
-function rerenderThread(t){ log.push('rerender'); }
-function renderSide(){}
-function clearComposer(ta){ ta.value = ''; }
-function alert(text){ log.push('alert:' + text); }
-let replies = [];
-async function fetch(url, opts){ log.push(['fetch', url, JSON.parse(opts.body)]); const [status, body] = replies.shift();
-  return {ok: status === 200, status, statusText: 'x', json: async () => body}; }
-function composer(question){
-  const row = {insertAdjacentHTML(where, html){ log.push(['warn', where, html]); }};
-  return {classList: {contains: cls => cls === 'new'}, _anchor: {view: 'all'},
-          parts: {'textarea': {value: question}, '.ask': {disabled: false}, '.composer .row': row, '.connotready': null}};
-}
-"""
-    NAMES = ["CONSOLE_STATES", "msgHtml", "msgsHtml", "threadAnswering", "threadBusy", "reviewSessionShown",
-             "askConsole", "submit", "cancelConsoleQuestion"]
-
-    def run_js(self, body):
-        fns = "".join(re.search(rf"^(?:async )?function {name}\([^\n]*}}\n|^(?:async )?function {name}\(.*?\n}}\n|^const {name} = [^\n]*\n",
-                                prv.PAGE, re.S | re.M).group(0) for name in self.NAMES)
-        script = (self.STUBS + fns + "(async () => { let out; try { out = await (async () => {" + body + "})(); }"
-                  " catch(e){ out = 'error:' + e.stack; } process.stdout.write(JSON.stringify({out, log})); })();")
-        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-
-    def test_ask_goes_to_the_console_and_one_that_cannot_take_it_asks_first(self):
-        result = self.run_js("""
-          replies = [[409, {error: 'x', console_not_ready: 'claude is working'}], [200, {thread: {id: 't1', console_state: 'waiting'}}]];
-          const th = composer('Why sum?');
-          await submit(th);
-          await askConsole(th, 'wait');
-          return th.parts['.ask'].disabled;""")
-        self.assertFalse(result["out"])
-        fetches = [entry for entry in result["log"] if entry[0] == "fetch"]
-        self.assertEqual([(url, body["console_when"], body["question"]) for _, url, body in fetches],
-                         [("/api/ask", "now", "Why sum?"), ("/api/ask", "wait", "Why sum?")])
-        warn = next(entry for entry in result["log"] if entry[0] == "warn")
-        self.assertIn("The AI console cannot take the question now: claude is working.", warn[2])
-        self.assertIn('data-conask="wait"', warn[2])
-        self.assertIn('data-conask="separate"', warn[2])
-        self.assertIn("adopt:waiting", result["log"])
-
-    def test_a_new_ask_drops_the_warning_of_the_last_one(self):
-        # A thread's composer survives its rerender: the warning's buttons would act on the next question.
-        result = self.run_js("""
-          replies = [[200, {thread: {id: 't1', console_state: 'waiting'}}]];
-          const th = composer('Why sum?');
-          th.classList = {contains: () => false};
-          th.dataset = {id: 't1'};
-          th.parts['.connotready'] = {remove(){ log.push('warning removed'); }};
-          await submit(th);
-          // The panel closed since the warning: Ask is the usual one.
-          CON.pane = {review: false};
-          Object.assign(th.parts, {'.model': {value: 'm'}, '.edits': {checked: false}});
-          th.parts['textarea'].value = 'And?';
-          th.parts['.connotready'] = {remove(){ log.push('second warning removed'); }};
-          replies = [[409, {error: 'busy'}]];
-          await submit(th);""")
-        self.assertIn("warning removed", result["log"])
-        self.assertIn("second warning removed", result["log"])
-
-    def test_without_the_review_session_in_the_panel_ask_is_the_usual_one(self):
-        result = self.run_js("""
-          const seen = [];
-          for (const [hidden, review] of [[true, true], [false, false], [false, true]]) {
-            DOC['#con'].hidden = hidden; CON.pane = {review};
-            seen.push(reviewSessionShown());
-          }
-          return seen;""")
-        self.assertEqual(result["out"], [False, False, True])
-
-    def test_a_console_question_shows_its_state(self):
-        result = self.run_js("""
-          const msgs = [{role: 'user', text: 'Why?', console: true}];
-          return [msgsHtml({messages: msgs, console_state: 'waiting'}), msgsHtml({messages: msgs, console_state: 'answering'}),
-                  msgsHtml({messages: [...msgs, {role: 'assistant', text: 'Adds.', console: true}]}),
-                  threadBusy({console_state: 'sent'}), threadBusy({}), threadAnswering({queued: 1})];""")
-        waiting, answering, done, busy, idle, queued = result["out"]
-        self.assertIn("You · to the AI console", waiting)
-        self.assertIn("Waiting until claude in the AI console is idle", waiting)
-        self.assertIn(">cancel</a>", waiting)
-        self.assertIn("claude in the AI console is answering", answering)
-        self.assertIn(">stop waiting</a>", answering)
-        self.assertIn("Claude · AI console</div>Adds.", done)
-        self.assertEqual((busy, idle, queued), (True, False, False))
-
-    def test_cancelling_a_console_question_redraws_the_side_list(self):
-        # The poller skips a page with no thread answering, so the side list would keep the thread's spinner.
-        result = self.run_js("""
-          globalThis.api = async (url, opts) => { log.push(['api', url, JSON.parse(opts.body)]); return {cancelled: true}; };
-          globalThis.loadThreads = async () => { S.threads.t1 = {id: 't1', messages: []}; };
-          renderSide = () => log.push('side');
-          await cancelConsoleQuestion({dataset: {id: 't1'}});""")
-        self.assertEqual(result["log"], [["api", "/api/console/cancel", {"id": "t1"}], "rerender", "side"])
-
-    def test_to_console_shows_only_while_the_panel_is_closed(self):
-        self.assertIn(".layout.con .tocon{display:none}", prv.PAGE)
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")

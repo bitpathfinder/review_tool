@@ -154,7 +154,7 @@ The commit card in "Uncommitted changes":
 - Optional: [GitHub CLI](https://cli.github.com/) (`gh`, logged in) for PR links, review comments
   and `prv new_review`; the qodo CLI for the Qodo review.
 - git-lfs is not needed: without it, `prv new_review` checks LFS files out as their pointer files.
-- For `--with-ai-console`: tmux and the openssl command.
+- For `--with-ai-console`: the openssl command.
 
 ## Install on a new machine
 
@@ -424,40 +424,85 @@ Both find the prv serving the checkout through `<git-dir>/prv/server.json`, whic
 token and is readable only by you. To teach a session, add a line such as this to its `CLAUDE.md`:
 "To show me code, run `prv goto PATH:LINE`; to propose a review comment, run `prv draft PATH:LINE TEXT`."
 
-### AI console
+### Chat with the review session
 
-`prv --with-ai-console` (also on `prv new_review`) adds **Console** to the header: a side panel with the
-checkout's review session, a Claude Code session in tmux. The panel attaches to a tmux pane, so it shows the
-live session; closing the panel or the tab only detaches, and claude keeps running.
+`prv --with-ai-console` (also on `prv new_review`) adds **Chat** to the header: a side panel with the
+checkout's review session, a Claude Code session that prv runs on the checkout. prv runs it headless
+(`claude -p` with stream-json input and output) and renders the conversation in the panel: replies as
+Markdown, tool calls folded with their input and output, updated as claude ends each block of text. Type
+in the box at the bottom; Enter sends, Shift+Enter starts a new line. Closing the panel or the tab does
+not stop claude. Stopping prv (Ctrl+C or `kill`) interrupts claude's turn and ends claude, and the next
+message resumes the conversation. If prv dies without its shutdown, as on SIGKILL, claude finishes its
+turn and then exits; a prv started meanwhile names that claude and does not start a second one.
 
-- **Review session:** the panel opens on a claude that prv starts for the checkout, in a tmux session
-  `prv-review-*`, with the checkout as its folder. The review session's system prompt tells it about
-  prv: `.git/prv/review-context.md` (the range, its commits and the PR, rewritten whenever the panel opens)
-  and `prv goto` / `prv draft` to show you code and propose review comments. The prompt also tells claude
-  to run `prv goto` for the place an answer is mostly about and to cite the rest as `path:line`. Claude
-  pastes code only for a change it suggests or for code `prv goto` cannot open. A resumed conversation
-  keeps the system prompt it started with. After a prv upgrade, exit claude, press **Review session**,
-  then run `/clear` to start a conversation with the new prompt. The claude session id is kept in
-  `.git/prv/console.json`: once claude ends, opening the panel or **Review session** resumes the same
-  conversation, also after a reboot. When claude exits while its agents or shell tasks still run,
-  Claude Code moves the conversation into a background job with a new session id. **Review session**
-  refuses while a claude outside prv's review session runs the conversation, such as that job or a
-  claude you resumed yourself. The error names that claude's session and pid, and for a job the
-  `claude attach` and `claude stop` commands. Otherwise prv resumes the session where you typed a
-  prompt last; for a tie, the one with the later reply, such as a job that worked on alone. The review
-  session is listed under prv's sessions too.
-- **prv's own tmux server:** the review sessions and the panels run on prv's own tmux server, the one
-  `tmux -L prv` names, not on yours. They do not show among your tmux sessions, your `~/.tmux.conf`
-  (plugins such as tmux-resurrect) does not touch them, and the panel never adds a session to your tmux.
-  A review session stays there until you type `/exit` in it; its window is named after the checkout. To
-  see them in a terminal: `TMUX= tmux -f /dev/null -L prv ls`, then `attach -t prv-review-…` with the
-  same options; without `-f /dev/null`, `attach` while prv's server is down starts it with your config.
-  A review session that an earlier prv started in your own tmux keeps running there; prv starts no
-  second one until you type `/exit` in it. Until then, pressing **Review session** shows an error
-  above the panel's terminal. The error names the old session's tmux pane, tmux session and tmux
-  server, and, when prv can find it, its claude session id (first 6 hex digits). Copies of
-  `prv-review-*` or `prv-console-*` sessions that tmux-resurrect restored in your tmux are no longer
-  prv's: close them.
+- **Review session:** the first message starts claude in the checkout. Its system prompt tells it about
+  prv: `.git/prv/review-context.md` (the range, its commits and the PR, rewritten before each of your
+  messages) and `prv goto` / `prv draft` to show you code and propose review comments. claude runs `prv
+  goto` only when you ask it to show a place, and cites code as `path:line`. The claude session id is
+  kept in `.git/prv/console.json`: after **Stop**, a prv restart or a reboot, the next message resumes
+  the same conversation, and the panel shows its earlier turns from the transcript. The panel's `claude
+  -p` waits for its shell tasks before it exits. An interactive claude that exits while its agents or
+  shell tasks still run moves the conversation into a background job with a new session id. prv then
+  resumes the session where you typed a prompt last; for a tie, the one with the later reply, such as a
+  job that worked on alone. The review session is listed under prv's sessions too.
+- **One claude at a time:** two claudes on one conversation write the same transcript, and their
+  conversations split. prv refuses to start while another claude runs the conversation, such as a
+  background job, a claude you resumed in a terminal, or a review session an earlier prv started in tmux.
+  The error names that claude's session and pid, and how to end that claude: type `/exit` in a terminal
+  claude, run `claude stop <id>` for a background job, `kill <pid>` for a headless `claude -p`, or open
+  an earlier prv's terminal session with `tmux -L prv attach -t prv-review-…` and type `/exit` there.
+  While the panel's claude runs, each message checks again: a claude you resumed in a terminal next to it
+  holds the message back with the same advice, and a question asked on the page waits until that claude
+  ends. A terminal claude that added turns and exited while the panel's claude sat idle also holds the
+  message back: the panel's claude has not read those turns, and its answer would fork the conversation.
+  Press **Stop**; the next message resumes the conversation with them. prv tells such turns apart by
+  their transcript entries: an interactive claude writes `"entrypoint":"cli"`, and a `claude -p` writes
+  `sdk-cli` as prv's own claude does, so a `claude -p` resume goes unseen.
+- **Settings and permissions:** the review session runs with your user settings only (`--setting-sources
+  user`): your permission rules, hooks and model apply. The reviewed branch's `.claude/settings.json` and
+  `CLAUDE.md` do not load; claude reads the checkout's files only through its tools. A tool call your
+  settings neither allow nor deny shows in the panel with **Allow** and **Deny** and its whole input, as
+  **Allow** approves all of it; an input too long to show (200,000 characters) gets only **Deny**. claude
+  waits for the answer. In auto mode (`permissions.defaultMode` `auto`), Claude Code approves most calls
+  itself, so few reach the panel. A request from a background agent stays open after the turn that
+  started the agent ends, until you answer it or claude withdraws it. An `AskUserQuestion` call shows its
+  questions with their options and an **Other** field; **Skip** lets claude go on without an answer.
+  While a request waits, a question asked on the page says so in its thread, also with the panel closed.
+- **One message at a time:** **Send** is disabled while claude works or waits for an answer, and prv
+  refuses a message sent then: claude may take it into its turn or run a turn of its own. claude also
+  starts turns on its own, such as when a background task ends; those count as work too. **Interrupt**
+  ends claude's current turn; the next message continues the same conversation. A message claude never
+  takes, because Interrupt came first, a hook blocked it or claude -p has no such command (such as
+  `/exit`), shows as a note with its text, and **Send** is enabled again. **Pull** waits while claude
+  works or a background task of claude's runs, and no message goes while a pull moves the working tree.
+  The panel's status line lists the background tasks.
+- **Stop** interrupts claude's turn and closes its input. A claude still running after 10 s, such as one
+  that waits for background tasks, gets SIGTERM together with its tool commands. Stop then shows the
+  command that continues the conversation in a terminal: `claude --resume <id>` with the same
+  `--setting-sources user` and hooks. With claude not running, as after a prv restart, Stop only shows
+  that command. After Stop, a question asked on the page waits; only a message typed in the panel starts
+  the review session again.
+- **Anchors:** your message N and claude's replies to it have the anchor `reply-N`; your messages count
+  from 1, slash commands included, and the session is told so. Each heading and bold lead-in (a paragraph
+  or list item that starts with bold text) has an anchor: the text lowercased, with each run of
+  characters other than letters and digits replaced by one `-`, and no `-` at either end.
+- **References:** the session is told to start each numbered point with a bold lead-in, such as
+  `**Problem 3: mutex held across the wait.**`, and to write a reference to an earlier point as a link to
+  its anchor: `[problem 3](#problem-3-mutex-held-across-the-wait)`. A link to the slug of the first words
+  also works: `[problem 3](#problem-3)`. A click scrolls the panel to the linked point and flashes it.
+  The panel looks for the nearest earlier point with that anchor, then the nearest earlier point whose
+  anchor starts with the link's slug, then a later point. Such a link in a page question's answer opens
+  the panel and goes to the latest point with that anchor.
+- **Places and names:** a place such as `calc.py:9-10` opens as `prv goto` opens it, with the line
+  numbers the session sees; **Back** returns when the page did not have to switch or reload the view.
+  Inline code that names a function or type defined in the view's files opens its definition, as
+  elsewhere on the page.
+- **Rules on resume:** a resumed conversation keeps its first system prompt, so the `SessionStart` hook
+  gives the panel's claude these rules at each start, also for a conversation that started in tmux. A
+  conversation that started in the panel has the rules in its system prompt, so a claude that resumes it
+  in a terminal still writes these links.
+- **Outline:** **Outline** lists your messages, numbered, with the headings and bold lead-ins of each
+  reply. A click scrolls to the point.
 - **Review state with each message:** before each of your messages reaches the review session, prv adds
   what changed in its review state since your previous message: your questions to Claude on lines of the
   diff and their answers, GitHub review threads (with their state) and the PR conversation, your pending
@@ -470,49 +515,34 @@ live session; closing the panel or the tab only detaches, and claude keeps runni
   most 9,000 characters; items that do not fit come with the next messages. Each text is cut at 600
   characters; `prv context --full` prints it whole. With no prv running, messages go through without a
   digest.
-- **Ask in the console:** while the panel shows the review session, **Ask** in a line's box sends the
-  question to that claude as `place: question` (`calc.py:9-10: why sum?`), and the answer also shows in
-  the thread on the page. In a commit's view with **Whole PR** checked, the place adds
-  `, about the whole PR`. The question tells claude that the page already shows those lines, so claude
-  runs `prv goto` only when the question asks to show a place. prv sends only when claude is idle, its
-  input box is empty, the pane is not in tmux copy mode, and no other question from the page is in the
-  console. Otherwise the line's box says why and offers two buttons: **Send when it is ready** waits,
-  then sends; **Ask in a separate session** asks a claude of its own, as without the console. A waiting
-  question has a **cancel** link. A sent one has **stop waiting**, for a turn that never ends in the
-  transcript, as after an API error: prv keeps the text so far and takes the next question.
-- **Console answers and follow-ups:** prv reads the answer from the session's transcript: all text
-  claude wrote in the turn, without its tool calls. A turn you end with Esc gives the text written up
-  to then, marked as interrupted. The review state digest leaves out console questions, because the
-  session has them already. A follow-up in the same thread names the question it follows
-  (`calc.py:9-10, follow-up to "why sum?": where is it used?`), so "it" means the thread's subject, not
-  the code on the lines. On a note (a GitHub comment, an AI finding, an explanation or a call path), the
-  note's text goes with the thread's console questions until claude answers one. A separate claude that
-  continues a thread gets the thread's console questions and answers it has not seen. **Add to batch**
-  always asks a separate claude.
-- **Links in the panel:** a place such as `calc.py:9-10` in the panel opens as `prv goto` opens it,
-  with the line numbers the session sees. **Back** returns when the page did not have to switch or
-  reload the view. A function or type name defined in the view's files opens its definition, or a list
-  when there are several. A name counts as code when Claude Code prints it in its inline-code color, or
-  when it is written like code: `parse()`, `db::table`, `snake_case` or `camelCase`. Each terminal line
-  is read on its own: a place longer than the panel is wide, split over two lines, links only the part on
-  one line, a shorter path or the wrong line number.
-- **Other sessions:** the list holds the panes of prv's tmux server, such as the review sessions of
-  other checkouts. Pick one and press **Connect**; the panel then opens on that pane until you pick
-  another one or press **Review session**. The pane that last ran `prv goto` or `prv draft` is marked
-  "last prv goto". Panes of your own tmux are not in the list.
-- **To console** in a line's box opens the panel. The button shows only while the panel is closed; with
-  the panel on the review session, **Ask** sends the question there.
-- Each panel gets its own grouped tmux session on prv's server, `prv-console-*`, so two panels can show
-  different windows. A window takes the size of the client used last, as tmux does by default: with a
-  terminal attached to the same review session, typing in the panel resizes it there too.
+- **Ask in the chat:** while the panel is open, **Ask** in a line's box sends the question to the review
+  session as `place: question` (`calc.py:9-10: why sum?`), and the answer also shows in the thread on
+  the page. In a commit's view with **Whole PR** checked, the place adds `, about the whole PR`. The
+  question tells claude that the page already shows those lines, so claude runs `prv goto` only when the
+  question asks to show a place. prv sends only when claude is idle, no permission request or
+  `AskUserQuestion` is open in the panel, no other question from the page is in the session, no pull
+  moves the working tree, no other claude runs the conversation, and the review session was not stopped
+  with **Stop**. Otherwise the line's box says why and offers two buttons: **Send when it is ready**
+  waits, then sends; **Ask in a separate session** asks a claude of its own, as without the panel. A
+  waiting question has a **cancel** link. A sent one has **stop waiting**, for a turn that does not end:
+  prv keeps the text so far and takes the next question.
+- **Answers and follow-ups:** the answer is all text claude wrote in the turn, without its tool calls. An
+  interrupted turn gives the text written up to then, marked as interrupted. The review state digest
+  leaves out these questions, because the session has them already. A follow-up in the same thread names
+  the question it follows (`calc.py:9-10, follow-up to "why sum?": where is it used?`), so "it" means the
+  thread's subject, not the code on the lines. On a note (a GitHub comment, an AI finding, an explanation
+  or a call path), the note's text goes with the thread's questions to the review session until claude
+  answers one. A separate claude that continues a thread gets the thread's review-session questions and
+  answers it has not seen. **Add to batch** always asks a separate claude.
+- **To chat** in a line's box opens the panel. The button shows only while the panel is closed; with
+  the panel open, **Ask** sends the question to the review session.
 
-The panel is a shell. With the flag prv serves https, so the token in the URL does not cross the
-network in clear text. The certificate is self-signed and kept in `~/.config/prv/tls/`, so the
-browser warns once per certificate: proceed if its SHA-256 fingerprint matches the one prv prints.
-prv makes a new certificate when an interface address or the hostname is one the certificate lacks,
-and 30 days before it expires. Anyone with the URL gets a shell, so share it with nobody. The https
-page is a new origin to the browser, with its own theme, layout and Viewed marks.
-
+The review session runs commands as you. With the flag prv serves https, so the token in the URL does not
+cross the network in clear text. The certificate is self-signed and kept in `~/.config/prv/tls/`, so the
+browser warns once per certificate: proceed if its SHA-256 fingerprint matches the one prv prints. prv
+makes a new certificate when an interface address or the hostname is one the certificate lacks, and 30
+days before it expires. Anyone with the URL can make the review session run commands, so share the URL
+with nobody. The https page is a new origin to the browser, with its own theme, layout and Viewed marks.
 ### Review state for any session
 
 `prv context` prints the same review state for any Claude session in the checkout, or for you:
@@ -550,8 +580,9 @@ each other within seconds, so the cheaper 5-minute cache is enough. Questions ke
 their follow-ups, and the AI review and the advanced AI review keep it because one answer can take over
 5 minutes.
 `CLAUDE_CODE_PROMPT_CACHE_TTL`, `ENABLE_PROMPT_CACHING_1H`, `ENABLE_PROMPT_CACHING_1H_BEDROCK` or
-`FORCE_PROMPT_CACHING_5M` in prv's environment wins; `promptCacheTtl` in settings.json does not. The AI
-console's claude is interactive and gets neither the tool denial nor the 5-minute cache.
+`FORCE_PROMPT_CACHING_5M` in prv's environment wins; `promptCacheTtl` in settings.json does not. The
+chat panel's review session gets neither the tool denial nor the 5-minute cache: it runs with your
+permission rules and asks you in the panel for the tools they do not cover.
 
 A question about a commit, "All changes" or "Changes since" runs Claude in a worktree of that commit
 (the view's head), under `<git-dir>/prv/wt/`. Grep and Read then see the files as the commit has them,
@@ -606,9 +637,8 @@ python3 -m unittest test_prv.py
 
 `vendor/` holds [highlight.js](https://highlightjs.org/) (BSD-3-Clause),
 [marked](https://marked.js.org/) (MIT), [DOMPurify](https://github.com/cure53/DOMPurify)
-(Apache-2.0 or MPL-2.0) and [Mermaid](https://mermaid.js.org/) 11.4.1 (MIT), each with its license header,
-and [xterm.js](https://xtermjs.org/) 5.5.0 with its fit add-on 0.10.0 (MIT, license in `vendor/LICENSE-xterm`).
-The page loads Mermaid only when it draws a diagram, and xterm.js only when the AI console opens.
+(Apache-2.0 or MPL-2.0) and [Mermaid](https://mermaid.js.org/) 11.4.1 (MIT), each with its license header.
+The page loads Mermaid only when it draws a diagram.
 
 ## License
 

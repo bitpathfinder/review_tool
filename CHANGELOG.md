@@ -2,6 +2,37 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-23
+
+- `--with-ai-console`: the side panel is now **Chat**, a rendered chat with the checkout's review
+  session instead of a tmux terminal. prv runs the review session as a headless `claude -p` and shows
+  its replies as Markdown, with tool calls folded, as claude ends each block of text. Type a message
+  in the box at the bottom to send it; **Send** is disabled while claude works, also in a turn claude
+  starts on its own when a background task ends. **Interrupt** ends claude's turn. **Stop** ends
+  claude and shows the `claude --resume <id>` command for a terminal, also while claude is not
+  running; a page question then waits until you send a message in the panel. A tool call your settings
+  neither allow nor deny shows **Allow** and **Deny** in the panel with its whole input, also for a
+  background agent after its turn ended (in auto mode, Claude Code approves most calls itself), and an
+  `AskUserQuestion` call shows its questions with their options. Stopping prv interrupts claude's
+  turn, and the next message resumes the conversation. If prv gets SIGKILL, claude finishes its turn
+  and then exits. A claude resumed in a terminal holds the panel's messages back while it runs, and
+  after it added turns that the panel's claude has not read, until **Stop**. **Pull** waits while
+  claude works or a background task of claude's runs. The panel shows the conversation's earlier turns
+  from its transcript, also after a reload or a prv restart.
+- Chat links: each reply (`#reply-N`), heading and bold lead-in has an anchor, and the review session
+  is told to write a reference to an earlier point as a Markdown link to it, such as
+  `[problem 3](#problem-3-mutex-held-across-the-wait)`. A click scrolls the panel to the point, so
+  "problem 3" no longer means scrolling up to find it; such a link in a page question's answer opens
+  the panel there. **Outline** lists your messages and the headings and lead-ins of each reply. Places
+  such as `calc.py:9-10` open on the page, as before.
+- The review session now runs with your user settings only (`--setting-sources user`): the reviewed
+  branch's `.claude/settings.json` no longer adds hooks or permission rules, and its `CLAUDE.md` no
+  longer loads.
+- tmux and xterm.js are no longer used, and the panel's list of other tmux panes is gone. A review
+  session that an earlier prv started in tmux may still hold the conversation. While that session
+  runs, prv refuses to start claude and names the `tmux -L prv attach -t prv-review-…` command that
+  opens it; type `/exit` there.
+
 ## 2026-12-18
 
 - **Advanced AI review** in the **Review findings** card: an E2E Reviewer (Opus), an Independent
