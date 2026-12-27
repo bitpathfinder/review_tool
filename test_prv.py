@@ -2697,11 +2697,12 @@ class StateDigestTest(unittest.TestCase):
 
     def test_hook_adds_the_digest_or_the_chat_rules_and_never_blocks(self):
         event = {"session_id": self.SID, "hook_event_name": "UserPromptSubmit", "prompt": "hi", "cwd": self.root}
-        code, out, called = self.run_hook(event, {"text": "[prv] state"})
+        with mock.patch.dict(os.environ, {prv.CHAT_ENV: "1"}):
+            code, out, called = self.run_hook(event, {"text": "[prv] state"})
         self.assertEqual((code, json.loads(out)), (0, {"hookSpecificOutput": {
             "hookEventName": "UserPromptSubmit", "additionalContext": "[prv] state"}}))
         self.assertEqual(called.call_args.args[2:4], ("/api/context", {
-            "session": self.SID, "event": "UserPromptSubmit", "source": None}))
+            "session": self.SID, "event": "UserPromptSubmit", "source": None, "prompt": "hi"}))
         self.assertLess(called.call_args.kwargs["timeout"], prv.HOOK_TIMEOUT)
         self.assertEqual(self.run_hook(event, {"text": ""})[:2], (0, ""))
         self.assertEqual(self.run_hook(event, error=ValueError("cannot reach prv"))[:2], (0, ""))
@@ -2719,6 +2720,40 @@ class StateDigestTest(unittest.TestCase):
             os.environ.pop(prv.CHAT_ENV, None)
             self.assertEqual(self.run_hook(start, {"text": "[prv] state"})[:2], (0, ""))
         self.assertEqual(self.run_hook({"hook_event_name": "Stop"}, {"text": "x"})[:2], (0, ""))
+
+    def test_hook_sends_the_prompt_only_from_the_panels_claude_and_only_when_it_fits(self):
+        # A claude resumed in a terminal runs the same hook: its "yes" would get the number of the panel's earlier
+        # "yes". A prompt whose JSON passes MAX_BODY, as with the \uXXXX escapes of a long non-ASCII paste, would
+        # lose the digest.
+        def sent_prompt(prompt, chat_panel):
+            event = {"session_id": self.SID, "hook_event_name": "UserPromptSubmit", "prompt": prompt}
+            with mock.patch.dict(os.environ):
+                os.environ.pop(prv.CHAT_ENV, None)
+                if chat_panel:
+                    os.environ[prv.CHAT_ENV] = "1"
+                code, out, called = self.run_hook(event, {"text": "[prv] state"})
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], "[prv] state")
+            return called.call_args.args[3]["prompt"]
+        self.assertEqual(sent_prompt("yes", chat_panel=True), "yes")
+        self.assertIsNone(sent_prompt("yes", chat_panel=False))
+        long_paste = "я" * (prv.CHAT_MESSAGE - 1)
+        self.assertGreater(len(json.dumps({"prompt": long_paste})), prv.MAX_BODY)
+        self.assertTrue(sent_prompt(long_paste, chat_panel=True) is None, "the hook sent a prompt over MAX_BODY")
+
+    def test_hook_finds_prv_from_the_folder_claude_started_in(self):
+        # After claude runs `cd seastar`, the hook runs in a submodule, whose .git has no prv server.
+        event = {"session_id": self.SID, "hook_event_name": "UserPromptSubmit", "prompt": "hi"}
+        folders = []
+        serving = lambda folder=None: folders.append(folder) or (self.root, self.repo.git_dir, "http://x", "tok", None)
+        stdin = io.StringIO(json.dumps(event))
+        with mock.patch.object(prv, "_serving", side_effect=serving), \
+                mock.patch.object(prv, "call_server", return_value={"text": "x"}), \
+                mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", io.StringIO()), \
+                mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.root}):
+            prv.context_main(["--hook"])
+        self.assertEqual(folders, [self.root])
+        with mock.patch.object(prv, "find_server", return_value=("http://x", "tok", None)):
+            self.assertEqual(prv._serving(self.root)[:2], (self.root, self.repo.git_dir))  # not the test's cwd
 
     def test_hook_settings_run_this_prv(self):
         settings = json.loads(prv.state_hook_settings())
@@ -4687,6 +4722,16 @@ class BuildCallpathsTest(unittest.TestCase):
                                                   {"from": "x", "to": "x", "label": "self"}]}}
         got = prv.build_callpaths(raw, [], {}, "/nonexistent", "f" * 40, {})
         self.assertEqual(got["diagram"]["edges"], [{"from": "n0", "to": "n0", "label": "self"}])
+
+
+class MermaidVendorTest(unittest.TestCase):
+    def test_vendored_mermaid_has_the_xss_fixes_and_the_page_loads_it_by_version(self):
+        # Mermaid 11.4.1 ran a sequence diagram label's onerror (GHSA-7rqq-prvp-x9jh); 11.16.1 fixes the last known
+        # advisory. /vendor/ is cached for a day, so the page's URL names the version the file has.
+        with open(os.path.join(prv.VENDOR_DIR, "mermaid.min.js"), encoding="utf-8") as fh:
+            version = re.match(r"/\*! mermaid (\d+)\.(\d+)\.(\d+) ", fh.readline()).groups()
+        self.assertGreaterEqual(tuple(map(int, version)), (11, 16, 1))
+        self.assertIn(f"const MERMAID_VERSION = '{'.'.join(version)}';", prv.PAGE)
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
@@ -6772,7 +6817,7 @@ const log = [], tick = ms => new Promise(r => setTimeout(r, ms)), S = {view: 'al
 const DEFS = {cycle: [{path: 's.cc', scope: 'db::segment'}, {path: 't.cc', scope: 'other'}], alloc: [{path: 'a.cc', scope: ''}]};
 async function api(url){ log.push(decodeURIComponent(url)); return {defs: DEFS}; }
 const document = {createElement: () => ({setAttribute(){}, append(){}})};
-const code = text => ({textContent: text, isConnected: true, removeAttribute(){}, replaceWith(a){ this.link = a; }});
+const code = text => ({textContent: text, isConnected: true, closest(){ return null; }, removeAttribute(){}, replaceWith(a){ this.link = a; }});
 const links = cs => cs.map(c => c.link ? c.link._defs.map(d => d.path).join(',') : '-');
 """
 
@@ -7244,7 +7289,7 @@ class CertTest(unittest.TestCase):
 FAKE_CHAT_CLAUDE = r"""#!/usr/bin/env python3
 # A claude -p that speaks stream-json, for prv's chat tests. Each start writes its argv, cwd and the
 # CLAUDE*, GIT_EDITOR and AI_AGENT variables to $FAKE_CLAUDE_LOG; the first word of a message picks what it does.
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys, time, uuid
 args = sys.argv[1:]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     env = {name: value for name, value in os.environ.items() if name.startswith(("CLAUDE", "GIT_EDITOR", "AI_AGENT"))}
@@ -7295,7 +7340,8 @@ while True:
         result("error_during_execution", True, None)
         lifecycle("cancelled")
         continue
-    out({"type": "system", "subtype": "init", "session_id": os.environ.get("FAKE_CLAUDE_NEW_SID") or sid})
+    out({"type": "system", "subtype": "init", "session_id": os.environ.get("FAKE_CLAUDE_NEW_SID") or sid,
+         "model": "claude-fake-1"})
     if content == "/cost":  # as claude 2.1.352: the output comes before the echo, which names /cost /usage
         out({"type": "assistant", "local_command_source": "<local-command-stdout>9% used</local-command-stdout>",
              "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "9% used"}]}})
@@ -7310,9 +7356,24 @@ while True:
         result()
         lifecycle("completed")
         continue
-    if content == "blocked":  # a UserPromptSubmit hook exits 2: no echo, and a result that is no error
-        out({"type": "system", "subtype": "informational", "level": "warning", "content": "blocked by hook"})
+    if content.startswith("blocked"):  # a UserPromptSubmit hook exits 2: no echo, and a result that is no error
+        # as claude 2.1.352 names the hook's reason; "blocked quietly" sends the event without it
+        outcome = {} if content == "blocked quietly" else {
+            "prompt_submit_outcome": {"kind": "blocked_by_hook", "prompt_kept": False, "reason": "not in a review"}}
+        out({"type": "system", "subtype": "informational", "level": "warning", "content": "blocked by hook", **outcome})
+        if content == "blocked after a late end":  # the end of an earlier message claude took comes only now
+            out({"type": "command_lifecycle", "command_uuid": str(uuid.uuid4()), "state": "completed"})
         result(value="UserPromptSubmit operation blocked by hook")
+        lifecycle("completed")
+        continue
+    if content == "/compact":  # as claude 2.1.352: the boundary, the summary, the output's replay, then the echo
+        out({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual"}})
+        out({"type": "user", "message": {"role": "user", "content": "This session is being continued from a previous"}})
+        out({"type": "user", "isReplay": True, "uuid": str(uuid.uuid4()),
+             "message": {"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"}})
+        out({"type": "user", "isReplay": True, "uuid": message.get("uuid"), "message": {"role": "user", "content":
+             "<command-name>/compact</command-name>\n            <command-message>compact</command-message>"}})
+        result()
         lifecycle("completed")
         continue
     out({"type": "user", "isReplay": True, "uuid": message.get("uuid"), "message": {"role": "user", "content": content}})
@@ -7753,6 +7814,9 @@ class ChatTest(unittest.TestCase):
         with self.assertRaisesRegex(prv.ChatBusy, "a claude in a terminal added turns .*press Stop, then send"):
             self.chat.send("three")
         self.assertEqual(self.chat.blocker(), prv.CHAT_TERMINAL_TURNS)
+        # A waiting page question polls blocker() twice a second: the found entry is remembered, so no read.
+        with mock.patch("builtins.open", side_effect=AssertionError("read again")):
+            self.assertEqual(self.chat.blocker(), prv.CHAT_TERMINAL_TURNS)
         self.chat.stop()
         self.chat.send("three")  # a new claude resumes the conversation with the terminal's turns
         items = self.ended()
@@ -7798,7 +7862,9 @@ class ChatTest(unittest.TestCase):
         # claude echoes nothing for a message that an Interrupt dropped before claude took it, or that a
         # UserPromptSubmit hook blocked. Left waiting for the echo, the session would stay busy for good.
         self.review_env()
-        for text, reason, interrupt in (("blocked", "a hook blocked it, or claude -p has no such command", False),
+        for text, reason, interrupt in (("blocked", "a hook blocked it: not in a review", False),
+                                        ("blocked after a late end", "a hook blocked it: not in a review", False),
+                                        ("blocked quietly", "a hook blocked it, or claude -p has no such command", False),
                                         ("dropped", "Interrupt came first", True)):
             with self.subTest(text=text):
                 count = sum(item["kind"] == "end" for item in self.chat.poll(self.chat.gen, 0, 0)["items"])
@@ -7812,6 +7878,98 @@ class ChatTest(unittest.TestCase):
                 self.assertIsNone(self.chat.blocker())
                 self.chat.send("next")
                 self.assertEqual(self.ended(count + 2)[-2]["text"], "echo: next")
+
+    def test_a_message_claude_never_takes_makes_the_next_digest_whole(self):
+        # The hook records a message's digest as told before claude takes the message: a blocked message's digest
+        # never reached the session, so the next digest must carry the whole state again.
+        self.serve()
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        prv.call_server(self.base, "tok", "/api/context", {"session": self.chat.sid, "event": "UserPromptSubmit",
+                                                           "prompt": "x"}, self.pem)
+        digests = os.path.join(self.repo.git_dir, "prv", "digests.json")
+        with open(digests) as fh:
+            self.assertIn(self.chat.sid, json.load(fh))
+        self.chat.send("blocked")
+        self.items(lambda items: items[-1].get("untaken"))
+        with open(digests) as fh:
+            self.assertNotIn(self.chat.sid, json.load(fh))
+
+    def test_a_hook_call_that_comes_after_claude_did_not_take_its_message_records_no_digest(self):
+        # An Interrupt kills the hook of the message it drops, and claude reports the drop at once: the hook's
+        # request may reach prv after the forget for that message, and its digest never reached the session. A blocked
+        # message stands in for the dropped one: both end the message as untaken.
+        self.serve()
+        self.review_env()
+        self.chat.send("blocked")
+        self.items(lambda items: items[-1].get("untaken"))
+        prv.call_server(self.base, "tok", "/api/context", {"session": self.chat.sid, "event": "UserPromptSubmit",
+                                                           "prompt": "blocked"}, self.pem)
+        digests = os.path.join(self.repo.git_dir, "prv", "digests.json")
+        with open(digests) as fh:
+            self.assertNotIn(self.chat.sid, json.load(fh))
+        # A terminal's prompt is not one of prv's messages: its digest stays recorded.
+        prv.call_server(self.base, "tok", "/api/context", {"session": self.chat.sid, "event": "UserPromptSubmit",
+                                                           "prompt": "typed in a terminal"}, self.pem)
+        with open(digests) as fh:
+            self.assertIn(self.chat.sid, json.load(fh))
+
+    def test_a_later_prompt_with_a_dropped_messages_text_keeps_its_digest(self):
+        # The dropped message's hook calls prv within HOOK_TIMEOUT of the drop. A terminal on the same session that
+        # types the same text later got its digest: forgetting it would make every such prompt's next digest whole.
+        self.serve()
+        self.review_env()
+        self.chat.send("blocked")
+        self.items(lambda items: items[-1].get("untaken"))
+        monotonic = time.monotonic
+        with mock.patch("prv.time.monotonic", side_effect=lambda: monotonic() + prv.HOOK_TIMEOUT + 1):
+            prv.call_server(self.base, "tok", "/api/context", {"session": self.chat.sid, "event": "UserPromptSubmit",
+                                                               "prompt": "blocked"}, self.pem)
+        with open(os.path.join(self.repo.git_dir, "prv", "digests.json")) as fh:
+            self.assertIn(self.chat.sid, json.load(fh))
+
+    def test_a_message_claude_ended_before_taking_makes_the_next_digest_whole(self):
+        # claude may exit after the hook recorded the message's digest, and the resumed session keeps its digests.
+        self.serve()
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        sid = self.chat.sid
+        prv.call_server(self.base, "tok", "/api/context", {"session": sid, "event": "UserPromptSubmit",
+                                                           "prompt": "x"}, self.pem)
+        digests = os.path.join(self.repo.git_dir, "prv", "digests.json")
+        with open(digests) as fh:
+            self.assertIn(sid, json.load(fh))
+        self.chat.send("vanish")
+        self.items(lambda items: "claude ended before it took this message: vanish" in [item.get("text") for item in items])
+        with open(digests) as fh:
+            self.assertNotIn(sid, json.load(fh))
+
+    def test_a_digest_file_prv_cannot_write_leaves_the_chat_working(self):
+        # A failed forget costs only a whole digest: the exit of claude and the next start must still go through.
+        self.review_env()
+        self.chat.on_untaken = mock.Mock(side_effect=OSError("disk full"))
+        self.chat.send("one")
+        self.ended()
+        self.chat.send("vanish")
+        self.items(lambda items: "claude ended before it took this message: vanish" in [item.get("text") for item in items])
+        self.assertIsNone(self.chat.blocker())
+        self.chat.send("back")
+        self.assertEqual(self.ended()[-2]["text"], "echo: back")
+        self.assertEqual(self.chat.on_untaken.call_count, 1)
+
+    def test_a_compaction_shows_its_note_live_as_after_a_reload(self):
+        # A reload takes the note from isCompactSummary, which the stream's summary lacks: compact_boundary gives it live.
+        self.review_env()
+        self.chat.send("one")
+        self.ended()
+        self.chat.send("/compact")
+        items = self.ended(2)
+        texts = [(item["kind"], item["text"]) for item in items if item["kind"] in ("note", "user")]
+        self.assertEqual(texts[-2:], [("note", prv.CHAT_COMPACTED), ("user", "/compact")])  # the order of a reload
+        self.assertEqual(prv.chat_items({"type": "user", "isCompactSummary": True, "message": {"content": "summary"}}),
+                         [{"kind": "note", "text": prv.CHAT_COMPACTED}])
 
     def test_after_stop_only_a_message_typed_in_the_panel_starts_claude_again(self):
         # The reviewer may resume the conversation in a terminal: a page question waiting for an idle session
@@ -8004,9 +8162,10 @@ class ChatTest(unittest.TestCase):
         self.chat.send("slow")  # stop interrupts a running turn first
         self.items(lambda items: items[-1]["kind"] == "tool")
         command = self.chat.stop()
-        # With prv's settings: the reviewed branch's .claude/settings.json stays out in the terminal too.
+        # With prv's claude and settings: the reviewed branch's .claude/settings.json stays out in the terminal too.
         self.assertEqual(command, f"cd {shlex.quote(self.work)} && CLAUDE_CONFIG_DIR="
-                                  f"{shlex.quote(os.environ['CLAUDE_CONFIG_DIR'])} claude --setting-sources user "
+                                  f"{shlex.quote(os.environ['CLAUDE_CONFIG_DIR'])} {shlex.quote(self.chat.claude)} "
+                                  f"--setting-sources user "
                                   f"--settings {shlex.quote(prv.state_hook_settings())} --resume {self.chat.sid}")
         items = self.items(lambda items: items[-1]["kind"] == "note" and items[-1]["text"] == "The review session stopped.")
         self.assertFalse(any(item.get("error") for item in items))
@@ -8067,16 +8226,16 @@ class ChatTest(unittest.TestCase):
         self.assertIn("claude ended before it took this message: vanish",
                       [item["text"] for item in self.chat.items if item["kind"] == "note"])
 
-    def test_a_new_session_id_from_claude_is_kept_in_console_json(self):
+    def test_a_session_id_from_a_clear_becomes_the_conversation_in_console_json(self):
         self.review_env()
         new = str(uuid.uuid4())
         with mock.patch.dict(os.environ, {"FAKE_CLAUDE_NEW_SID": new}):
             self.chat.send("hi")
             self.ended()
-        first = self.started(1)[0][-1]  # the --session-id prv started claude with
         with open(os.path.join(self.repo.git_dir, "prv", "console.json")) as fh:
             saved = json.load(fh)
-        self.assertEqual(saved, {"session_id": new, "conversation": first})  # the conversation's first id stays
+        # claude -p changes the id only at /clear (a resume and /compact keep it), which starts a new conversation.
+        self.assertEqual(saved, {"session_id": new, "conversation": new})
         self.assertEqual(self.chat.sid, new)
 
     def test_the_conversation_shows_from_the_transcript_before_claude_starts(self):
@@ -8313,7 +8472,8 @@ class ChatTest(unittest.TestCase):
         sid = run["argv"][-1]
         projects = prv.claude_projects_dirs(self.work)[0]
         self.assertEqual(os.path.dirname(projects), os.path.join(config, "projects"))
-        self.assertIn(f"CLAUDE_CONFIG_DIR={config} claude --setting-sources user ", self.chat.resume_command())
+        self.assertIn(f"CLAUDE_CONFIG_DIR={config} {shlex.quote(self.chat.claude)} --setting-sources user ",
+                      self.chat.resume_command())
         # The transcript exists once claude wrote its first message; a claude in a terminal then holds it.
         os.makedirs(projects, exist_ok=True)
         with open(os.path.join(projects, sid + ".jsonl"), "w") as fh:
@@ -8436,11 +8596,143 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(len(self.started()), 1)
         self.assertEqual(self.saved_review_sid(), first)
 
+    def test_the_state_names_the_model_and_the_messages_claude_has_not_taken(self):
+        self.chat.send("hello")
+        self.ended()
+        self.assertEqual(self.chat.poll(None, 0, 0)["state"]["model"], "claude-fake-1")  # from the turn's init
+        with self.chat.cond:
+            self.chat.unechoed = {"m9": "a later question"}
+        try:
+            self.assertEqual(self.chat.poll(None, 0, 0)["state"]["waiting"], ["a later question"])
+        finally:
+            with self.chat.cond:
+                self.chat.unechoed = {}
+
+    def test_the_model_of_the_last_reply_shows_before_the_first_turn(self):
+        # claude names the model only at a turn's start; a /model reply is <synthetic>.
+        self.saved_conversation([{"type": "user", "message": {"content": "hi"}, "origin": {"kind": "human"}},
+                                 {"type": "assistant", "message": {"model": "claude-sonnet-5-5", "content": [
+                                     {"type": "text", "text": "hello"}]}},
+                                 {"type": "assistant", "message": {"model": "<synthetic>", "content": [
+                                     {"type": "text", "text": "Set model to Sonnet 5.5"}]}},
+                                 {"type": "assistant", "isSidechain": True, "message": {  # a subagent's reply
+                                     "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "found it"}]}}])
+        self.assertEqual(self.chat.poll(None, 0, 0)["state"]["model"], "claude-sonnet-5-5")
+
+    def test_the_message_number_reaches_claude_when_the_digest_fails(self):
+        self.serve()
+        sid = str(uuid.uuid4())
+        with self.chat.cond:
+            self.chat.sid, self.chat.unechoed = sid, {"m1": "first"}
+        with mock.patch.object(prv, "state_reply", side_effect=RuntimeError("store broke")), \
+                mock.patch("sys.stderr", new=io.StringIO()):
+            text = prv.call_server(self.base, "tok", "/api/context", {
+                "session": sid, "event": "UserPromptSubmit", "prompt": "first"}, self.pem)["text"]
+        self.assertTrue(text.startswith("[prv] This is the reviewer's message 1; "), text)
+        with self.chat.cond:
+            self.chat.unechoed = {}
+
+    def test_the_hook_context_names_the_number_of_the_message_claude_takes(self):
+        # Without the note, the model counts the reviewer's messages itself for #reply-N and loses count after a
+        # compaction.
+        self.serve()
+        sid = str(uuid.uuid4())
+        with self.chat.cond:
+            self.chat.sid = sid
+            self.chat._add({"kind": "user", "text": "first"})
+            self.chat.unechoed = {"m2": "second", "m3": "third"}  # sent, not yet echoed: the hook runs first
+
+        def hook(prompt, **fields):
+            return prv.call_server(self.base, "tok", "/api/context", {
+                "session": sid, "event": "UserPromptSubmit", "prompt": prompt, **fields}, self.pem)["text"]
+        self.assertTrue(hook("third").startswith("[prv] This is the reviewer's message 3; "), hook("third"))
+        self.assertIn("#reply-3", hook("third"))
+        self.assertNotIn("reviewer's message", hook("first"))  # echoed already: not a message claude takes now
+        self.assertNotIn("reviewer's message", hook("typed in a terminal"))  # not a message prv sent
+        self.assertNotIn("reviewer's message", hook("third", session=str(uuid.uuid4())))  # another conversation
+        self.assertEqual(self.chat.message_note({"session": sid, "event": "SessionStart", "prompt": "third"}), "")
+
+    def test_message_numbers_start_again_after_a_clear_as_after_a_reload(self):
+        # claude -p sends the new session's init before it echoes /clear; a reload of the new transcript numbers /clear 1.
+        proc, old, new = object(), str(uuid.uuid4()), str(uuid.uuid4())
+        with self.chat.cond:
+            self.chat.proc, self.chat.sid = proc, old
+            for text in ("one", "two"):
+                self.chat._add({"kind": "user", "text": text})
+        try:
+            self.chat._on_event(proc, {"type": "system", "subtype": "init", "session_id": new})
+            with self.chat.cond:
+                self.chat._add({"kind": "user", "text": "/clear"})
+                self.assertEqual((self.chat.sid, self.chat.items[-1]["turn"]), (new, 1))
+            # The new session starts its own conversation: a claude resumed on the old session does not block the
+            # panel's next start.
+            self.assertEqual(self.chat._saved_review_ids(), (new, new))
+        finally:
+            with self.chat.cond:
+                self.chat.proc = None
+
+    def test_the_session_a_clear_starts_is_listed_among_prvs_runs(self):
+        # Unrecorded, Show sessions lists the panel's session under "Other sessions in this checkout" as a claude -p
+        # until the next start of claude records it.
+        proc, new = object(), str(uuid.uuid4())
+        with self.chat.cond:
+            self.chat.proc, self.chat.sid = proc, str(uuid.uuid4())
+        try:
+            self.chat._on_event(proc, {"type": "system", "subtype": "init", "session_id": new})
+        finally:
+            with self.chat.cond:
+                self.chat.proc = None
+        recorded = {entry["id"]: entry["kind"] for entry in prv.load_session_log(self.repo.git_dir)}
+        self.assertEqual(recorded.get(new), "console")
+
+    def test_stopping_prv_warns_that_the_turn_and_background_tasks_end(self):
+        proc = mock.Mock()
+        with self.chat.cond:
+            self.chat.proc, self.chat.in_turn, self.chat.background_tasks = proc, True, ["make check"]
+        with mock.patch.object(self.chat, "stop"), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.chat.close()
+        self.assertIn("ends its turn and its background tasks: make check", err.getvalue())
+        self.assertIn("next message in the chat panel resumes", err.getvalue())
+        with self.chat.cond:
+            self.chat.proc, self.chat.in_turn, self.chat.background_tasks = proc, False, []
+        with mock.patch.object(self.chat, "stop"), mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.chat.close()
+        self.assertEqual(err.getvalue(), "")  # an idle claude loses nothing
+        with self.chat.cond:
+            self.chat.proc = None
+
+    def test_a_restart_after_a_clear_in_the_panel_resumes_the_cleared_session(self):
+        # claude 2.1.352 -p records /clear in the new session with no origin and no promptSource, and writes nothing
+        # else there until the next message: the /clear is the reviewer's last prompt.
+        projects = self.review_env()
+        os.makedirs(projects, exist_ok=True)
+        first, cleared = str(uuid.uuid4()), str(uuid.uuid4())
+        entries = {first: [{"type": "user", "entrypoint": "sdk-cli", "promptSource": "sdk",
+                            "timestamp": "2026-12-23T18:07:00.000Z", "message": {"content": "Say just: hello"}},
+                           {"type": "assistant", "entrypoint": "sdk-cli", "timestamp": "2026-12-23T18:07:05.000Z",
+                            "message": {"content": [{"type": "text", "text": "hello"}]}}],
+                   cleared: [{"type": "user", "entrypoint": "sdk-cli", "isMeta": True,
+                              "timestamp": "2026-12-23T18:07:47.632Z",
+                              "message": {"content": "<local-command-caveat>The command below was run directly"}},
+                             {"type": "user", "entrypoint": "sdk-cli", "timestamp": "2026-12-23T18:07:47.167Z",
+                              "message": {"content": "<command-name>/clear</command-name>\n"
+                                                     "<command-message>clear</command-message>\n<command-args></command-args>"}}]}
+        for sid, lines in entries.items():
+            with open(os.path.join(projects, sid + ".jsonl"), "w") as fh:
+                fh.write("".join(json.dumps(entry) + "\n" for entry in lines))
+        os.makedirs(os.path.join(self.repo.git_dir, "prv"), exist_ok=True)
+        with open(os.path.join(self.repo.git_dir, "prv", "console.json"), "w") as fh:
+            json.dump({"session_id": cleared, "conversation": first}, fh)
+        self.assertEqual(self.chat._review_sid(), (cleared, True))
+        self.assertEqual(self.saved_review_sid(), cleared)
+
     def test_typed_prompt_trusts_the_origin_kind_and_filters_older_entries_without_one(self):
         def user(content, **fields):
             return {"type": "user", "message": {"content": content}, **fields}
         human = {"kind": "human"}
         self.assertTrue(prv.typed_prompt(user("<command-message>summary</command-message>", origin=human)))
+        # claude -p records /exit, which it lacks, as a command entry: not a prompt, as chat_items() shows nothing
+        self.assertFalse(prv.typed_prompt(user("<command-name>/exit</command-name>", entrypoint="sdk-cli")))
         self.assertTrue(prv.typed_prompt(user("<pasted_content id='1'>calc.py:2</pasted_content>", origin=human)))
         self.assertFalse(prv.typed_prompt(user("why?", origin={"kind": "task-notification"})))
         self.assertFalse(prv.typed_prompt(user("Another Claude session sent", origin={"kind": "peer"})))
@@ -8900,6 +9192,12 @@ class ChatItemsTest(unittest.TestCase):
                 self.assertEqual(prv.chat_items(user("<command-message>review</command-message>\n<command-name>/review</command-name>\n"
                                                      "<command-args>33344</command-args>", **fields)),
                                  [{"kind": "user", "text": "/review 33344"}])
+
+    def test_a_commands_arguments_with_a_less_than_sign_stay_after_a_reload(self):
+        # claude 2.1.352 records "/since a<b c" unescaped; the live stream shows the text prv sent.
+        entry = {"type": "user", "turnOrigin": "sdk", "message": {"content":
+                 "<command-message>since</command-message>\n<command-name>/since</command-name>\n<command-args>a<b c</command-args>"}}
+        self.assertEqual(prv.chat_items(entry), [{"kind": "user", "text": "/since a<b c"}])
 
     def test_long_text_is_cut_with_a_note(self):
         self.assertEqual(prv.chat_text("abcdef", 4), "abcd\n… (2 more characters)")
@@ -9631,6 +9929,15 @@ function composer(question){
         self.assertIn("Claude · review session</div>Adds.", done)
         self.assertEqual((busy, idle, queued), (True, False, False))
 
+    def test_only_a_review_session_answer_is_marked_for_chat_links(self):
+        # The page's # link handler opens the chat panel only from .rsanswer: a separate claude has no chat points.
+        result = self.run_js("""
+          return [msgHtml({role: 'assistant', text: 'a', console: true}), msgHtml({role: 'assistant', text: 'b', model: 'opus'}),
+                  msgHtml({role: 'user', text: 'c', console: true})];""")
+        review, separate, user = result["out"]
+        self.assertIn('<div class="m asst rsanswer">', review)
+        self.assertNotIn("rsanswer", separate + user)
+
     def test_cancelling_a_question_redraws_the_side_list(self):
         result = self.run_js("""
           globalThis.api = async (url, opts) => { log.push(['api', url, JSON.parse(opts.body)]); return {cancelled: true}; };
@@ -9648,7 +9955,7 @@ class ChatPanelPageTest(unittest.TestCase):
     """The chat panel's anchors, back-links and place links, with the page's functions in node on a small DOM."""
 
     def run_js(self, body):
-        names = ("chatSlug", "chatLinks", "chatAnchorJump", "chatFlash", "parseGoto", "navLabel", "esc", "chatPermHtml")
+        names = ("chatSlug", "chatLinks", "chatAnchorJump", "chatScrollLogTo", "chatFlash", "parseGoto", "navLabel", "esc", "chatPermHtml")
         functions = ""
         for name in names:
             found = re.search(rf"^const {name} = [^\n]*\n|^(?:async )?function {name}\(.*?\n}}\n", prv.PAGE, re.S | re.M)
@@ -9672,18 +9979,22 @@ class Node_ { constructor(tag, text){ this.tagName = tag; this.children = []; th
     if (selector === 'h1, h2, h3, h4, h5, h6') return all.filter(element => /^H[1-6]$/.test(element.tagName));
     if (selector === 'p > strong:first-child, li > strong:first-child') return all.filter(element => element.tagName === 'STRONG' && /^(P|LI)$/.test(element.parentElement.tagName) && element.parentElement.firstElementChild === element);
     if (selector === 'a[href^="#goto="]') return all.filter(element => element.tagName === 'A' && (element.attrs.href || '').startsWith('#goto='));
+    if (selector === 'a[href]:not([href^="#"])') return all.filter(element => element.tagName === 'A' && 'href' in element.attrs && !element.attrs.href.startsWith('#'));
     if (selector === '[data-anchor]') return all.filter(element => 'data-anchor' in element.attrs);
     throw new Error('selector ' + selector);
   }
-  scrollIntoView(){ SCROLLED.push(this); }
+  // chatScrollLogTo() measures the point it scrolls #chatlog to (ROOT here): SCROLLED lists those points.
+  getBoundingClientRect(){ if (this !== ROOT) SCROLLED.push(this); return {top: 0, height: 0}; }
+  scrollIntoView(){}
 }
 const node = (tag, ...children) => new Node_(tag).append(...children.map(child => typeof child === 'string' ? new Node_(null, child) : child));
-const SCROLLED = [], NOTES = [];
+const SCROLLED = [], NOTES = [], CHAT = {};
 let ROOT = node('DIV');
 const Node = {TEXT_NODE: 3, DOCUMENT_POSITION_FOLLOWING: 4};
 function $(selector){ return ROOT; }
 function navNote(text){ NOTES.push(text); }
 function setTimeout(){}
+function chatRecordLogEnd(){}
 """ + functions + "(() => { const out = (() => {" + body + "})(); process.stdout.write(JSON.stringify(out)); })();"
         return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
 
@@ -9698,18 +10009,25 @@ function setTimeout(){}
           const mid = node('P', 'see ', node('STRONG', 'not a lead-in'));
           const place = node('A', 'calc.py:3'); place.setAttribute('href', '#goto=calc.py:3-4');
           const bad = node('A', 'x'); bad.setAttribute('href', '#goto=');
-          ROOT = node('DIV', node('H2', 'Busy wait'), node('UL', item), mid, node('P', place, bad));
+          const external = node('A', 'PR'); external.setAttribute('href', 'https://github.com/o/r/pull/1');
+          const relative = node('A', 'calc.py'); relative.setAttribute('href', 'calc.py');
+          const anchor = node('A', 'problem 2'); anchor.setAttribute('href', '#problem-2');
+          ROOT = node('DIV', node('H2', 'Busy wait'), node('UL', item), mid, node('P', place, bad, external, relative, anchor));
           chatLinks(ROOT);
           return {heading: ROOT.children[0].attrs['data-anchor'], lead: item.attrs['data-anchor'],
                   midAnchored: 'data-anchor' in mid.attrs, paragraphAnchored: 'data-anchor' in item.children[0].attrs,
                   placeAttrs: place.attrs, badIsPlace: 'data-chatplace' in bad.attrs, badHasHref: 'href' in bad.attrs,
-                  place: place._place, title: place.title};""")
+                  place: place._place, title: place.title, external: [external.target, external.rel],
+                  relative: [relative.target, relative.rel], anchor: [anchor.target ?? null, anchor.rel ?? null]};""")
         self.assertEqual((out["heading"], out["lead"]), ("busy-wait", "problem-2-put-unlocked"))
         self.assertEqual((out["midAnchored"], out["paragraphAnchored"]), (False, False))  # the list item has the anchor
         self.assertEqual(out["placeAttrs"], {"data-chatplace": ""})  # no href: the page's own link handlers skip it
         self.assertEqual((out["badIsPlace"], out["badHasHref"]), (False, False))  # a bad goto link is no link
         self.assertEqual(out["place"], {"path": "calc.py", "line": 3, "end": 4, "view": None})
         self.assertTrue(out["title"])  # the place's label as its tooltip
+        self.assertEqual(out["external"], ["_blank", "noopener noreferrer"])  # the review page stays
+        self.assertEqual(out["relative"], ["_blank", "noopener noreferrer"])  # it would load a page of prv's, with no token
+        self.assertEqual(out["anchor"], [None, None])  # a point of the chat: the panel scrolls to it
 
     def test_a_link_to_an_earlier_reply_goes_to_that_message_and_its_replies(self):
         # The session is told the reply-N rule; chatTurn() gives each message and its replies that anchor.
@@ -9728,6 +10046,302 @@ function setTimeout(){}
           const card = cut => chatPermHtml({request_id: 'r1', seq: 1, tool: 'Bash', detail: 'rm', input: '{}', input_cut: cut});
           return [card(false).includes('data-perm="allow"'), card(true).includes('data-perm="allow"'), card(true).includes('data-perm="deny"')];""")
         self.assertEqual(out, [True, False, True])
+
+    def test_a_question_cards_other_answer_is_a_text_box_with_a_drag_bar(self):
+        # Every text box is resizable; gripBox() finds the box next to its bar.
+        html = self.run_js("""return chatPermHtml({request_id: 'r1', seq: 1, tool: 'AskUserQuestion',
+          questions: [{question: 'Which?', header: 'Pick', multiSelect: false, options: [{label: 'A'}]}]});""")
+        self.assertRegex(html, r'<textarea class="cother"[^>]*></textarea><div class="boxgrip"')
+        self.assertNotIn('<input type="text"', html)
+
+    def test_a_settled_question_card_locks_its_other_box_too(self):
+        # A card claude no longer waits on disables its controls; the Other box is a textarea, not an input.
+        script = """
+const control = tag => ({tag, disabled: false});
+const card = {dataset: {requestId: 'r1'}, classList: {contains: () => false, add(){}}, controls: [control('BUTTON'), control('INPUT'), control('TEXTAREA')],
+  querySelectorAll(selector){ const tags = selector.split(',').map(part => part.trim().toUpperCase()); return this.controls.filter(one => tags.includes(one.tag)); },
+  querySelector: () => ({textContent: ''})};
+const document = {querySelectorAll: selector => selector === '#chatlog .cperm' ? [card] : []};
+const element = () => ({disabled: false, title: '', classList: {toggle(){}}});
+const elements = {}, $ = selector => (elements[selector] ||= element());
+const CHAT = {state: {running: true, pending: []}};
+function chatStatus(){}
+""" + page_source(["chatState"]) + """
+chatState();
+process.stdout.write(JSON.stringify(card.controls.map(one => [one.tag, one.disabled])));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [["BUTTON", True], ["INPUT", True], ["TEXTAREA", True]])
+
+    def test_a_sent_message_and_a_working_line_show_above_the_box_until_the_turn_ends(self):
+        # The status line at the top was easy to miss, and the log shows a message only once claude takes it.
+        script = """
+const document = {querySelectorAll: () => []};
+const element = () => ({disabled: false, title: '', innerHTML: '', textContent: '', classList: {toggle(){}}});
+const elements = {}, $ = selector => (elements[selector] ||= element());
+const esc = text => String(text).replace(/</g, '&lt;');
+const CHAT = {state: null}, statuses = [];
+function chatStatus(text){ statuses.push(text); }
+""" + page_source(["chatState"]) + """
+const shown = [];
+for (const [sending, state] of [[true, {running: true}],
+    [false, {running: true, busy: true, waiting: ['why <b>?'], model: 'claude-opus-5-5', session: 'abcdef1234'}],
+    [false, {running: true, busy: true, waiting: [], model: 'claude-opus-5-5'}],
+    [false, {running: true, busy: true, pending: ['r1'], waiting: []}],
+    [false, {running: true, busy: false, waiting: []}]]) {
+  CHAT.sending = sending; CHAT.state = state; chatState(); shown.push(elements['#chatwork'].innerHTML);
+}
+process.stdout.write(JSON.stringify({shown, status: statuses[1]}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        sending, waiting, working, asking, idle = out["shown"]
+        self.assertIn(">sending<", sending)
+        self.assertIn("You · sent, waiting for claude</div>why &lt;b>?", waiting)
+        self.assertIn("claude is working", waiting)
+        self.assertNotIn("waiting for claude", working)  # claude took the message: the log shows it now
+        self.assertIn("claude is working", working)
+        self.assertNotIn("claude is working", asking)  # the permission card in the log says what claude waits for
+        self.assertEqual(idle, "")
+        self.assertEqual(out["status"], "claude is working… · claude-opus-5-5 · session abcdef12")
+
+    def test_enter_on_a_disabled_send_says_why_and_shows_the_waiting_card(self):
+        # A permission card may sit far up the log: Enter did nothing and showed nothing.
+        # chatSend() records its scroll to the card. With no card, the "Not sent yet" box shrinks #chatlog and nothing
+        # scrolled the log: a record then would stop the log from following claude.
+        # card.scrollIntoView() also scrolled the window, and the diff moved under the sticky panel.
+        script = """
+let cardShown = true, records = 0, windowScrolled = false;
+const card = {getBoundingClientRect: () => ({top: 900, height: 20}), scrollIntoView(){ windowScrolled = true; }};
+const document = {querySelector: selector => selector === '#chatlog .cperm:not(.done)' && cardShown ? card : null};
+const log = {scrollTop: 0, clientHeight: 400, getBoundingClientRect: () => ({top: 100}), scrollIntoView(){}};
+const elements = {'#chatin': {value: 'go on'}, '#chatsend': {disabled: true, title: 'Answer claude first'}, '#chatlog': log};
+const $ = selector => elements[selector];
+const CHAT = {sending: false}, boxes = [];
+function chatBox(heading, message){ boxes.push([heading, message]); }
+function chatRecordLogEnd(){ records++; }
+async function api(){ throw new Error('sent'); }
+""" + page_source(["chatScrollLogTo", "chatSend"]) + """
+(async () => {
+  await chatSend();
+  const withCard = records;
+  cardShown = false;
+  await chatSend();
+  process.stdout.write(JSON.stringify({boxes, logScrollTop: log.scrollTop, windowScrolled, text: elements['#chatin'].value,
+                                       records: {withCard, withoutCard: records - withCard}}));
+})();
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # The card's middle at the log's middle: 900 - 100 - (400 - 20) / 2.
+        self.assertEqual(out, {"boxes": [["Not sent yet", "Answer claude first"]] * 2, "logScrollTop": 610,
+                               "windowScrolled": False, "text": "go on", "records": {"withCard": 1, "withoutCard": 0}})
+
+    def test_a_reset_shows_the_new_list_from_its_end_after_the_reader_scrolled_up(self):
+        # Emptying a log at scrollTop 0 fires no scroll event, and a closed log records nothing: the new
+        # conversation's replies did not follow, also after the panel opened.
+        script = """
+const log = {height: 0, top: 0, clientHeight: 500, shown: true,
+  get scrollHeight(){ return Math.max(this.height, this.clientHeight); },
+  get scrollTop(){ return this.top; }, set scrollTop(value){ this.top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); },
+  set innerHTML(html){ this.height = 0; this.scrollTop = this.top; },
+  getClientRects(){ return this.shown ? [{}] : []; }, insertAdjacentHTML(){}};
+const outline = {hidden: true}, $ = selector => selector === '#chatlog' ? log : outline;
+const CHAT = {gen: 'g1', seq: 3, leftAtEnd: false, tools: new Map()};
+function chatItem(){ log.height += 3000; }
+function chatState(){}
+function chatLogAtEnd(){ return log.scrollHeight - log.scrollTop - log.clientHeight < 60; }
+function chatRecordLogEnd(){ if (log.getClientRects().length) CHAT.leftAtEnd = chatLogAtEnd(); }
+""" + page_source(["chatApply"]) + """
+const reply = {kind: 'text', turn: 1, seq: 1};
+log.height = 6000;  // the reader scrolled to the top of the old conversation
+chatApply({gen: 'g2', reset: true, items: [], state: {}});
+chatApply({gen: 'g2', items: [reply], state: {}});
+const openDistance = log.scrollHeight - log.scrollTop - log.clientHeight;
+CHAT.leftAtEnd = false; log.shown = false;  // a reset that reaches a closed panel
+chatApply({gen: 'g3', reset: true, items: [reply], state: {}});
+process.stdout.write(JSON.stringify({openDistance, closedLeftAtEnd: CHAT.leftAtEnd}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # toggleConsole() scrolls a log with leftAtEnd to its end when the panel opens.
+        self.assertEqual(out, {"openDistance": 0, "closedLeftAtEnd": True})
+
+    def test_a_diagram_drawn_above_a_jumped_point_in_the_last_screenful_keeps_the_log_from_following(self):
+        # setMermaidBoxHtml() recorded the log's end after keeping the jumped point in place: the log was still at its
+        # end, so claude's next block scrolled the point away.
+        script = """
+// Positions inside #chatlog: the box, then the point a link jumps to, then a short tail.
+const layout = {boxHeight: 20, scrollTop: 0, clientHeight: 500};
+const pointTop = () => 4000 + layout.boxHeight + 100;
+const log = {
+  get scrollHeight(){ return pointTop() + 30 + 100; }, get clientHeight(){ return layout.clientHeight; },
+  get scrollTop(){ return layout.scrollTop; }, set scrollTop(value){ layout.scrollTop = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); },
+  getClientRects(){ return [{}]; }, getBoundingClientRect(){ return {top: 0, bottom: layout.clientHeight}; },
+  contains(){ return true; }, scrollIntoView(){}};
+const rect = (top, height) => ({top: top - layout.scrollTop, bottom: top + height - layout.scrollTop, height});
+const point = {isConnected: true, classList: {add(){}, remove(){}}, getBoundingClientRect: () => rect(pointTop(), 30)};
+const box = {closest: () => log, nextElementSibling: point, getBoundingClientRect: () => rect(4000, layout.boxHeight),
+  compareDocumentPosition: () => Node.DOCUMENT_POSITION_FOLLOWING, set innerHTML(markup){ layout.boxHeight = 320; }};
+const Node = {DOCUMENT_POSITION_FOLLOWING: 4}, $ = () => log, CHAT = {leftAtEnd: true};
+function setTimeout(){}
+""" + page_source(["chatLogAtEnd", "chatRecordLogEnd", "chatScrollLogTo", "chatFlash", "setMermaidBoxHtml"]) + """
+log.scrollTop = log.scrollHeight;
+chatFlash(point, 'center');
+const before = point.getBoundingClientRect().top, afterJump = CHAT.leftAtEnd;
+setMermaidBoxHtml(box, '<img alt="diagram">');
+process.stdout.write(JSON.stringify({afterJump, afterDraw: CHAT.leftAtEnd, moved: point.getBoundingClientRect().top - before,
+                                     scrollRecorded: CHAT.recordedScrollTop === log.scrollTop}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # scrollRecorded: the #chatlog scroll listener skips the page's own scroll, which would record the end too.
+        self.assertEqual(out, {"afterJump": False, "afterDraw": False, "moved": 0, "scrollRecorded": True})
+
+    def test_the_not_sent_box_goes_once_send_works_again_and_another_box_stays(self):
+        # "Not sent yet: Answer claude first" stayed after the answer, naming a reason that was gone.
+        script = """
+const document = {querySelectorAll: () => [], querySelector: () => null};
+const element = () => ({disabled: false, title: '', innerHTML: '', textContent: '', hidden: false, classList: {toggle(){}},
+  querySelector(){ return this.child ||= element(); }});
+const elements = {}, $ = selector => (elements[selector] ||= element());
+const esc = text => String(text), CHAT = {state: {running: true, pending: ['r1']}, sending: false};
+function chatStatus(){}
+function chatRecordLogEnd(){}
+""" + page_source(["chatBox", "chatBoxHide", "chatState", "chatSend"]) + """
+const hidden = [];
+(async () => {
+  chatState(); $('#chatin').value = 'go on';
+  await chatSend(); hidden.push($('#conerr').hidden);
+  chatState(); hidden.push($('#conerr').hidden);  // still waiting for the answer
+  CHAT.state = {running: true, pending: []}; chatState(); hidden.push($('#conerr').hidden);
+  CHAT.state = {running: true, pending: ['r2']}; chatState(); await chatSend();
+  chatBox('prv cannot send the message', 'down');  // another box replaces it
+  CHAT.state = {running: true, pending: []}; chatState(); hidden.push($('#conerr').hidden);
+  process.stdout.write(JSON.stringify(hidden));
+})();
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [False, False, True, False])
+
+    def test_a_mermaid_block_becomes_a_box_only_where_diagrams_are_asked_for(self):
+        # The page draws each .mmd box when it shows (drawMermaidBox); the source shows as code until then, or when it
+        # cannot be drawn.
+        # A diagram drawn before comes back drawn: a streaming answer rebuilds its messages each frame.
+        script = """
+const window = {marked: true, DOMPurify: true};
+const marked = {parse: text => text}, DOMPurify = {sanitize: html => html};
+function linkMd(html){ return html; }
+const esc = text => String(text), isDark = () => false;
+// A template decodes the source as the sanitizer escaped it.
+const document = {createElement: () => ({set innerHTML(html){ this.content = {textContent: html.replace(/&gt;/g, '>')}; }})};
+let mermaidKeptChars = 0;
+""" + page_source(["mermaidDrawn", "MERMAID_KEPT_COUNT", "keepMermaid", "mermaidTheme", "mermaidKey", "mermaidBoxHtml",
+                   "markOpenMermaidFence", "renderMd"]) + """
+const sourceBox = renderMd('<pre><code class="language-mermaid">graph TD\\nA--&gt;B\\n</code></pre>', {diagrams: true});
+keepMermaid(mermaidKey('graph TD\\nA-->B\\n', 'light'), '<img alt="diagram">');
+process.stdout.write(JSON.stringify([sourceBox,
+  renderMd('<pre><code class="language-mermaid">graph TD\\nA--&gt;B\\n</code></pre>', {diagrams: true}),
+  renderMd('<pre><code class="language-js">let a;</code></pre>', {diagrams: true}),
+  renderMd('<pre><code class="language-mermaid">graph TD\\nA--&gt;B\\n</code></pre>', {github: true})]));
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        source_box, drawn_box, other_code, github_code = json.loads(out)
+        self.assertEqual(source_box, '<div class="md"><div class="mmd"><pre><code>graph TD\nA--&gt;B\n</code></pre></div></div>')
+        self.assertEqual(drawn_box, '<div class="md"><div class="mmd" data-drawn="light"><img alt="diagram"></div></div>')
+        self.assertEqual(other_code, '<div class="md"><pre><code class="language-js">let a;</code></pre></div>')
+        # Text with no diagrams asked for, such as a GitHub comment from any commenter, stays code.
+        self.assertEqual(github_code, '<div class="md"><pre><code class="language-mermaid">graph TD\nA--&gt;B\n</code></pre></div>')
+
+    def test_a_mermaid_block_with_tags_in_it_stays_code(self):
+        # A box takes a mermaid block of text only. A cut at the first </code></pre> of a block with tags left the rest
+        # outside the box; a browser that keeps < unescaped in attributes then ran an attribute's text as HTML.
+        script = """
+const window = {marked: true, DOMPurify: true};
+const marked = {parse: text => text}, DOMPurify = {sanitize: html => html};
+const isDark = () => false;
+const document = {createElement: () => ({set innerHTML(html){ this.content = {textContent: html.replace(/<[^>]*>?/g, '')}; }})};
+let mermaidKeptChars = 0;
+""" + page_source(["mermaidDrawn", "MERMAID_KEPT_COUNT", "keepMermaid", "mermaidTheme", "mermaidKey", "mermaidBoxHtml",
+                   "markOpenMermaidFence", "renderMd"]) + """
+keepMermaid(mermaidKey('', 'light'), '<img alt="diagram">');
+const nested = '<pre><code class="language-mermaid"><pre><code>A</code></pre>B</code></pre>';
+const attribute = '<pre><code class="language-mermaid"><span title="</code></pre><img src=x onerror=alert(1)>">x</span></code></pre>';
+process.stdout.write(JSON.stringify([renderMd(nested, {links: false, diagrams: true}), renderMd(attribute, {links: false, diagrams: true})]));
+"""
+        nested, attribute = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                                                      check=True).stdout)
+        self.assertEqual(nested, '<div class="md"><pre><code class="language-mermaid"><pre><code>A</code></pre>B'
+                                 '</code></pre></div>')
+        self.assertNotIn("mmd", attribute)
+
+    def test_a_diagram_that_render_md_takes_from_the_cache_becomes_the_newest(self):
+        # A streaming answer rebuilds its boxes from the cache each frame: newer diagrams must not push its entry out.
+        script = """
+const window = {marked: true, DOMPurify: true};
+const marked = {parse: text => text}, DOMPurify = {sanitize: html => html};
+function linkMd(html){ return html; }
+const isDark = () => false;
+const document = {createElement: () => ({set innerHTML(html){ this.content = {textContent: html}; }})};
+let mermaidKeptChars = 0;
+""" + page_source(["mermaidDrawn", "MERMAID_KEPT_COUNT", "keepMermaid", "mermaidTheme", "mermaidKey", "mermaidBoxHtml",
+                   "markOpenMermaidFence", "renderMd"]) + """
+const key = mermaidKey('graph TD', 'light');
+keepMermaid(key, '<img alt="diagram">');
+for (let i = 0; i < MERMAID_KEPT_COUNT - 1; i++) keepMermaid('other:' + i, 'y');
+const hit = renderMd('<pre><code class="language-mermaid">graph TD</code></pre>', {diagrams: true}).includes('data-drawn');
+keepMermaid('other:new', 'y');
+const total = [...mermaidDrawn.values()].reduce((sum, markup) => sum + markup.length, 0);
+process.stdout.write(JSON.stringify([hit, mermaidDrawn.has(key), mermaidDrawn.size, mermaidKeptChars === total]));
+"""
+        self.assertEqual(json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                                                   check=True).stdout), [True, True, 100, True])
+
+    def test_a_mermaid_fence_still_open_stays_code(self):
+        # A streaming answer ends inside its diagram's fence: drawing each frame's half diagram flashed parse errors.
+        script = """
+const marked = require(""" + json.dumps(os.path.join(prv.VENDOR_DIR, "marked.min.js")) + """);
+""" + page_source(["markOpenMermaidFence"]) + """
+const html = text => marked.parse(text, {walkTokens: markOpenMermaidFence});
+process.stdout.write(JSON.stringify({
+  closed: [html('```mermaid\\ngraph TD\\nA-->B\\n```\\n'), html('~~~mermaid\\ngraph TD\\n~~~'),
+           html('- item\\n\\n  ```mermaid\\n  graph TD\\n  ```\\n'), html('````mermaid\\ngraph TD\\n`````')],
+  open: [html('```mermaid\\ngraph TD\\nA-->'), html('```mermaid'), html('````mermaid\\ngraph TD\\n```\\n'),
+         html('~~~mermaid\\ngraph TD\\n```')]}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertTrue(all('class="language-mermaid"' in html for html in out["closed"]), out["closed"])
+        self.assertTrue(all('class="language-mermaid-open"' in html for html in out["open"]), out["open"])
+
+    def test_a_failed_mermaid_load_removes_its_script_and_the_next_load_tries_again(self):
+        # A box showing a failed load calls loadMermaid() again every MERMAID_LOAD_RETRY ms: each failed <script> must
+        # leave <head>.
+        script = """
+let mermaidReady = null;
+const MERMAID_VERSION = 'test', added = [];
+const document = {createElement: () => ({remove(){ this.removed = true; }}), head: {append: element => added.push(element)}};
+""" + page_source(["loadMermaid"]) + """
+loadMermaid().catch(() => {});
+added[0].onerror();
+loadMermaid().catch(() => {});
+process.stdout.write(JSON.stringify([added.length, !!added[0].removed, !!added[1].removed]));
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), [2, True, False])
+
+    def test_mermaid_renders_take_a_task_boundary_after_each_render_and_none_before_the_skip_check(self):
+        # A streaming answer replaces its boxes each frame: a timer before skip() let a frame in first, and a
+        # slow stream skipped every render. A task boundary after each render keeps the tab responsive.
+        script = """
+let S = {}, mermaidQueue = Promise.resolve();
+const log = [], realSetTimeout = setTimeout;
+globalThis.setTimeout = (callback, ms) => { log.push('timer'); return realSetTimeout(callback, ms); };
+const document = {getElementById: () => null};
+const fakeMermaid = {initialize(){}, async parse(){}, async render(id){ log.push('render ' + id); return {svg: '<svg/>'}; }};
+async function loadMermaid(){ return fakeMermaid; }
+""" + page_source(["renderMermaid"]) + """
+const asked = (name, skipped) => () => { log.push('skip? ' + name); return skipped; };
+Promise.all([renderMermaid('a', false, 'x', asked('a', false)), renderMermaid('skipped', false, 'x', asked('skipped', true)),
+             renderMermaid('b', false, 'x', asked('b', false))]).then(() => process.stdout.write(JSON.stringify(log)));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out[:6], ["skip? a", "render x1", "timer", "skip? skipped", "skip? b", "render x2"])
 
     def test_a_back_link_goes_to_the_nearest_earlier_point_then_a_prefix_then_a_later_one(self):
         out = self.run_js("""
@@ -9759,11 +10373,11 @@ function chatApply(reply){ CHAT.gen = reply.gen; CHAT.state = reply.state; if (u
         urls = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual([url.split("&state=")[1] for url in urls], ["", "tag1"])
 
-    def test_a_link_in_a_page_answer_jumps_once_the_opened_panel_has_the_new_replies(self):
-        # With the panel closed no poll runs: the log lacks the replies since, such as the answer's own points.
+    def click_answer_link(self, review):
+        # review: the link is in the review session's answer (.rsanswer), else in a separate claude's answer.
         page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
             r"^const CHAT = .*?\};[^\n]*\n", r"^async function chatPoll\(.*?\n}\n",
-            r"^document\.addEventListener\('click', async e => \{\n  // A page question's answer comes.*?^\}\);\n", r"^function chatLinkTarget\(.*?\n}\n"))
+            r"^document\.addEventListener\('click', async e => \{\n  // A page question's answer from the review session.*?^\}\);\n", r"^function chatLinkTarget\(.*?\n}\n"))
         script = """
 const panel = {hidden: true}, document = {hidden: false, addEventListener(type, listener){ if (type === 'click') this.click = listener; }};
 const $ = () => panel, S = {meta: {chat: true}}, log = [];
@@ -9773,12 +10387,21 @@ function toggleConsole(){ panel.hidden = false; chatPoll(); }
 async function api(){ await new Promise(res => setTimeout(res, 50)); return {gen: 'g1', state: {}}; }
 function chatApply(){ log.push('applied'); panel.hidden = true; }  // one reply is enough here
 function chatAnchorJump(link, target){ log.push('jump ' + target); }
+function navNote(text){ log.push('note ' + text); }
 """ + page + """
 CHAT.gen = 'g1';  // the panel was open before
-const link = {getAttribute: () => '#problem-2'};
-document.click({button: 0, target: {closest: () => link}, preventDefault(){}}).then(() => { process.stdout.write(JSON.stringify(log)); process.exit(0); });"""
-        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-        self.assertEqual(out, ["applied", "jump problem-2"])
+const review = %s, link = {getAttribute: () => '#problem-2', closest: selector => selector === '.rsanswer' && review ? link : null};
+const target = {closest: selector => selector.includes('.rsanswer') && !review ? null : link};
+document.click({button: 0, target, preventDefault(){ log.push('prevented'); }}).then(() => { process.stdout.write(JSON.stringify(log)); process.exit(0); });""" % json.dumps(review)
+        return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+
+    def test_a_link_in_a_page_answer_jumps_once_the_opened_panel_has_the_new_replies(self):
+        # With the panel closed no poll runs: the log lacks the replies since, such as the answer's own points.
+        self.assertEqual(self.click_answer_link(True), ["prevented", "applied", "jump problem-2"])
+
+    def test_a_link_in_a_separate_answer_keeps_the_page_hash_and_the_panel_closed(self):
+        # A separate claude has no chat points; the browser's own jump would replace the view in location.hash.
+        self.assertEqual(self.click_answer_link(False), ["prevented", "note The link points at no place on this page"])
 
     def test_the_chat_link_handler_keeps_the_page_hash(self):
         # The page keeps its view in location.hash: an anchor link in the chat must not change it.
@@ -13625,9 +14248,8 @@ class ConsoleExchangeTest(unittest.TestCase):
 class TextBoxGripPageTest(unittest.TestCase):
     """The drag bar of a text box: the chat box's bar is above it, every other box's bar is below it."""
 
-    def drag(self, grip_id, moves, buttons=1):
-        page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
-            r"^function clearComposer\(.*?\n}\n", r"^function gripBox\(.*?\n", r"^function dragBox\(.*?\n}\n"))
+    def drag(self, grip_id, moves, buttons=1, start_height=100):
+        page = page_source(["clearComposer", "gripBox", "dragBox"])
         script = """
 const listeners = {}, window = {addEventListener(type, listener){ listeners[type] = listener; }, removeEventListener(type){ delete listeners[type]; }};
 const innerHeight = 1000, classes = () => ({add(){}, remove(){}});
@@ -13635,8 +14257,8 @@ const document = {body: {classList: classes()}};
 const box = {style: {height: ''}, dataset: {}, value: 'text'};
 const grip = {id: GRIP_ID, classList: classes(), parentElement: {querySelector: () => box}};
 const $ = selector => selector === '#chatin' ? box : {clientHeight: 800};
-function getComputedStyle(){ return {height: '100px'}; }
-""".replace("GRIP_ID", json.dumps(grip_id)) + page + """
+function getComputedStyle(){ return {height: START_HEIGHT + 'px'}; }
+""".replace("GRIP_ID", json.dumps(grip_id)).replace("START_HEIGHT", json.dumps(start_height)) + page + """
 dragBox({button: 0, pointerId: 1, clientY: 500, target: grip, preventDefault(){}});
 const heights = [];
 for (const clientY of MOVES) { listeners.pointermove?.({pointerId: 1, clientY, buttons: BUTTONS}); heights.push(box.style.height); }
@@ -13651,6 +14273,10 @@ process.stdout.write(JSON.stringify({heights, cleared: box.style.height, value: 
         self.assertEqual(out["heights"], ["160px", "40px", "900px"])
         self.assertEqual(out["listenersLeft"], [])  # the drag ended with the pointerup
 
+    def test_a_box_drawn_shorter_than_40_px_grows_from_its_height_without_a_jump(self):
+        out = self.drag("", [501, 0], start_height=24)  # the one-row Other box of a question card
+        self.assertEqual(out["heights"], ["25px", "24px"])
+
     def test_a_move_with_no_button_down_ends_a_drag_whose_pointerup_was_lost(self):
         out = self.drag("", [560, 600], buttons=0)  # as after an Alt+Tab during the drag
         self.assertEqual((out["heights"], out["listenersLeft"]), (["", ""], []))
@@ -13663,9 +14289,8 @@ process.stdout.write(JSON.stringify({heights, cleared: box.style.height, value: 
         out = self.drag("chatgrip", [400])
         self.assertEqual((out["value"], out["cleared"]), ("", "200px"))
 
-    def grow(self, drag_to):
-        page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
-            r"^function growTextarea\(.*?\n}\n", r"^function gripBox\(.*?\n", r"^function dragBox\(.*?\n}\n"))
+    def grow(self, dragged_height):
+        page = page_source(["growTextarea", "gripBox", "dragBox"])
         script = """
 const listeners = {}, window = {addEventListener(type, listener){ listeners[type] = listener; }, removeEventListener(){}};
 const innerHeight = 1000, classes = () => ({add(){}, remove(){}});
@@ -13676,14 +14301,14 @@ const grip = {id: '', classList: classes(), parentElement: {querySelector: () =>
 const $ = () => box;
 function getComputedStyle(){ return {height: '100px'}; }
 """ + page + """
-if (DRAG_TO !== null) {
+if (DRAGGED_HEIGHT !== null) {
   dragBox({button: 0, pointerId: 1, clientY: 500, target: grip, preventDefault(){}});
-  listeners.pointermove({pointerId: 1, clientY: 500 + DRAG_TO - 100, buttons: 1});
+  listeners.pointermove({pointerId: 1, clientY: 500 + (DRAGGED_HEIGHT - 100), buttons: 1});  // from the stubbed 100px
   listeners.pointerup({pointerId: 1});
 }
 growTextarea(box);  // the next keystroke
 process.stdout.write(JSON.stringify(box.style.height));
-""".replace("DRAG_TO", json.dumps(drag_to))
+""".replace("DRAGGED_HEIGHT", json.dumps(dragged_height))
         return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
 
     def test_a_box_dragged_shorter_than_its_text_keeps_its_height_as_the_user_types(self):
@@ -13692,11 +14317,10 @@ process.stdout.write(JSON.stringify(box.style.height));
 
     def test_a_redraw_of_the_threads_keeps_a_dragged_height(self):
         # A thread poll rebuilds the threads; the new box must not grow back over the height the user dragged.
-        page = "".join(re.search(pattern, prv.PAGE, re.S | re.M).group(0) for pattern in (
-            r"^function growTextarea\(.*?\n}\n", r"^function saveDrafts\(.*?\n}\n", r"^function restoreDrafts\(.*?\n}\n"))
+        page = page_source(["growTextarea", "saveDrafts", "restoreDrafts"])
         script = """
 const innerHeight = 1000;
-const box = (height, value) => ({value, style: {height}, dataset: height ? {height} : {}, offsetParent: {}, offsetHeight: 60,
+const box = (height, value) => ({value, style: {height}, dataset: height ? {dragHeight: height} : {}, offsetParent: {}, offsetHeight: 60,
                                  clientHeight: 58, scrollHeight: 600, closest: () => ({dataset: {id: '7'}})});
 const old = box('60px', 'a long question'), redrawn = box('', '');
 const document = {querySelectorAll: () => [old]};
@@ -13707,6 +14331,23 @@ process.stdout.write(JSON.stringify([redrawn.value, redrawn.style.height]));
 """
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(out, ["a long question", "60px"])
+
+    def test_a_redraw_after_a_send_keeps_the_dragged_height_of_the_empty_box(self):
+        # The send cleared the box and kept its dragged height; loading another file's diff then rebuilds the threads.
+        page = page_source(["growTextarea", "saveDrafts", "restoreDrafts"])
+        script = """
+const innerHeight = 1000;
+const box = (height, value) => ({value, style: {height}, dataset: height ? {dragHeight: height} : {}, offsetParent: {}, offsetHeight: 60,
+                                 clientHeight: 58, scrollHeight: 60, closest: () => ({dataset: {id: '7'}})});
+const sent = box('300px', ''), redrawn = box('', '');
+const document = {querySelectorAll: () => [sent]};
+const $ = () => redrawn;
+""" + page + """
+restoreDrafts(saveDrafts());
+process.stdout.write(JSON.stringify([redrawn.style.height, redrawn.dataset.dragHeight || null]));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, ["300px", "300px"])
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")

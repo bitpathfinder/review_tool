@@ -436,10 +436,18 @@ token and is readable only by you. To teach a session, add a line such as this t
 checkout's review session, a Claude Code session that prv runs on the checkout. prv runs it headless
 (`claude -p` with stream-json input and output) and renders the conversation in the panel: replies as
 Markdown, tool calls folded with their input and output, updated as claude ends each block of text. Type
-in the box at the bottom; Enter sends, Shift+Enter starts a new line. Closing the panel or the tab does
-not stop claude. Stopping prv (Ctrl+C or `kill`) interrupts claude's turn and ends claude, and the next
-message resumes the conversation. If prv dies without its shutdown, as on SIGKILL, claude finishes its
-turn and then exits; a prv started meanwhile names that claude and does not start a second one.
+in the box at the bottom; Enter sends, Shift+Enter starts a new line. Slash commands and skills, such as
+`/compact` or `/since`, work there too. While **Send** is disabled, Enter says why and scrolls to a
+permission card that waits for an answer. A message shows above the box until claude takes it, and a
+"claude is working" line stays there until claude's turn ends. While the log shows its end, it follows
+claude's replies; after you scroll up or follow a link, new replies stay below until you scroll back to
+the end, and a message you send brings the log to its end. The status line at the top names the model;
+`/model sonnet` in the box switches it from the next message on. A later resume keeps the new model only
+after the new model has sent a reply. Closing the panel or the tab does not stop claude. Stopping prv
+(Ctrl+C or `kill`) interrupts claude's turn and ends claude and its background tasks; prv prints a
+warning that names them. The next message resumes the conversation. If prv dies without its shutdown, as
+on SIGKILL, claude finishes its turn and its background tasks, then exits; a prv started meanwhile names
+that claude and does not start a second one.
 
 - **Review session:** the first message starts claude in the checkout. Its system prompt tells it about
   prv: `.git/prv/review-context.md` (the range, its commits and the PR, rewritten before each of your
@@ -472,14 +480,15 @@ turn and then exits; a prv started meanwhile names that claude and does not star
   waits for the answer. In auto mode (`permissions.defaultMode` `auto`), Claude Code approves most calls
   itself, so few reach the panel. A request from a background agent stays open after the turn that
   started the agent ends, until you answer it or claude withdraws it. An `AskUserQuestion` call shows its
-  questions with their options and an **Other** field; **Skip** lets claude go on without an answer.
+  questions with their options and an **Other** box; **Skip** lets claude go on without an answer.
   While a request waits, a question asked on the page says so in its thread, also with the panel closed.
 - **One message at a time:** **Send** is disabled while claude works or waits for an answer, and prv
   refuses a message sent then: claude may take it into its turn or run a turn of its own. claude also
   starts turns on its own, such as when a background task ends; those count as work too. **Interrupt**
   ends claude's current turn; the next message continues the same conversation. A message claude never
   takes, because Interrupt came first, a hook blocked it or claude -p has no such command (such as
-  `/exit`), shows as a note with its text, and **Send** is enabled again. **Pull** waits while claude
+  `/exit`), shows as a note with its text and, for a hook, the hook's reason; **Send** is enabled again.
+  A compaction, by `/compact` or automatic, shows as a note at its place. **Pull** waits while claude
   works or a background task of claude's runs, and no message goes while a pull moves the working tree.
   The panel's status line lists the background tasks.
 - **Stop** interrupts claude's turn and closes its input. A claude still running after 10 s, such as one
@@ -489,16 +498,25 @@ turn and then exits; a prv started meanwhile names that claude and does not star
   that command. After Stop, a question asked on the page waits; only a message typed in the panel starts
   the review session again.
 - **Anchors:** your message N and claude's replies to it have the anchor `reply-N`; your messages count
-  from 1, slash commands included, and the session is told so. Each heading and bold lead-in (a paragraph
-  or list item that starts with bold text) has an anchor: the text lowercased, with each run of
-  characters other than letters and digits replaced by one `-`, and no `-` at either end.
+  from 1, slash commands included, and again from 1 at `/clear`, the first message of the new
+  conversation. With each message, prv tells the session the message's number. Each heading and bold
+  lead-in (a paragraph or list item that starts with bold text) has an anchor: the text lowercased, with
+  each run of characters other than letters and digits replaced by one `-`, and no `-` at either end.
 - **References:** the session is told to start each numbered point with a bold lead-in, such as
   `**Problem 3: mutex held across the wait.**`, and to write a reference to an earlier point as a link to
   its anchor: `[problem 3](#problem-3-mutex-held-across-the-wait)`. A link to the slug of the first words
   also works: `[problem 3](#problem-3)`. A click scrolls the panel to the linked point and flashes it.
   The panel looks for the nearest earlier point with that anchor, then the nearest earlier point whose
-  anchor starts with the link's slug, then a later point. Such a link in a page question's answer opens
-  the panel and goes to the latest point with that anchor.
+  anchor starts with the link's slug, then a later point. Such a link in the review session's answer to a
+  page question opens the panel and goes to the latest point with that anchor. In a separate claude's
+  answer, such a link only shows a note. A reply's link to another page, such as a web link or a relative
+  link to a file, opens in a new tab.
+- **Diagrams:** a `mermaid` code block in a reply in the chat or in an answer to a page question is drawn
+  as a diagram, an image with its source under **Source**. A block Mermaid cannot parse, or whose image
+  would be over 2 MB or 40 million px, stays as code with the reason under it; a block over 5000
+  characters stays as code with a note, since Mermaid blocks the tab while it draws. Other Markdown, such
+  as a GitHub comment from any commenter, shows `mermaid` blocks as code. A diagram is drawn when it
+  first shows on the screen; in the chat, when it comes within one panel height of the view.
 - **Places and names:** a place such as `calc.py:9-10` opens as `prv goto` opens it, with the line
   numbers the session sees; **Back** returns when the page did not have to switch or reload the view.
   Inline code that names a function or type defined in the view's files opens its definition, as
@@ -643,8 +661,8 @@ python3 -m unittest test_prv.py
 
 `vendor/` holds [highlight.js](https://highlightjs.org/) (BSD-3-Clause),
 [marked](https://marked.js.org/) (MIT), [DOMPurify](https://github.com/cure53/DOMPurify)
-(Apache-2.0 or MPL-2.0) and [Mermaid](https://mermaid.js.org/) 11.4.1 (MIT), each with its license header.
-The page loads Mermaid only when it draws a diagram.
+(Apache-2.0 or MPL-2.0) and [Mermaid](https://mermaid.js.org/) 11.17.2 (MIT), each with its license
+header. The page loads Mermaid only when it draws a diagram.
 
 ## License
 

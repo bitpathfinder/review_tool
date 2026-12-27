@@ -2,33 +2,48 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
-## 2026-12-23
+## 2026-12-27
 
+- Chat replies and Claude's answers in threads draw `mermaid` code blocks as diagrams; other Markdown,
+  such as GitHub comments and review summaries, keeps them as code. A block that does not parse, or
+  draws an image over 2 MB or 40 million px, stays as code with the reason under it, and a block over
+  5000 characters stays as code with a note. A diagram shows as an image, so its source, which may
+  come from a PR, cannot run script or reach the page's click handlers. Mermaid is now 11.17.2, which
+  fixes the XSS advisories of 11.4.1.
 - Every text box has a drag bar along one edge that resizes it: below the box, or above the chat box,
   whose corner grip sat at the bottom edge of the window. A dragged box keeps its height as you type;
   double-click the bar for the default height. The chat box also grows with its text now, like the
   question box, until you drag its bar.
 - `--with-ai-console`: the side panel is now **Chat**, a rendered chat with the checkout's review
   session instead of a tmux terminal. prv runs the review session as a headless `claude -p` and shows
-  its replies as Markdown, with tool calls folded, as claude ends each block of text. Type a message
-  in the box at the bottom to send it; **Send** is disabled while claude works, also in a turn claude
-  starts on its own when a background task ends. **Interrupt** ends claude's turn. **Stop** ends
-  claude and shows the `claude --resume <id>` command for a terminal, also while claude is not
-  running; a page question then waits until you send a message in the panel. A tool call your settings
-  neither allow nor deny shows **Allow** and **Deny** in the panel with its whole input, also for a
-  background agent after its turn ended (in auto mode, Claude Code approves most calls itself), and an
-  `AskUserQuestion` call shows its questions with their options. Stopping prv interrupts claude's
-  turn, and the next message resumes the conversation. If prv gets SIGKILL, claude finishes its turn
-  and then exits. A claude resumed in a terminal holds the panel's messages back while it runs, and
-  after it added turns that the panel's claude has not read, until **Stop**. **Pull** waits while
-  claude works or a background task of claude's runs. The panel shows the conversation's earlier turns
-  from its transcript, also after a reload or a prv restart.
+  its replies as Markdown, with tool calls folded, as claude ends each block of text. Type a message,
+  a slash command or a skill such as `/since` in the box at the bottom to send it; the message shows
+  above the box until claude takes it, and a "claude is working" line stays there until the turn ends.
+  The status line names the model, which `/model` in the box switches from the next message on.
+  **Send** is disabled while claude works, also in a turn claude starts on its own when a background
+  task ends; Enter then says why. While the log shows its end, it follows claude's replies; after you
+  scroll up or follow a link, it waits until you scroll back to the end or send a message.
+  **Interrupt** ends claude's turn. A message a hook blocks shows the hook's reason. A compaction
+  shows its note when it happens, at the place a reload shows it. **Stop** ends claude and shows the
+  `claude --resume <id>` command for a terminal, also while claude is not running; a page question
+  then waits until you send a message in the panel. A tool call your settings neither allow nor deny
+  shows **Allow** and **Deny** in the panel with its whole input, also for a background agent after
+  its turn ended (in auto mode, Claude Code approves most calls itself), and an `AskUserQuestion` call
+  shows its questions with their options. Stopping prv interrupts claude's turn and ends its
+  background tasks, with a warning that names them, and the next message resumes the conversation. If
+  prv gets SIGKILL, claude finishes its turn and its background tasks, then exits. A claude resumed in
+  a terminal holds the panel's messages back while it runs, and after it added turns that the panel's
+  claude has not read, until **Stop**. **Pull** waits while claude works or a background task of
+  claude's runs. The panel shows the conversation's earlier turns from its transcript, also after a
+  reload or a prv restart.
 - Chat links: each reply (`#reply-N`), heading and bold lead-in has an anchor, and the review session
   is told to write a reference to an earlier point as a Markdown link to it, such as
   `[problem 3](#problem-3-mutex-held-across-the-wait)`. A click scrolls the panel to the point, so
   "problem 3" no longer means scrolling up to find it; such a link in a page question's answer opens
-  the panel there. **Outline** lists your messages and the headings and lead-ins of each reply. Places
-  such as `calc.py:9-10` open on the page, as before.
+  the panel there. With each message, prv tells the session the message's number, and numbering starts
+  again at `/clear`. A reply's link to another page opens in a new tab. **Outline** lists your
+  messages and the headings and lead-ins of each reply. Places such as `calc.py:9-10` open on the
+  page, as before.
 - The review session now runs with your user settings only (`--setting-sources user`): the reviewed
   branch's `.claude/settings.json` no longer adds hooks or permission rules, and its `CLAUDE.md` no
   longer loads.

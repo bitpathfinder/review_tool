@@ -4445,6 +4445,7 @@ CHAT_TEXT = 100_000  # characters of one message kept for the panel
 CHAT_TOOL_TEXT = 4000  # characters of a tool's input or result kept for the panel
 CHAT_PERMISSION_INPUT = 200_000  # characters of a permission request's input the panel shows: Allow approves all of it
 CHAT_MESSAGE = 200_000  # characters of a message the panel may send
+CHAT_UNTAKEN_KEPT = 20  # messages claude did not take that prv remembers, to match a late hook call
 CHAT_WAIT = 25.0  # seconds a panel's poll waits at most for a new item or a state change
 CHAT_STOP = 10.0  # seconds claude gets to exit after its input closes, before SIGTERM
 CHAT_STDERR_LINES = 20  # lines of claude's stderr kept to explain an exit
@@ -4454,6 +4455,7 @@ INTERRUPT_REQUEST = {"type": "control_request", "request_id": "prv-interrupt", "
 # that came before claude took it, "completed" after a UserPromptSubmit hook blocked it or for a /exit.
 UNTAKEN_REASONS = {"cancelled": "Interrupt came first",
                    "completed": "a hook blocked it, or claude -p has no such command"}
+CHAT_COMPACTED = "The conversation was compacted here."
 
 
 def tmux_socket(name):
@@ -4506,7 +4508,8 @@ def forked_ids(pid):
 def typed_prompt(entry):
     """Whether an entry is a prompt the user typed. Claude Code 2.1.3xx marks typed prompts, slash commands and pastes
     with origin.kind "human", and writes a prompt typed while claude works as a queued_command attachment. Without
-    origin, prv skips meta entries, compaction summaries and text that starts with "<", such as the /exit echo."""
+    origin, prv skips meta entries, compaction summaries and text that starts with "<", such as the /exit echo. A
+    claude -p user entry counts when chat_items() shows it as the reviewer's message."""
     if entry.get("type") == "attachment":
         attachment = entry.get("attachment")
         if not isinstance(attachment, dict):
@@ -4517,6 +4520,10 @@ def typed_prompt(entry):
     origin = entry.get("origin")
     if isinstance(origin, dict):
         return origin.get("kind") == "human"
+    # claude -p records a slash command, such as /clear from the chat panel, with no origin. If typed_prompt()
+    # skipped it, _review_sid() would pick the session before the /clear, and a restart would resume it.
+    if entry.get("entrypoint") == "sdk-cli" and entry.get("type") == "user":
+        return any(item["kind"] == "user" for item in chat_items(entry))
     return (not entry.get("isMeta") and not entry.get("isCompactSummary")
             and bool(_prompt_text(entry.get("message"))))
 
@@ -4660,8 +4667,9 @@ CHAT_RULES = (
     "bold lead-in: **Problem 3: mutex held across the wait.** When you refer to an earlier heading or point, in "
     "this reply or an earlier one, write it as a Markdown link to its anchor: "
     "[problem 3](#problem-3-mutex-held-across-the-wait). A link to the slug of the first words also works: "
-    "[problem 3](#problem-3). The reviewer's messages count from 1, slash commands included; message N and your "
-    "replies to it have the anchor #reply-N, such as [my answer to your second message](#reply-2). "
+    "[problem 3](#problem-3). The reviewer's messages count from 1, slash commands included, and prv names each "
+    "message's number in its context; message N and your replies to it have the anchor #reply-N, such as "
+    "[my answer to your second message](#reply-2). "
     "Cite code as PATH:LINE[-END] instead of quoting it: the panel turns each place into a link that opens its "
     "lines on the page.")
 
@@ -4681,9 +4689,9 @@ def review_session_prompt(root, context):
             "as it is in that commit. Removed lines have no number in the file as it is now: cite a line next to "
             "them, and the range's diff on the page shows them. A file with uncommitted changes opens in its diff "
             "against HEAD instead, which leaves out what the reviewed commits changed. To show a commit's change in "
-            "such a file, add --view <sha> and use that commit's line numbers. Paste code only for a change you suggest, or for "
-            "code outside this checkout. Build a walkthrough with the prv-walkthrough skill only when the reviewer "
-            "asks for one. The walkthrough is served on a separate prv page. To propose a review comment, run "
+            "such a file, add --view <sha> and use that commit's line numbers. Paste code only for a change you "
+            "suggest, or for code outside this checkout. Build a walkthrough with the prv-walkthrough skill only "
+            "when the reviewer asks for one. The walkthrough is served on a separate prv page. To propose a review comment, run "
             f"`{prv} draft PATH:LINE[-END] TEXT`; it stays pending until the reviewer posts the review. `{prv} goto "
             f"-h` and `{prv} draft -h` explain the options. With each message of the reviewer, prv adds a [prv] "
             "digest of what changed in its review state: the reviewer's questions to Claude on lines of the diff "
@@ -4970,7 +4978,8 @@ def state_reply(body, store, github, reviewers, digests):
 
 
 def _hook_reply(body, store, github, reviewers, digests):
-    """{"session", "event", "source"} from the hook gets {"text"}: the changes since the previous message."""
+    """{"session", "event", "source", "prompt"} from the hook gets {"text"}: the changes since the previous message.
+    Chat.message_note() reads "prompt"."""
     event, session = body["event"], body.get("session")
     if not (isinstance(session, str) and SESSION_ID_RE.match(session)):
         raise ValueError("no session id")
@@ -5042,7 +5051,8 @@ class SessionDigests:
         return text
 
     def forget(self, session):
-        """After a compact or a clear the session lost the earlier digests: the next one is whole."""
+        """After a compact, a clear or a message claude never took, the session lacks the digests on record: the next
+        one is whole."""
         with self.lock:
             data = self._read()
             if data.pop(session, None) is not None:
@@ -5210,7 +5220,7 @@ def chat_items(entry):
         return items
     if entry_type == "user" and not entry.get("isMeta"):
         if entry.get("isCompactSummary"):
-            return [{"kind": "note", "text": "The conversation was compacted here."}]
+            return [{"kind": "note", "text": CHAT_COMPACTED}]
         results = [block for block in blocks if block.get("type") == "tool_result"]
         if results:
             return [{"kind": "tool_result", "id": str(block.get("tool_use_id") or ""), "is_error": bool(block.get("is_error")),
@@ -5219,13 +5229,15 @@ def chat_items(entry):
         if text.startswith("[Request interrupted by user"):
             return [{"kind": "note", "text": "Interrupted.", "interrupted": True}]
         # A slash command, as claude records it; the live stream shows it as the reviewer's message too, so the
-        # message numbers, and the reply-N anchors, stay the same after a reload. A command that expands into a
-        # prompt, such as a skill's, starts with its <command-message>, and claude -p gives it no promptSource.
+        # message numbers and reply-N anchors stay the same after a reload. A skill's command starts with its
+        # <command-message> and has no promptSource from claude -p. The arguments are not escaped: "/since a<b".
         command = re.match(r"(?:<command-message>[^<]*</command-message>\s*)?<command-name>([^<]*)</command-name>"
-                           r"(?:.*?<command-args>([^<]*)</command-args>)?", text, re.S)
-        if command:  # /exit ends a terminal claude; claude -p never takes it
+                           r"(?:.*?<command-args>(.*?)</command-args>)?", text, re.S)
+        if command:
             name = command.group(1).strip()
-            return [] if name in ("/exit", "/quit") else [{"kind": "user", "text": chat_text(f"{name} {command.group(2) or ''}".strip())}]
+            if name in ("/exit", "/quit"):  # /exit ends a terminal claude; claude -p never takes it
+                return []
+            return [{"kind": "user", "text": chat_text(f"{name} {command.group(2) or ''}".strip())}]
         # Claude Code writes command echoes, command output and reminders as user entries in tags. A long paste
         # keeps its <pasted_content> tag, and is a prompt. So is any message prv sent (promptSource "sdk") or
         # the reviewer typed (origin "human"), such as one that starts with "<b>": the live stream shows it.
@@ -5242,13 +5254,16 @@ def chat_items(entry):
         return [{"kind": "user", "text": chat_text(str(attachment.get("prompt") or ""))}]
     # A slash command's output, as the live stream shows it. claude -p also records a command it lacks, such as
     # /exit, as a local_command entry of the bare name: no item.
-    output = re.fullmatch(r"\s*<local-command-std(?:out|err)>(.*)</local-command-std(?:out|err)>\s*",
-                          str(entry.get("content") or ""), re.S) if entry_type == "system" and entry.get("subtype") == "local_command" else None
+    output = None
+    if entry_type == "system" and entry.get("subtype") == "local_command":
+        output = re.fullmatch(r"\s*<local-command-std(?:out|err)>(.*)</local-command-std(?:out|err)>\s*",
+                              str(entry.get("content") or ""), re.S)
     if output and output.group(1).strip():
         return [{"kind": "text", "text": chat_text(output.group(1).strip())}]
     return []
 
 
+CHAT_WAITING_TEXT = 2000  # characters the panel shows of a sent message that claude has not taken yet
 MAX_CHAT_QUESTIONS, MAX_CHAT_OPTIONS = 8, 20  # AskUserQuestion asks up to 4, with up to 4 options each
 MAX_CHAT_NOTE = 2000  # characters kept of a permission request's description, the reviewer's deny message and the decided note
 
@@ -5298,6 +5313,12 @@ class Chat:
         self.items = collections.deque(maxlen=CHAT_ITEMS)
         self.seq = 0
         self.message_number = 0  # number of the reviewer's latest message; claude's own turns do not count
+        # Called with the session id when claude did not take a message: prv's UserPromptSubmit hook (/api/context)
+        # already recorded the message's digest as told. make_handler() sets it to SessionDigests.forget, so the next
+        # digest is whole.
+        self.on_untaken = None
+        # message id -> (text, time.monotonic() of the drop) of the latest messages claude did not take, oldest first
+        self.untaken = {}
         # claude takes a message when it starts the message's turn, and echoes it then (--replay-user-messages). It
         # also starts turns of its own, such as when a background task ends.
         self.in_turn = False  # from a turn's init event to its result
@@ -5310,6 +5331,7 @@ class Chat:
         self.background_tasks = []
         # (session id, transcript size) when prv's claude started on the session: claude -p writes entries with
         # entrypoint "sdk-cli", so a later entry with another entrypoint comes from a claude resumed in a terminal.
+        # The size becomes None once _terminal_turns() finds such an entry.
         self.transcript_mark = None
         # Permission request id -> (tool name, tool input), until answered, withdrawn (claude withdraws the requests
         # of an interrupted turn) or claude exits. A background agent's request outlives the turn that started the
@@ -5323,6 +5345,10 @@ class Chat:
         self.closed = False  # prv is shutting down: no claude starts
         self.pulling = lambda: False  # whether a Pull moves the working tree; the server sets it
         self.cost = None  # the running claude's cost in USD so far, from its last result
+        # The model claude names at each turn's start. /model in the panel changes it from the next turn on: the
+        # /model turn's own start still names the old model.
+        self.model = None
+        self.block_reason = None  # a UserPromptSubmit hook's reason for blocking the message claude handles now
         self.stderr = collections.deque(maxlen=CHAT_STDERR_LINES)
         self.error = None  # why the last start failed, or how the last claude ended
 
@@ -5384,8 +5410,9 @@ class Chat:
         """Saves the review session's id and its conversation's id. Raises OSError."""
         path = os.path.join(self.git_dir, "prv", "console.json")
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        # start() writes under start_lock, the stdout reader on a /clear without it: each thread has its own tmp.
-        tmp = f"{path}.{threading.get_ident()}.tmp"
+        # start() writes under start_lock, the stdout reader on a /clear without it. The pid and the thread id in
+        # the tmp name keep two writers, in one prv or in two prv processes, off one tmp file.
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w") as fh:
             json.dump({"session_id": sid, "conversation": conversation}, fh)
         os.replace(tmp, path)
@@ -5527,9 +5554,12 @@ class Chat:
 
     def _terminal_turns(self):
         """Whether a claude other than prv's added entries to the conversation's transcript since prv's claude
-        started on it. Moves the mark past entries that prv's claude wrote, so each call reads only new bytes."""
+        started on it. Moves the mark past entries that prv's claude wrote, so each call reads only new bytes. Once a
+        call finds such an entry, later calls return True until Stop or a restart moves the mark."""
         with self.cond:
             mark = self.transcript_mark
+        if mark and mark[1] is None:  # an earlier call found a terminal entry
+            return True
         path = mark and self._transcript_path(mark[0])
         if not path:
             return False
@@ -5540,12 +5570,11 @@ class Chat:
         except OSError:
             return False
         whole = appended[:appended.rfind(b"\n") + 1]  # a line still being written waits for the next call
-        if any(entrypoint != b"sdk-cli" for entrypoint in re.findall(rb'"entrypoint"\s*:\s*"([^"]*)"', whole)):
-            return True
+        found = any(entrypoint != b"sdk-cli" for entrypoint in re.findall(rb'"entrypoint"\s*:\s*"([^"]*)"', whole))
         with self.cond:
             if self.transcript_mark == mark:  # a restart or a /clear may have moved the mark meanwhile
-                self.transcript_mark = mark[0], mark[1] + len(whole)
-        return False
+                self.transcript_mark = mark[0], None if found else mark[1] + len(whole)
+        return found
 
     def _claude_config(self):
         return claude_env(self.root).get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
@@ -5564,8 +5593,10 @@ class Chat:
     def _env(self):
         # The variables of a Claude Code that started prv stay out: they name its session and messaging socket.
         tool_vars = CLAUDE_TOOL_VARS if "CLAUDECODE" in os.environ else ()
+        # TMUX and TMUX_PANE name the pane prv started in: the user's hooks would rename that pane's window.
+        dropped = {*tool_vars, "TMUX", "TMUX_PANE"}
         env = {name: value for name, value in os.environ.items()
-               if name not in tool_vars and not PARENT_CLAUDE_RE.match(name)}
+               if name not in dropped and not PARENT_CLAUDE_RE.match(name)}
         # A relative CLAUDE_CONFIG_DIR is under the root, where claude starts. CHAT_ENV tells the hook that the
         # chat panel shows this claude.
         return {**env, **claude_env(self.root), CHAT_ENV: "1"}
@@ -5593,6 +5624,7 @@ class Chat:
         """Replaces the items with the conversation in sid's transcript; sid None, or no transcript, gives an empty
         list. Call with start_lock held."""
         loaded, error, number = collections.deque(maxlen=CHAT_ITEMS), None, 0  # (message number, item) pairs
+        model = None  # the model of the last reply: claude names it again only at the next turn's start
         path = sid and self._transcript_path(sid)
         if path:
             try:
@@ -5606,6 +5638,12 @@ class Chat:
                             if item["kind"] == "user":
                                 number += 1
                             loaded.append((number, item))
+                        # A subagent's reply names the subagent's model; chat_items() leaves such entries out too.
+                        is_main_reply = entry.get("type") == "assistant" and not entry.get("isSidechain")
+                        message = entry.get("message") if is_main_reply else None
+                        if isinstance(message, dict) and isinstance(message.get("model"), str) \
+                                and not message["model"].startswith("<"):  # <synthetic>: a slash command's output
+                            model = message["model"]
             except OSError as e:
                 error = f"prv cannot read the conversation's transcript {path}: {e}"
         with self.cond:
@@ -5620,6 +5658,7 @@ class Chat:
                 self._add(item)
             if error:
                 self._add({"kind": "note", "text": error, "error": True})
+            self.model = model and chat_text(model, 100)
 
     def start(self, from_panel=True):
         """Starts claude on the review conversation, unless one already runs; a running claude gets the context file
@@ -5664,11 +5703,11 @@ class Chat:
                 self.proc, self.sid, self.in_turn, self.pending, self.background_tasks = proc, sid, False, {}, []
                 self.transcript_mark = mark
                 self.interrupting = self.stopping = self.stopped_by_reviewer = False
-                self.cost = self.error = None
+                self.cost = self.error = self.block_reason = None  # the model stays as _load_transcript() set it
                 self.stderr.clear()
                 self._add({"kind": "note", "text": f"prv {'resumed' if resume else 'started'} the review session "
                                                    f"{sid[:8]}."})
-            record_session(self.git_dir, sid, "console", "prv review " + os.path.basename(self.root))
+            self._record_session(sid)
             stderr_reader = threading.Thread(target=self._read_stderr, args=(proc,), daemon=True)
             stderr_reader.start()
             threading.Thread(target=self._read_stdout, args=(proc, stderr_reader), daemon=True).start()
@@ -5716,7 +5755,22 @@ class Chat:
         self._add_early_output()
         for text in self.unechoed.values():
             self._add({"kind": "note", "text": chat_text(f"claude ended before it took this message: {text}"), "error": True})
-        self.unechoed = {}
+        dropped, self.unechoed = self.unechoed, {}
+        if dropped:  # claude may have run the hook before it ended, and a resumed session keeps its digests
+            self._record_untaken(dropped)
+
+    def _record_untaken(self, messages):
+        """Records messages (id -> text) claude did not take and calls on_untaken. Call with cond held, so the forget
+        comes before the next send(), whose hook records the next digest."""
+        dropped_at = time.monotonic()
+        self.untaken.update((message_id, (text, dropped_at)) for message_id, text in messages.items())
+        while len(self.untaken) > CHAT_UNTAKEN_KEPT:
+            del self.untaken[next(iter(self.untaken))]
+        if self.on_untaken and self.sid:
+            try:
+                self.on_untaken(self.sid)
+            except OSError as e:  # the next digest then lists only changes; the chat goes on
+                print(f"prv: cannot forget the review session's digests: {e}", file=sys.stderr, flush=True)
 
     def _add_early_output(self):
         """Adds the slash command output that came before its command's echo. Call with cond held."""
@@ -5733,10 +5787,14 @@ class Chat:
                 return
             if event_type == "system" and event.get("subtype") == "init":  # each turn starts with one
                 self.in_turn = True
+                if isinstance(event.get("model"), str):
+                    self.model = chat_text(event["model"], 100)
                 self.cond.notify_all()
                 sid = event.get("session_id")
                 if isinstance(sid, str) and SESSION_ID_RE.match(sid) and sid != self.sid:
-                    self.sid, self.transcript_mark = sid, (sid, 0)  # /clear: a new transcript
+                    # /clear starts a new transcript, which a reload numbers from 1. claude echoes the /clear after
+                    # this init, so the /clear becomes message 1.
+                    self.sid, self.transcript_mark, self.message_number = sid, (sid, 0), 0
                     self._save_sid(sid)
             elif event_type == "result":
                 is_error = bool(event.get("is_error")) or str(event.get("subtype") or "").startswith("error")
@@ -5764,18 +5822,34 @@ class Chat:
                 self.background_tasks = [chat_text(str(task.get("description") or task.get("task_id") or "a task"), 200)
                                          for task in tasks if isinstance(task, dict)]
                 self.cond.notify_all()  # a state change with no item
+            elif event_type == "system" and event.get("subtype") == "informational":
+                # claude names a hook's reason here, before the "completed" that ends the message it blocked.
+                outcome = event.get("prompt_submit_outcome")
+                if isinstance(outcome, dict) and outcome.get("kind") == "blocked_by_hook":
+                    self.block_reason = chat_text(str(outcome.get("reason") or "no reason given"), MAX_CHAT_NOTE)
+            elif event_type == "system" and event.get("subtype") == "compact_boundary":
+                # A reload takes the note from the summary's isCompactSummary, which the stream's summary lacks; the
+                # compact_boundary event adds the same note at the same place, before the /compact echo.
+                self._add({"kind": "note", "text": CHAT_COMPACTED})
             elif event_type == "command_lifecycle" and event.get("state") in UNTAKEN_REASONS:
                 # A message that ends with no echo never reaches claude: an Interrupt dropped it, or a hook blocked
                 # it. Left in unechoed, it would keep the session busy for good. The end of a message claude took
                 # may come after the next message and its Interrupt: it changes nothing.
                 message_id, reason = event.get("command_uuid"), UNTAKEN_REASONS[event["state"]]
                 if message_id in self.unechoed:
+                    # The end of an unechoed message, completed or interrupted, takes and clears block_reason, so a stale
+                    # reason never names a later message. The late end of a message claude took finds no entry in
+                    # unechoed and leaves block_reason.
+                    hook_reason, self.block_reason = self.block_reason, None
+                    if event["state"] == "completed" and hook_reason:
+                        reason = f"a hook blocked it: {hook_reason}"
                     if not self.in_turn:  # an Interrupt that dropped the message ended no turn
                         self.interrupting = False
                     self._add_early_output()
                     text = self.unechoed.pop(message_id)
                     self._add({"kind": "note", "text": chat_text(f"claude did not take this message ({reason}): {text}"),
                                "error": True, "untaken": message_id, "reason": reason})
+                    self._record_untaken({message_id: text})
             else:
                 items = [item for item in chat_items(event) if item["kind"] != "user"]  # a prompt comes as its echo, above
                 if event_type == "assistant" and event.get("local_command_source") and self.unechoed:
@@ -5939,7 +6013,8 @@ class Chat:
         return self.resume_command()
 
     def _close_input(self, proc):
-        """Interrupts claude's turn, if one runs, and closes claude's input: claude exits once its turn ends."""
+        """Interrupts claude's turn, if one runs, and closes claude's input: claude exits once its turn and its
+        background tasks end."""
         with self.write_lock:
             with self.cond:
                 busy = self._busy() and self.proc is proc
@@ -5970,10 +6045,63 @@ class Chat:
                 continue
 
     def close(self):
-        """Ends claude when prv stops."""
+        """Ends claude when prv stops. claude's running turn and background tasks end too; prv prints a warning that
+        names them."""
         with self.start_lock:
             self.closed = True
+        with self.cond:
+            turn_running = self.proc is not None and self._busy()
+            tasks = list(self.background_tasks) if self.proc is not None else []
+        lost = []
+        if turn_running:
+            lost.append("its turn")
+        if tasks:
+            lost.append(f"its background tasks: {'; '.join(tasks)}")
+        if lost:
+            print(f"prv: stopping the review session's claude ends {' and '.join(lost)}. The next message in the "
+                  "chat panel resumes the conversation.", file=sys.stderr, flush=True)
         self.stop(timeout=3.0)
+
+    def message_note(self, body):
+        """The hook text that names the number of the reviewer's message claude takes, or "". Without the note, the
+        model counts the messages itself and loses count after a compaction."""
+        prompt = body.get("prompt")
+        if body.get("event") != "UserPromptSubmit" or not isinstance(prompt, str):
+            return ""
+        with self.cond:
+            if body.get("session") != self.sid:
+                return ""
+            # claude runs the hook before it echoes the message, and the echo gives the message its number.
+            waiting = list(self.unechoed.values())
+            if prompt not in waiting:
+                return ""
+            number = self.message_number + 1 + waiting.index(prompt)
+        return f"[prv] This is the reviewer's message {number}; the anchor #reply-{number} links to it and your reply."
+
+    def hook_message(self, body):
+        """The id of prv's message whose UserPromptSubmit hook sent body: a message claude has not taken yet, or one
+        it did not take. None for another prompt, such as a terminal's."""
+        prompt = body.get("prompt")
+        if body.get("event") != "UserPromptSubmit" or not isinstance(prompt, str):
+            return None
+        with self.cond:
+            if body.get("session") != self.sid:
+                return None
+            # A dropped message's hook started before the drop and calls prv within HOOK_TIMEOUT. An older entry would
+            # match a later prompt with its text, such as one typed in a terminal, and forget a digest claude got.
+            now = time.monotonic()
+            recent = {message_id: text for message_id, (text, dropped_at) in self.untaken.items()
+                      if now - dropped_at < HOOK_TIMEOUT}
+            for messages in (self.unechoed, recent):  # a message claude has not taken yet comes first
+                for message_id, text in messages.items():
+                    if text == prompt:
+                        return message_id
+            return None
+
+    def was_untaken(self, message_id):
+        """Whether claude ended message_id without taking it."""
+        with self.cond:
+            return message_id in self.untaken
 
     def resume_command(self):
         """The shell command that resumes the review conversation in a terminal, or None without one."""
@@ -5983,14 +6111,15 @@ class Chat:
         if not sid:
             return None
         env = "".join(f"{name}={shlex.quote(value)} " for name, value in claude_env(self.root).items())
-        # The same settings as prv's claude: the reviewed branch's .claude/settings.json stays out, the hooks in.
-        return (f"cd {shlex.quote(self.root)} && {env}claude --setting-sources user "
+        # prv's own claude binary: a claude from PATH may be another version than the one that wrote the transcript.
+        # --setting-sources user keeps the reviewed branch's .claude/settings.json out; --settings adds prv's hooks.
+        return (f"cd {shlex.quote(self.root)} && {env}{shlex.quote(self.claude)} --setting-sources user "
                 f"--settings {shlex.quote(state_hook_settings())} --resume {sid}")
 
     def _state_tag(self):
         """A tag of the state fields whose change wakes a waiting poll(). Call with cond held."""
         key = (self._busy(), self.proc is None, tuple(self.pending), self.error, self.stopped_by_reviewer,
-               tuple(self.background_tasks))
+               tuple(self.background_tasks), self.model, tuple(self.unechoed))
         return hashlib.sha1(repr(key).encode()).hexdigest()[:16]
 
     def working(self):
@@ -6049,16 +6178,25 @@ class Chat:
                 "background": list(self.background_tasks),
                 "stopped": self.stopped_by_reviewer and self.proc is None,
                 "resumable": self.proc is None and bool(self.sid or self.resumable),  # Stop then shows the command
-                "session": self.sid, "error": self.error, "cost": self.cost, "tag": self._state_tag(),
+                "session": self.sid, "model": self.model, "error": self.error, "cost": self.cost,
+                # Messages sent that claude has not taken: the panel shows them until the echo adds them to the log.
+                "waiting": [chat_text(text, CHAT_WAITING_TEXT) for text in self.unechoed.values()],
+                "tag": self._state_tag(),
                 "stderr": list(self.stderr) if self.error else []}}
 
     def _save_sid(self, sid):
-        """Keeps a new session id of the conversation in console.json, as claude may change it on /clear."""
-        _, conversation = self._saved_review_ids()
+        """Saves the session id that /clear started as both the session and the conversation in console.json.
+        The sessions before the /clear belong to another conversation: a claude that still holds one of them, or
+        a prompt typed in one, must not stop or redirect the panel's next start."""
         try:
-            self._write_console_json(sid, conversation or sid)
+            self._write_console_json(sid, sid)
         except OSError as e:
             print(f"prv: cannot save the review session's id in console.json: {e}", file=sys.stderr, flush=True)
+        # Show sessions lists it among prv's runs then, not as another claude -p of the checkout.
+        self._record_session(sid)
+
+    def _record_session(self, sid):
+        record_session(self.git_dir, sid, "console", "prv review " + os.path.basename(self.root))
 
 
 class ChatAsk:
@@ -6262,6 +6400,8 @@ FORBIDDEN = "wrong token: prv was restarted or the URL is incomplete; open the U
 def make_handler(repo, store, runner, explainer, token, page, github=None, reviewers=None, changes=None,
                  sessions=None, callpaths=None, nav=None, chat=None):
     digests = SessionDigests(repo.git_dir)
+    if chat:
+        chat.on_untaken = digests.forget
     asker = ChatAsk(store, chat) if chat else None
 
     def busy():
@@ -6487,13 +6627,26 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
                 seq, listening = nav.post(place)
                 return self._json({"seq": seq, "view": place["view"], "head": place["head"], "listening": listening})
             if u.path == "/api/context":
+                # The message number reaches claude even when the digest fails.
+                note = chat.message_note(body) if chat else ""
+
+                message_id = chat.hook_message(body) if chat else None
                 try:
-                    return self._json(state_reply(body, store, github, reviewers, digests))
+                    reply = state_reply(body, store, github, reviewers, digests)
+                    # An Interrupt kills the hook of the message it drops, so the digest built here never reaches the
+                    # session. claude reports the drop at once: the digests.forget() for the message may come before
+                    # this request or before state_reply() records the digest.
+                    if message_id and chat.was_untaken(message_id):
+                        digests.forget(body["session"])
+                    reply = {**reply, "text": "\n\n".join(filter(None, (note, reply.get("text"))))}
+                    return self._json(reply)
                 except ValueError as e:  # a bad request: no session id, an unknown event or section
                     return self._json({"error": str(e)}, 400)
                 except Exception as e:  # the hook drops a failed digest; the log is where the reviewer sees why
-                    print(f"prv: review state digest failed: {e!r}", file=sys.stderr, flush=True)
-                    return self._json({"error": f"review state digest failed: {e!r}"}, 500)
+                    print(f"prv: review session context failed: {e!r}", file=sys.stderr, flush=True)
+                    if note:
+                        return self._json({"text": note})
+                    return self._json({"error": f"review session context failed: {e!r}"}, 500)
             if u.path.startswith("/api/chat/"):
                 return self._chat(u.path[len("/api/chat/"):], body)
             if u.path in ("/api/gh/draft", "/api/gh/submit", "/api/gh/post_reply"):
@@ -9096,10 +9249,10 @@ def resolve_view(root, view):
     return sha
 
 
-def _serving():
-    """(root, git dir, base URL, token, certificate) for the checkout in the current directory.
+def _serving(folder=None):
+    """(root, git dir, base URL, token, certificate) for the checkout in folder, by default the current directory.
     Raises ValueError, GitError."""
-    root = git(os.getcwd(), "rev-parse", "--show-toplevel").strip()
+    root = git(folder or os.getcwd(), "rev-parse", "--show-toplevel").strip()
     git_dir = os.path.abspath(os.path.join(root, git(root, "rev-parse", "--git-dir").strip()))
     return (root, git_dir, *find_server(git_dir))
 
@@ -9178,8 +9331,16 @@ def state_hook():
     text = (f"{CHAT_RULES} {CHAT_PROMPT_UPDATE} {chat_prv_path()}"
             if event_name == "SessionStart" and os.environ.get(CHAT_ENV) else None)
     try:
-        _, _, base, token, cert = _serving()
-        request = {"session": event.get("session_id"), "event": event_name, "source": event.get("source")}
+        # CLAUDE_PROJECT_DIR is the folder claude started in; the hook's own folder follows claude's cd, and a
+        # submodule's .git has no prv server.
+        _, _, base, token, cert = _serving(os.environ.get("CLAUDE_PROJECT_DIR") or None)
+        # The prompt numbers the panel's messages only. A terminal claude's "yes" would get the number of an earlier
+        # "yes" in the panel, and a prompt over MAX_BODY as JSON (\uXXXX escapes) would lose the digest.
+        prompt = event.get("prompt") if os.environ.get(CHAT_ENV) else None
+        if isinstance(prompt, str) and len(json.dumps(prompt)) > MAX_BODY // 2:
+            prompt = None
+        request = {"session": event.get("session_id"), "event": event_name, "source": event.get("source"),
+                   "prompt": prompt}
         reply = call_server(base, token, "/api/context", request, cert,
                             timeout=HOOK_TIMEOUT - 5)  # 5 s for python to start and exit
         if event_name == "UserPromptSubmit":
@@ -9810,6 +9971,8 @@ select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px sol
 #con .cbar{display:flex;gap:6px;align-items:center;padding:4px 6px;font-size:12px;border-bottom:1px solid var(--border)}
 #con .cstat{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 #con .clog{flex:1;min-height:0;overflow:auto;font-size:13px}
+#con .cwork{flex:none;max-height:30%;overflow:auto;font-size:13px}
+#con .cwork .m.user{opacity:.6}
 #con .coutline{flex:none;max-height:40%;overflow:auto;padding:4px 8px;font-size:12px;border-bottom:1px solid var(--border);background:var(--bg2)}
 #con .coutline a{display:block;cursor:pointer;color:var(--accent);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #con .coutline a.opoint{padding-left:14px}
@@ -9825,6 +9988,8 @@ select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px sol
 #con .cperm.done{border-color:var(--border)}
 #con .cperm fieldset{border:1px solid var(--border);margin:6px 0;padding:4px 8px}
 #con .cperm label{display:block}
+#con .cperm .cotherbox{display:flex;flex-direction:column}
+#con .cperm .cother{font:inherit;min-height:1.8em;resize:none}
 #con .cdesc{color:var(--muted);font-size:12px}
 #con .cperm .row{display:flex;gap:6px;align-items:center;margin-top:6px}
 #con .cdecided{color:var(--muted);font-size:12px}
@@ -9840,10 +10005,10 @@ select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px sol
 #con .cerr button{float:right;margin-left:6px}
 .vgrip:hover,.vgrip.drag{background:var(--accent);opacity:.35}
 body.resizing,body.resizing *{cursor:col-resize!important;user-select:none}
-.tgrip{flex:none;height:7px;margin:1px 0;cursor:row-resize;touch-action:none;border-radius:3px}
-.tgrip:hover,.tgrip.drag{background:var(--accent);opacity:.35}
-textarea[hidden]~.tgrip{display:none}
-body.vresizing,body.vresizing *{cursor:row-resize!important;user-select:none}
+.boxgrip{flex:none;height:7px;margin:1px 0;cursor:row-resize;touch-action:none;border-radius:3px}
+.boxgrip:hover,.boxgrip.drag{background:var(--accent);opacity:.35}
+textarea[hidden]~.boxgrip{display:none}
+body.rowresizing,body.rowresizing *{cursor:row-resize!important;user-select:none}
 aside{border-right:1px solid var(--border);padding:8px;overflow:auto;position:sticky;top:45px;height:calc(100vh - 45px);font-size:13px}
 aside h3{font-size:12px;text-transform:uppercase;color:var(--muted);margin:14px 6px 4px}
 .item{display:block;padding:4px 6px;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -9899,6 +10064,7 @@ span.queued{color:var(--accent)}
 .m .tools{font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);margin-bottom:6px}
 .m .err{color:var(--err);white-space:pre-wrap;font-size:12px}
 .m .foot{font-size:11px;color:var(--muted);margin-top:4px}
+.md .mmd img{max-width:100%;height:auto}.md .mmd details{font-size:12px}
 .md{overflow-x:auto}.md pre{background:var(--bg2);padding:8px;border-radius:6px;overflow:auto}
 .md code{font-family:ui-monospace,monospace;font-size:12px}.md a[data-symlink]{cursor:pointer;color:var(--accent)}.md a[href^="#goto="]{color:var(--accent)}.md p{margin:.4em 0}
 .plain{white-space:pre-wrap}
@@ -10041,7 +10207,7 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <div class="defpop" id="defpop" hidden></div>
 <div class="srcpop" id="srcpop" hidden></div>
 <div class="navnote" id="navnote" hidden></div>
-<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the chat; double-click for its default width"></div><section id="con" hidden><div class="cbar"><span class="cstat" id="constat"></span><button id="chatoutlinebtn" title="Show or hide the list of messages and the points of the answers">Outline</button><button id="chatinterrupt" disabled title="End claude's current turn; the conversation stays open">Interrupt</button><button id="chatstop" disabled title="End the review session's claude; the page shows the command that resumes the conversation in a terminal, and your next message here resumes it too">Stop</button></div><div class="cerr" id="conerr" hidden><button id="conerrclose" title="Hide this message" aria-label="Hide this message">×</button><b></b><span></span><code hidden></code></div><div class="coutline" id="chatoutline" hidden></div><div class="clog" id="chatlog"></div><div class="tgrip" id="chatgrip" title="Drag to resize the message box; double-click for its default height"></div><div class="cinput"><textarea id="chatin" rows="3" placeholder="Message the review session. Enter sends, Shift+Enter starts a new line."></textarea><button class="primary" id="chatsend">Send</button></div></section></div>
+<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the chat; double-click for its default width"></div><section id="con" hidden><div class="cbar"><span class="cstat" id="constat"></span><button id="chatoutlinebtn" title="Show or hide the list of messages and the points of the answers">Outline</button><button id="chatinterrupt" disabled title="End claude's current turn; the conversation stays open">Interrupt</button><button id="chatstop" disabled title="End the review session's claude; the page shows the command that resumes the conversation in a terminal, and your next message here resumes it too">Stop</button></div><div class="cerr" id="conerr" hidden><button id="conerrclose" title="Hide this message" aria-label="Hide this message">×</button><b></b><span></span><code hidden></code></div><div class="coutline" id="chatoutline" hidden></div><div class="clog" id="chatlog"></div><div class="cwork" id="chatwork" aria-live="polite"></div><div class="boxgrip" id="chatgrip" title="Drag to resize the message box; double-click for its default height"></div><div class="cinput"><textarea id="chatin" rows="3" placeholder="Message the review session. Enter sends, Shift+Enter starts a new line."></textarea><button class="primary" id="chatsend">Send</button></div></section></div>
 <script>
 const TOKEN = __PRV_TOKEN__;
 const S = {meta:null, view:null, diff:null, threads:{}, sel:null, live:{}, x:null, back:[], fold:null};
@@ -10361,7 +10527,7 @@ function renderMain(){
   if (S.flash) { h += `<div class="msg">${esc(S.flash)}</div>`; S.flash = null; }
   if (v !== 'all' && d.message) h += `<div class="msg">${esc(d.message)}</div>`;
   if (v === 'wt' && d.files.length && S.meta.head === 'HEAD')
-    h += `<div class="commitcard" id="commitcard"><textarea placeholder="Commit message (empty with Amend: keep the old one)"></textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>
+    h += `<div class="commitcard" id="commitcard"><textarea placeholder="Commit message (empty with Amend: keep the old one)"></textarea><div class="boxgrip" title="Drag to resize the box; double-click for its default height"></div>
 <div class="row"><label title="Fold these changes into the last commit"><input type="checkbox" class="amend"> Amend the last commit</label><span class="sp"></span><button class="cgo">Commit all changes</button></div><div class="err"></div></div>`;
   if (v.startsWith(SINCE)) h += rangeCard();
   if (v === 'all') {
@@ -10652,14 +10818,15 @@ function ensureTable(i){
 function saveDrafts(){
   const drafts = {};
   document.querySelectorAll('.thread[data-id] textarea').forEach(ta => {
-    if (ta.value) drafts[ta.closest('.thread').dataset.id] = {text: ta.value, height: ta.style.height, dragged: ta.dataset.height};
+    // An empty box is saved too when the reviewer dragged it, as after a send, so the rebuilt box keeps that height.
+    if (ta.value || ta.dataset.dragHeight) drafts[ta.closest('.thread').dataset.id] = {text: ta.value, height: ta.style.height, dragged: ta.dataset.dragHeight};
   });
   return drafts;
 }
 function restoreDrafts(drafts){
   for (const [id, {text, height, dragged}] of Object.entries(drafts)) {
     const ta = $(`#t-${id} textarea`);
-    if (ta) { ta.value = text; ta.style.height = height; if (dragged) ta.dataset.height = dragged; growTextarea(ta); }
+    if (ta) { ta.value = text; ta.style.height = height; if (dragged) ta.dataset.dragHeight = dragged; growTextarea(ta); }
   }
 }
 function placeThreads(){
@@ -10739,7 +10906,7 @@ function composerHtml(running, gh, waiting, scope){
   const busy = running || waiting;
   const off = gh === 'stale' ? ' disabled title="The reviewed head is not the PR\'s head on GitHub, so the line numbers differ; pull first"' : '';
   const modes = gh ? `<div class="modes"><button class="mode" data-mode="claude">Ask Claude</button><button class="mode" data-mode="gh"${off}>GitHub comment</button></div>` : '';
-  return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>
+  return `<div class="composer">${modes}<textarea placeholder="${ASK_PH}"></textarea><div class="boxgrip" title="Drag to resize the box; double-click for its default height"></div>
     <div class="row">${modelSelect()}<label title="Let Claude edit files in the working tree (no commits)"><input type="checkbox" class="edits"> Allow edits</label>${scope ? scopeBox(scope === 'view') : ''}
     <span class="sp"></span>${gh ? '<a data-previewtoggle>Preview</a>' : ''}<button class="cancel">Cancel</button><button class="stop" ${running ? '' : 'hidden'}>Stop</button>${gh ? '<button class="primary ghadd" title="Save the text as a pending GitHub comment on these lines; Review in the header posts it">Save to review</button>' : ''}${S.meta.chat ? '<button class="tocon" title="Open the chat panel; while it is open, Ask sends the question to the review session">To chat</button>' : ''}<button class="queue" ${busy ? 'disabled' : ''} title="Save the question; 'Process N questions' in the header asks them all, one at a time">Add to batch</button><button class="primary ask" ${busy ? 'disabled' : ''}>Ask</button></div></div>`;
 }
@@ -10755,7 +10922,7 @@ function isCommit(v){ return /^[0-9a-f]{7,40}$/.test(v); }
 // in the review card, whose buttons are below the box, and in the chat panel, whose log is above it); past it they
 // scroll. They never shrink. A box whose bar the user dragged keeps that height until a double-click on the bar.
 function growTextarea(ta){
-  if (!ta?.offsetParent || ta.dataset.height) return;  // hidden: no height to measure; dragged: the user's height
+  if (!ta?.offsetParent || ta.dataset.dragHeight) return;  // hidden: no height to measure; dragged: the user's height
   const cap = Math.round(innerHeight * (ta.closest('#reviewcard, #con') ? 0.4 : 0.7));
   const borders = ta.offsetHeight - ta.clientHeight;  // scrollHeight leaves out the borders; style.height has them
   const want = Math.min(ta.scrollHeight + borders, cap);
@@ -10763,10 +10930,10 @@ function growTextarea(ta){
 }
 function clearComposer(ta){
   ta.value = '';
-  ta.style.height = ta.dataset.height || '';  // a height the user dragged stays
+  ta.style.height = ta.dataset.dragHeight || '';  // a height the user dragged stays
 }
 document.addEventListener('input', e => {
-  if (e.target.matches('.composer textarea, .ghcomposer textarea, #reviewcard textarea, #chatin')) growTextarea(e.target);
+  if (e.target.matches('.composer textarea, .ghcomposer textarea, #reviewcard textarea, #chatin, .cother')) growTextarea(e.target);
 });
 // Every text box has a drag bar: below the box, or above the chat box, whose own corner grip sits at the bottom
 // edge of the window. Double-click gives back the default height.
@@ -10774,17 +10941,19 @@ function gripBox(grip){ return grip.id === 'chatgrip' ? $('#chatin') : grip.pare
 function dragBox(e){
   if (e.button !== 0) return;  // a right-click menu would swallow the pointerup and leave the drag running
   e.preventDefault();
-  const grip = e.target, box = gripBox(grip), above = grip.id === 'chatgrip';
+  const grip = e.target, box = gripBox(grip), gripAbove = grip.id === 'chatgrip';
   // The computed height follows box-sizing, as style.height does; offsetHeight would add the borders.
-  const start = e.clientY, height = parseFloat(getComputedStyle(box).height);
-  const max = above ? $('#con').clientHeight * 0.7 : innerHeight * 0.9;
+  const startY = e.clientY, startHeight = parseFloat(getComputedStyle(box).height);
+  const max = gripAbove ? $('#con').clientHeight * 0.7 : innerHeight * 0.9;
   grip.classList.add('drag');
-  document.body.classList.add('vresizing');
+  document.body.classList.add('rowresizing');
   const move = event => {
     if (event.pointerId !== e.pointerId) return;
     if (!(event.buttons & 1)) return up(event);  // the pointerup was lost, e.g. to an Alt+Tab during the drag
-    const travel = (above ? -1 : 1) * (event.clientY - start);
-    box.style.height = box.dataset.height = Math.round(Math.max(40, Math.min(max, height + travel))) + 'px';
+    const travel = (gripAbove ? -1 : 1) * (event.clientY - startY);
+    // 40 px floors the chat box, which has no min-height. A box drawn shorter, such as the one-row Other box, keeps
+    // its height as the floor: it would jump to 40 px on the first pixel of the drag.
+    box.style.height = box.dataset.dragHeight = Math.round(Math.max(Math.min(40, startHeight), Math.min(max, startHeight + travel))) + 'px';
   };
   const up = event => {
     if (event.pointerId !== e.pointerId) return;
@@ -10792,18 +10961,18 @@ function dragBox(e){
     window.removeEventListener('pointerup', up);
     window.removeEventListener('pointercancel', up);
     grip.classList.remove('drag');
-    document.body.classList.remove('vresizing');
+    document.body.classList.remove('rowresizing');
   };
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', up);
   window.addEventListener('pointercancel', up);
 }
-document.addEventListener('pointerdown', e => { if (e.target.classList?.contains('tgrip')) dragBox(e); });
+document.addEventListener('pointerdown', e => { if (e.target.classList?.contains('boxgrip')) dragBox(e); });
 document.addEventListener('dblclick', e => {
-  if (!e.target.classList?.contains('tgrip')) return;
+  if (!e.target.classList?.contains('boxgrip')) return;
   const box = gripBox(e.target);
   box.style.height = '';
-  delete box.dataset.height;
+  delete box.dataset.dragHeight;
 });
 // Preview renders the text as Markdown, close to how GitHub shows a comment, without prv's own links to places
 // and symbols. Its links open in a new tab: following one here would lose the unsaved text.
@@ -10854,17 +11023,59 @@ function setMode(th, mode, remember){
 if (window.DOMPurify) DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
   if (node.nodeName === 'CODE' && data.attrName === 'class' && /^language-[\w+#-]{1,40}$/.test(data.attrValue)) data.forceKeepAttr = true;
 });
+// Theme + source -> the drawn box's markup, or its error. A streaming answer rebuilds its messages each frame: a box
+// drawn before comes back drawn, with no new render, no new parse and no flash of its source.
+const mermaidDrawn = new Map();
+// The budget of mermaidDrawn. A flowchart near MERMAID_MAX gives about 300 KB of markup.
+const MERMAID_KEPT_COUNT = 100, MERMAID_KEPT_CHARS = 20e6;
+let mermaidKeptChars = 0;
+function keepMermaid(key, markup){
+  // Map order is insertion order: a kept key becomes the newest, and the oldest go first, by count and by size.
+  mermaidKeptChars -= mermaidDrawn.get(key)?.length || 0;
+  mermaidDrawn.delete(key);
+  while (mermaidDrawn.size && (mermaidDrawn.size >= MERMAID_KEPT_COUNT || mermaidKeptChars + markup.length > MERMAID_KEPT_CHARS)) {
+    const [oldest, kept] = mermaidDrawn.entries().next().value;
+    mermaidKeptChars -= kept.length;
+    mermaidDrawn.delete(oldest);
+  }
+  mermaidDrawn.set(key, markup);
+  mermaidKeptChars += markup.length;
+}
+const mermaidTheme = () => isDark() ? 'dark' : 'light';
+const mermaidKey = (source, theme) => theme + ':' + source;
+function mermaidBoxHtml(code){
+  // code: the source as the sanitizer wrote it, HTML-escaped. A template's content is inert: it runs and loads nothing.
+  const decoder = document.createElement('template'), theme = mermaidTheme();
+  decoder.innerHTML = code;
+  const key = mermaidKey(decoder.content.textContent, theme), drawn = mermaidDrawn.get(key);
+  if (drawn) keepMermaid(key, drawn);  // makes the entry the newest: a streaming answer finds it here each frame
+  return drawn ? `<div class="mmd" data-drawn="${theme}">${drawn}</div>` : `<div class="mmd"><pre><code>${code}</code></pre></div>`;
+}
+function markOpenMermaidFence(token){
+  // A fence still open, as in an answer that streams in, gets the language mermaid-open, which renderMd() leaves as
+  // code: the partial diagram would show a parse error.
+  // marked names the class after the info string's first word, so ```mermaid title is a mermaid block too.
+  if (token.type !== 'code' || !/^mermaid(\s|$)/.test(token.lang || '')) return;
+  const raw = token.raw.trimEnd(), fence = /^[ \t]*(`{3,}|~{3,})/.exec(raw)?.[1];
+  if (fence && !new RegExp(String.raw`\n[ \t]*${fence[0]}{${fence.length},}$`).test(raw)) token.lang = 'mermaid-open';
+}
 // github: a single newline is a line break, as in a GitHub comment. links: false leaves out linkMd's links to
-// places and symbols.
-function renderMd(text, {github = false, links = true} = {}){
+// places and symbols. diagrams: mermaid blocks become boxes the page draws. Only Claude's answers in the chat and in
+// threads ask for diagrams: a GitHub comment can come from any commenter, Mermaid blocks the tab while it draws,
+// and MERMAID_MAX bounds only the source length.
+function renderMd(text, {github = false, links = true, diagrams = false} = {}){
   if (window.marked && window.DOMPurify) {
     // Markdown comes from Claude or an imported file: data-*, id and class would reach the page's own click handlers and selectors,
     // a label's for= clicks a header button, a <style> element restyles the whole page, and a <textarea> is what submit() reads.
     let h;
-    try { h = DOMPurify.sanitize(marked.parse(text, {breaks: github}), {ALLOW_DATA_ATTR:false, FORBID_ATTR:['id', 'class', 'style', 'for'],
+    try { h = DOMPurify.sanitize(marked.parse(text, {breaks: github, walkTokens: markOpenMermaidFence}), {ALLOW_DATA_ATTR:false, FORBID_ATTR:['id', 'class', 'style', 'for'],
       FORBID_TAGS:['style', 'form', 'input', 'textarea', 'select', 'button']}); } catch(e){}
     if (h !== undefined) {
       if (links) try { h = linkMd(h); } catch(e){}  // no links rather than no markdown
+      // A fenced mermaid block, text only, becomes a box that drawMermaidBox() draws; a block with tags stays code, as
+      // a cut at its first </code></pre> would move the rest out of the block. Only language-x classes pass the
+      // sanitizer, so markdown cannot make a box.
+      if (diagrams) h = h.replace(/<pre><code class="language-mermaid">([^<]*)<\/code><\/pre>/g, (block, code) => mermaidBoxHtml(code));
       return `<div class="md">${h}</div>`;
     }
   }
@@ -10983,6 +11194,9 @@ function scopedDefs(all, qual){
 }
 async function linkSym(code){
   // A link only when the view's files define the name: a link to "No definition" would be noise.
+  // A <code> inside an <svg> is a label in Mermaid's temporary container: its data-sym comes from the diagram source,
+  // and writing to it would change the drawing.
+  if (code.closest('svg')) return;
   code.removeAttribute('data-sym');
   const m = SYM_RE.exec(code.textContent.trim()), view = S.view;
   if (!m || !view) return;
@@ -11054,10 +11268,10 @@ document.addEventListener('click', e => {
 });
 function msgHtml(m, running){
   if (m.role === 'user') return `<div class="m user"><div class="who">You${m.console ? ' · to the review session' : ''}${m.edits ? ' · edits allowed' : ''}${m.queued ? ' · <span class="queued">queued for the batch</span>' : ''}</div>${esc(m.text)}</div>`;
-  let h = '<div class="m asst">';
+  let h = `<div class="m asst${m.console ? ' rsanswer' : ''}">`;
   h += `<div class="who">Claude · ${m.console ? 'review session' : esc(m.model || '')}${running ? ' <span class="spin"></span>' : ''}</div>`;
   if (m.tools?.length) h += `<div class="tools">${m.tools.map(t => '→ ' + esc(t.name) + (t.detail ? ' ' + esc(t.detail) : '')).join('<br>')}</div>`;
-  h += renderMd(m.text || '');
+  h += renderMd(m.text || '', {diagrams: true});
   if (m.error) h += `<div class="err">${esc(m.error)}</div>`;
   if (!running && m.cost != null) h += `<div class="foot">$${Number(m.cost).toFixed(4)}</div>`;
   return h + '</div>';
@@ -11497,7 +11711,7 @@ function renderGitHub(){
   const open = [...document.querySelectorAll('.ghcomposer')].map(c => {
     const ta = $('textarea', c);
     return [c.dataset.edit ? 'ghedit' : 'ghreply', c.dataset.edit || c.dataset.reply, ta.value,
-      ta === document.activeElement && [ta.selectionStart, ta.selectionEnd], previewOpen(c), ta.style.height, ta.dataset.height];
+      ta === document.activeElement && [ta.selectionStart, ta.selectionEnd], previewOpen(c), ta.style.height, ta.dataset.dragHeight];
   });
   drawGitHub();
   for (const [kind, id, text, caret, preview, height, dragged] of open) {
@@ -11650,7 +11864,7 @@ function ghReplies(t){
     + `<div class="ghact"><a data-ghreply="${t.id}">Reply</a></div>`;
 }
 function ghComposer(attr, text){
-  return `<div class="ghcomposer" ${attr}><textarea class="ghta" placeholder="Write on GitHub… (Ctrl+Enter to save; Review in the header posts it)">${esc(text || '')}</textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>
+  return `<div class="ghcomposer" ${attr}><textarea class="ghta" placeholder="Write on GitHub… (Ctrl+Enter to save; Review in the header posts it)">${esc(text || '')}</textarea><div class="boxgrip" title="Drag to resize the box; double-click for its default height"></div>
     <div class="row"><span class="sp"></span><a data-previewtoggle>Preview</a><button data-ghcancel>Cancel</button><button class="primary" data-ghsave>Save to review</button></div></div>`;
 }
 function openGhComposer(a, text, height, dragged){
@@ -11669,7 +11883,7 @@ function openGhComposer(a, text, height, dragged){
   at.remove();
   if (card) card._html = null;  // the card now differs from its html: the next draw rewrites it
   if (height) $('textarea', c).style.height = height;  // a redraw keeps the height the box had
-  if (dragged) $('textarea', c).dataset.height = dragged;  // and that the user dragged it: growTextarea() leaves it
+  if (dragged) $('textarea', c).dataset.dragHeight = dragged;  // a dragged height stays: growTextarea() skips the box
   growTextarea($('textarea', c));  // a pending comment opened for editing shows all its text
   if (text == null) $('textarea', c).focus();
   return c;
@@ -11688,7 +11902,7 @@ function openReview(keep){
   const c = $('#reviewcard'), g = S.gh, ds = g?.drafts || [];
   if (!g?.pr) return;
   const body = keep ? $('.rbody', c)?.value || '' : '', ev = keep ? $('input[name=rev]:checked', c)?.value : 'COMMENT';
-  const preview = keep && previewOpen(c), height = keep && $('.rbody', c)?.style.height, dragged = keep && $('.rbody', c)?.dataset.height;
+  const preview = keep && previewOpen(c), height = keep && $('.rbody', c)?.style.height, dragged = keep && $('.rbody', c)?.dataset.dragHeight;
   const where = d => (d.path ? (d.commit ? `${esc(d.cpath || d.path)}:${rangeRef({start: d.cstart, end: d.cend})} (${d.on ? 'on' : 'written on'} ${d.commit.slice(0, 7)})` : `${esc(d.path)}:${rangeRef(d)}`) : `reply on ${esc((g.threads || []).find(t => t.id === d.reply_to)?.path || 'a thread')}`)
     + (d.move_error ? ` <span class="warn">cannot move: ${esc(d.move_error)}</span>`
       : d.path && !canShowDraft(d) ? ' <span class="warn">placed on another head than the page shows; reload the page</span>' : '');
@@ -11703,13 +11917,13 @@ function openReview(keep){
   c.innerHTML = `<div><b>Review of PR #${g.pr.number}</b> ${esc(g.pr.title)}</div>`
     + (ds.length ? `<ul>${ds.map(listItem).join('')}</ul>`
       : `<div class="muted">No pending comments. You can still ${g.own ? 'comment on' : 'comment on, approve or request changes to'} the PR as a whole.</div>`)
-    + `<textarea class="rbody" placeholder="Summary (optional when there are line comments)">${esc(body)}</textarea><div class="tgrip" title="Drag to resize the box; double-click for its default height"></div>`
+    + `<textarea class="rbody" placeholder="Summary (optional when there are line comments)">${esc(body)}</textarea><div class="boxgrip" title="Drag to resize the box; double-click for its default height"></div>`
     // GitHub refuses Approve and Request changes from the PR's author.
     + `<div class="row">${[['COMMENT', 'Comment'], ...(g.own ? [] : [['APPROVE', 'Approve'], ['REQUEST_CHANGES', 'Request changes']])].map(([v, l]) => `<label><input type="radio" name="rev" value="${v}" ${v === ev ? 'checked' : ''}> ${l}</label>`).join('')}`
     + `<span class="sp"></span><a data-previewtoggle>Preview</a><button data-rclose>Close</button><button class="primary" data-rsubmit${S.reviewPosting ? ' disabled' : ''}>Submit review</button></div><div class="rout"></div>`;
   c.hidden = false;
   if (height) $('.rbody', c).style.height = height;
-  if (dragged) $('.rbody', c).dataset.height = dragged;
+  if (dragged) $('.rbody', c).dataset.dragHeight = dragged;
   growTextarea($('.rbody', c));  // after the card shows: a hidden box has no height to measure
   if (preview) setPreview(c, true);
 }
@@ -12511,15 +12725,144 @@ function mermaidText(dg){
   if (changed.length) out.push(`  class ${changed.join(',')} changed`);
   return out.join('\n');
 }
+// The longest diagram source drawMermaidBox() draws, in characters. Mermaid blocks the tab while it draws:
+// a 6.5 KB state diagram took 2.2 s, a 16 KB one 22 s.
+const MERMAID_MAX = 5000;
+// The largest drawn SVG, in characters and in px². A flowchart near MERMAID_MAX gave a 280 KB SVG of 1,400 x 13,600 px.
+const MERMAID_MAX_SVG = 2e6, MERMAID_MAX_AREA = 4e7;
+const MERMAID_LOAD_RETRY = 10000;  // ms after a failed load of Mermaid before a box showing the error draws again
+function mermaidImg(svg, source){
+  // An <img> of the SVG: diagram source chooses class names (A:::ask), which would reach the page's click handlers,
+  // and an image runs no script and loads nothing. XMLSerializer gives the well-formed XML an image needs.
+  const doc = new DOMParser().parseFromString(svg, 'text/html'), root = doc.querySelector('svg');
+  const [width, height] = (root?.getAttribute('viewBox') || '').trim().split(/[\s,]+/).slice(2).map(Number);
+  if (!root || !(width > 0 && height > 0)) throw new Error('Mermaid gave no SVG');
+  // A short source can draw a huge image (a 28-character packet diagram gave 3.9 MB, 470,000 px tall).
+  if (width * height > MERMAID_MAX_AREA || svg.length > MERMAID_MAX_SVG) throw new Error('the drawn diagram is too large to show');
+  const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(root));
+  return `<img alt="diagram" src="${url}" width="${Math.ceil(width)}" height="${Math.ceil(height)}">`
+    + `<details><summary>Source</summary><pre><code>${esc(source)}</code></pre></details>`;
+}
+function setMermaidBoxHtml(box, markup){
+  // A drawn diagram changes the box's height. A #chatlog left at its end stays at its end for claude's next
+  // blocks: atEnd reads CHAT.leftAtEnd, as chatApply() does. Otherwise the point a link jumped to in the last
+  // 10 s keeps its place, or else the text below a box above the view does.
+  const log = box.closest('#chatlog');
+  if (!log) { box.innerHTML = markup; return; }
+  // A closed panel has no sizes to keep a place by. mermaidDrawNearChatView draws the box again, mostly from
+  // mermaidDrawn, once the panel shows it.
+  if (!log.getClientRects().length) { delete box.dataset.drawn; mermaidDrawNearChatView.observe(box); return; }
+  const view = log.getBoundingClientRect(), atEnd = CHAT.leftAtEnd;
+  const shown = node => node.getBoundingClientRect().bottom > view.top && node.getBoundingClientRect().top < view.bottom;
+  // A jumped point the reader scrolled out of view keeps nothing: a box in view then grows downward.
+  const jumped = CHAT.jumped?.isConnected && Date.now() - CHAT.jumpedAt < 10000 && log.contains(CHAT.jumped)
+    && (box.compareDocumentPosition(CHAT.jumped) & Node.DOCUMENT_POSITION_FOLLOWING) && shown(CHAT.jumped) ? CHAT.jumped : null;
+  // The text below a box is held by the first element after the box: the box's own bottom moves with the margins of
+  // its new content. A box last in the log holds its bottom.
+  let last = box;
+  while (last !== log && !last.nextElementSibling) last = last.parentElement;
+  const below = last === log ? box : last.nextElementSibling;
+  const anchor = jumped || (box.getBoundingClientRect().top < view.top ? below : null);
+  const anchorY = node => node === box ? box.getBoundingClientRect().bottom : node.getBoundingClientRect().top;
+  const before = anchor && anchorY(anchor);
+  box.innerHTML = markup;
+  if (atEnd) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
+  else if (anchor) {
+    log.scrollTop += anchorY(anchor) - before;
+    // leftAtEnd stays false: a record would find a point jumped to in the last screenful at the log's end, and
+    // claude's next block would scroll the point away. The scroll listener skips this scroll.
+    CHAT.recordedScrollTop = log.scrollTop;
+  }
+}
+async function drawMermaidBox(box){
+  // data-drawn names the theme: a box from a string renderMd() gave before a theme change gets drawn again.
+  const theme = mermaidTheme();
+  // A box a streaming answer replaced in the same task is off the page; a box drawn in this theme is done.
+  if (!box.isConnected || box.dataset.drawn === theme) return;
+  // Mermaid draws in a temporary container in the page, where diagram source picks class names (A:::mmd, a
+  // label's HTML). An .mmd node inside an <svg> is part of that drawing: writing into it would change the diagram.
+  if (box.closest('svg')) return;
+  box.dataset.drawn = theme;
+  const source = box.querySelector('code')?.textContent || '', key = mermaidKey(source, theme);
+  const sourceHtml = `<pre><code>${esc(source)}</code></pre>`;
+  if (source.length > MERMAID_MAX) { setMermaidBoxHtml(box, sourceHtml + `<div class="cnote">Not drawn: the diagram is over ${MERMAID_MAX} characters.</div>`); return; }
+  if (mermaidDrawn.has(key)) {
+    const drawn = mermaidDrawn.get(key);
+    setMermaidBoxHtml(box, drawn);
+    keepMermaid(key, drawn);  // makes the entry the newest
+    return;
+  }
+  const boxStillWanted = () => box.isConnected && box.dataset.drawn === theme;
+  let loadError = '';
+  try {
+    // A box gone by its turn in the queue costs no render; a box with the same source drawn meanwhile takes that one.
+    const svg = await renderMermaid(source, theme === 'dark', 'mmd', () => !boxStillWanted() || mermaidDrawn.has(key));
+    if (svg !== null) keepMermaid(key, mermaidImg(svg, source));
+  } catch(e){
+    const error = sourceHtml + `<div class="err">Cannot draw the diagram: ${esc(e.message || e)}</div>`;
+    if (window.mermaid) keepMermaid(key, error);  // a parse error or a too large image repeats: keep it like a diagram
+    else loadError = error;  // a failed load of Mermaid may pass: the next draw tries again
+  }
+  if (box.dataset.drawn !== theme) return;  // a theme change drew it again
+  const markup = mermaidDrawn.get(key) || (box.isConnected && loadError);
+  if (markup) setMermaidBoxHtml(box, markup);
+  else delete box.dataset.drawn;  // left the page before its turn: a later insert draws it
+  // A chat reply is rendered once, so a box that showed a failed load would keep the error until a reload.
+  if (loadError && markup === loadError) {
+    setTimeout(() => {
+      if (box.dataset.drawn === theme) { delete box.dataset.drawn; mermaidObserverOf(box).observe(box); }
+    }, MERMAID_LOAD_RETRY);
+  }
+}
+// A box is drawn once it shows: each render blocks the tab, and a folded thread or a closed chat panel may hold many.
+const drawIntersectingMermaidBoxes = (entries, observer) => {
+  for (const entry of entries) {
+    // Unobserved first: setMermaidBoxHtml() observes a box again that it could not draw in a closed panel.
+    if (entry.isIntersecting || !entry.target.isConnected) observer.unobserve(entry.target);
+    if (entry.isIntersecting) drawMermaidBox(entry.target);
+  }
+};
+const mermaidDrawWhenShown = new IntersectionObserver(drawIntersectingMermaidBoxes);
+// A #chatlog box is drawn up to one log height before it shows. For a box drawn above the view,
+// setMermaidBoxHtml() keeps the text below in place; a box drawn below the view moves nothing the reader sees.
+const mermaidDrawNearChatView = new IntersectionObserver(drawIntersectingMermaidBoxes, {root: $('#chatlog'), rootMargin: '100% 0px'});
+const mermaidObserverOf = box => box.closest('#chatlog') ? mermaidDrawNearChatView : mermaidDrawWhenShown;
+function redrawMermaidBoxes(){
+  // Called on a theme change. Each drawn box is drawn again when it shows: a drawn box keeps its source under
+  // Source, where drawMermaidBox() reads it again.
+  for (const box of document.querySelectorAll('.mmd[data-drawn]')) mermaidObserverOf(box).observe(box);
+}
+// This MutationObserver hands every box renderMd() leaves to the observer mermaidObserverOf() picks, wherever the
+// page puts the box: the chat, a thread's answer or a redraw. It scans only the changed nodes: a diff page adds
+// nodes often, and a whole-document query per batch costs more.
+const mermaidBoxesIn = node => node.nodeType !== Node.ELEMENT_NODE ? []
+  : node.classList.contains('mmd') ? [node] : node.getElementsByClassName('mmd');
+new MutationObserver(records => {
+  for (const record of records) {
+    for (const node of record.addedNodes) for (const box of mermaidBoxesIn(node)) {
+      if (!box.closest('svg')) mermaidObserverOf(box).observe(box);  // as in drawMermaidBox(): a node of Mermaid's drawing
+    }
+    // A box removed while hidden never reports an intersection: an observer would keep the box for good. A removed
+    // box no longer knows whether it was in #chatlog, so both observers drop it.
+    for (const node of record.removedNodes) for (const box of mermaidBoxesIn(node)) {
+      mermaidDrawWhenShown.unobserve(box);
+      mermaidDrawNearChatView.unobserve(box);
+    }
+  }
+}).observe(document.body, {childList: true, subtree: true});
 let mermaidReady = null;
+// The version in the URL: /vendor/ is cached for a day, and a browser must not keep an older Mermaid with known XSS.
+const MERMAID_VERSION = '11.17.2';
 function loadMermaid(){
-  // 2.5 MB: fetched on the first diagram only.
+  // 3.5 MB: fetched on the first diagram only.
   return mermaidReady ||= new Promise((ok, fail) => {
-    const s = document.createElement('script');
-    s.src = '/vendor/mermaid.min.js';
-    s.onload = () => ok(window.mermaid);
-    s.onerror = () => { mermaidReady = null; fail(new Error('cannot load vendor/mermaid.min.js')); };
-    document.head.append(s);
+    const script = document.createElement('script');
+    script.src = '/vendor/mermaid.min.js?v=' + MERMAID_VERSION;
+    script.onload = () => ok(window.mermaid);
+    // A box showing the error calls loadMermaid() again every MERMAID_LOAD_RETRY ms: onerror removes the failed
+    // <script>, so failed <script> elements do not pile up in <head>.
+    script.onerror = () => { script.remove(); mermaidReady = null; fail(new Error('cannot load vendor/mermaid.min.js')); };
+    document.head.append(script);
   });
 }
 function isDark(){
@@ -12529,14 +12872,29 @@ function isDark(){
 // {key, svg}: the last diagram, as a promise. A card rebuilt by a poll gets a new box that reuses it.
 let lastDiagram = null, mermaidQueue = Promise.resolve();
 function renderDiagram(dg, dark){
-  // initialize() sets Mermaid's global theme, so renders run one at a time.
+  return renderMermaid(mermaidText(dg), dark, 'cpd');
+}
+function renderMermaid(source, dark, prefix, skip){
+  // initialize() sets Mermaid's global theme, so renders run one at a time. skip(): checked at the render's turn,
+  // true resolves null with no render.
   const run = mermaidQueue.then(async () => {
+    if (skip?.()) return null;
     const m = await loadMermaid();
-    // strict: Mermaid's own click directives and HTML labels are off; clicks are wired below.
-    m.initialize({startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default', flowchart: {htmlLabels: false}});
-    return (await m.render('cpd' + (S.dseq = (S.dseq || 0) + 1), mermaidText(dg))).svg;
+    // strict: Mermaid's own click directives are off; call-path clicks are wired by drawDiagram(). Labels stay HTML,
+    // which Mermaid sanitizes: htmlLabels: false would show mermaidText()'s entity codes as they are.
+    // suppressErrorRendering: on a render that fails after the parse, Mermaid would leave its temporary container,
+    // with the half-drawn diagram's classes and labels, in the page for good.
+    m.initialize({startOnLoad: false, securityLevel: 'strict', theme: dark ? 'dark' : 'default', suppressErrorRendering: true});
+    await m.parse(source);  // a syntax error throws here; render() would first add an error image to the page
+    const id = prefix + (S.dseq = (S.dseq || 0) + 1);
+    // Removes the temporary container d<id> even when render() throws: its labels hold HTML the diagram source chose.
+    try { return (await m.render(id, source)).svg; } finally { document.getElementById('d' + id)?.remove(); }
   });
-  mermaidQueue = run.catch(() => {});
+  // Each render blocks the tab, so a task boundary after the render lets clicks, polls and paints through. A skipped
+  // render gets no boundary, and none comes before skip(): a streaming answer replaces its boxes each frame, so after
+  // a painted frame every skip() would find its box replaced.
+  const taskBoundary = () => new Promise(resolve => setTimeout(resolve));
+  mermaidQueue = run.then(svg => svg !== null && taskBoundary(), taskBoundary);
   return run;
 }
 async function drawDiagram(box, dg){
@@ -12555,7 +12913,8 @@ async function drawDiagram(box, dg){
   if (box._key !== key || !box.isConnected) return;
   box.innerHTML = svg;
   dg.nodes.forEach((n, i) => {
-    const g = n.ok && box.querySelector(`g.node[id^="flowchart-${n.id}-"]`);
+    // Mermaid 11.17 starts node ids with the diagram's id: cpd6-flowchart-n0-0.
+    const g = n.ok && box.querySelector(`g.node[id^="flowchart-${n.id}-"], g.node[id*="-flowchart-${n.id}-"]`);
     if (!g) return;
     g.classList.add('link');
     g.dataset.frame = 'n:' + i;
@@ -12843,20 +13202,27 @@ window.addEventListener('resize', layoutChanged);
 window.addEventListener('storage', e => { if (e.key === 'prv:split') layoutChanged(); });
 $('#theme').innerHTML = Object.entries(THEMES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
 $('#theme').value = document.documentElement.dataset.theme;
-$('#theme').addEventListener('change', e => { ls.set('prv:theme', applyTheme(e.target.value)); renderCallpaths(); });
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => renderCallpaths());
+$('#theme').addEventListener('change', e => { ls.set('prv:theme', applyTheme(e.target.value)); renderCallpaths(); redrawMermaidBoxes(); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { renderCallpaths(); redrawMermaidBoxes(); });
 
 // Chat panel (--with-ai-console): the checkout's review session, a claude that prv runs headless. Closing the panel
 // or the tab leaves claude running; Stop ends claude and shows the command that resumes the conversation in a terminal.
 const CHAT = {restored: false, gen: '', seq: 0, polling: false, sending: false, state: null,
   fresh: Promise.resolve(),  // settles once the running poll loop has its first reply: the log is up to date then
+  notSent: false,  // the box shows chatSend()'s "Not sent yet", which chatState() hides once Send works again
   tools: new Map(),  // tool_use id -> its <details>
   turnBody: null,  // the element that takes the current turn's items
-  outlineTargets: []};  // the element each Outline row scrolls to
+  outlineTargets: [],  // the element each Outline row scrolls to
+  leftAtEnd: true,  // #chatlog follows claude: set by a scroll that ends at the log's end or a reset, cleared by a jump
+  recordedScrollTop: null,  // #chatlog's scrollTop after the page's last own scroll: the scroll listener skips its event
+  jumped: null, jumpedAt: 0,  // the point chatFlash() last scrolled to, and when: a diagram drawn above keeps it in view
+  workHtml: ''};  // the markup chatState() last wrote into #chatwork: innerHTML reads back normalized
 function chatStatus(text){ $('#constat').textContent = text; $('#constat').title = text; }
+function chatLogAtEnd(log){ return log.scrollHeight - log.scrollTop - log.clientHeight < 60; }  // within 60 px of the end
 function chatBox(heading, message, command){
   // The box above the chat shows the latest error, or the resume command after Stop, until its × hides it.
   const box = $('#conerr');
+  CHAT.notSent = false;  // chatSend() sets it again for its own box
   box.querySelector('b').textContent = heading;
   box.querySelector('span').textContent = message;
   const code = box.querySelector('code');
@@ -12867,10 +13233,19 @@ function chatBox(heading, message, command){
 function chatBoxHide(){ $('#conerr').hidden = true; }
 function toggleConsole(open){
   open = open ?? $('#con').hidden;
+  // A closed log has no sizes, so a poll reply that lands then cannot keep the log at its end. On opening, the browser
+  // puts back the old scrollTop; the #chatlog scroll listener would then record a log no longer at its end, so
+  // toggleConsole() moves the log to its end first.
+  const log = $('#chatlog'), wasOpen = !$('#con').hidden;
+  if (!open && wasOpen) CHAT.leftAtEnd = chatLogAtEnd(log);
   $('#con').hidden = $('#congrip').hidden = !open;
   $('.layout').classList.toggle('con', open);
   ls.set('prv:con', open ? '1' : '');
-  if (open) { chatPoll(); $('#chatin').focus(); }
+  if (open) {
+    if (!wasOpen && CHAT.leftAtEnd) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
+    chatPoll();
+    $('#chatin').focus();
+  }
 }
 async function chatPoll(){
   // One long poll at a time, while the panel is open. The first poll after a reload gets the whole conversation.
@@ -12902,8 +13277,14 @@ async function chatPoll(){
   } finally { CHAT.polling = false; fresh(); }
 }
 function chatApply(reply){
-  const log = $('#chatlog'), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  // atEnd comes from CHAT.leftAtEnd: a state-only reply grows #chatwork and shrinks #chatlog, and until the
+  // ResizeObserver scrolls #chatlog back, chatLogAtEnd(log) would report the log off its end.
+  const log = $('#chatlog');
+  let atEnd = CHAT.leftAtEnd;
   if (reply.reset || reply.gen !== CHAT.gen) {
+    // A new list shows from its end. Emptying a log at scrollTop 0 fires no scroll event, and a closed log records
+    // none, so a leftAtEnd left false would keep the log from following the new conversation.
+    atEnd = CHAT.leftAtEnd = true;
     log.innerHTML = '';
     CHAT.tools.clear();
     CHAT.turnBody = null;
@@ -12916,7 +13297,7 @@ function chatApply(reply){
   for (const item of reply.items) { chatItem(item); CHAT.seq = item.seq; }
   CHAT.state = reply.state;
   chatState();
-  if (reply.items.length && (atEnd || reply.reset)) log.scrollTop = log.scrollHeight;
+  if (reply.items.length && atEnd) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
   if (reply.items.length && !$('#chatoutline').hidden) chatOutline();
 }
 function chatTurn(turn, userHtml = ''){
@@ -12929,7 +13310,7 @@ function chatItem(item){
   if (!CHAT.turnBody) chatTurn(item.turn);
   const body = CHAT.turnBody;
   if (item.kind === 'text') {
-    body.insertAdjacentHTML('beforeend', `<div class="ctext">${renderMd(item.text)}</div>`);
+    body.insertAdjacentHTML('beforeend', `<div class="ctext">${renderMd(item.text, {diagrams: true})}</div>`);
     chatLinks(body.lastElementChild);
   } else if (item.kind === 'tool') {
     body.insertAdjacentHTML('beforeend', `<details class="ctool"><summary>→ ${esc(item.name)}${item.detail ? ' ' + esc(item.detail) : ''}</summary><pre class="ctoolin">${esc(item.input)}</pre><pre class="ctoolout" hidden></pre></details>`);
@@ -12958,7 +13339,7 @@ function chatPermHtml(item){
   if (questions) {
     html += questions.map((question, index) => `<fieldset data-q="${index}"><legend>${esc(question.header || 'Question')}</legend><div>${esc(question.question)}</div>`
       + question.options.map(option => `<label><input type="${question.multiSelect ? 'checkbox' : 'radio'}" name="cq${item.seq}-${index}" value="${esc(option.label)}"> ${esc(option.label)}${option.description ? ` <span class="cdesc">${esc(option.description)}</span>` : ''}</label>`).join('')
-      + '<label>Other: <input type="text" class="cother"></label></fieldset>').join('');
+      + '<div class="cotherbox">Other:<textarea class="cother" rows="1" aria-label="Other answer"></textarea><div class="boxgrip" title="Drag to resize the box; double-click for its default height"></div></div></fieldset>').join('');
   } else {
     html += `<details open><summary>Input</summary><pre class="ctoolin">${esc(item.input)}</pre></details>`;
   }
@@ -12994,19 +13375,28 @@ function chatState(){
   const sendBlocker = state.pending?.length ? 'Answer claude first' : state.busy ? 'claude is working: wait for its turn to end, or press Interrupt' : '';
   $('#chatsend').disabled = !!(CHAT.sending || sendBlocker);
   $('#chatsend').title = sendBlocker;
+  if (CHAT.notSent && !sendBlocker) { CHAT.notSent = false; chatBoxHide(); }  // the blocker the box named is gone
   for (const card of document.querySelectorAll('#chatlog .cperm')) {
     if ((state.pending || []).includes(card.dataset.requestId)) continue;
-    card.querySelectorAll('button, input').forEach(control => { control.disabled = true; });
+    card.querySelectorAll('button, input, textarea').forEach(control => { control.disabled = true; });
     if (!card.classList.contains('done')) { card.classList.add('done'); card.querySelector('.cdecided').textContent = 'no longer waiting for an answer'; }
   }
   const cost = state.cost != null ? ` · $${Number(state.cost).toFixed(2)} since prv started it` : '';
   const background = state.background?.length ? ` · background: ${state.background.join(', ')}` : '';
   const activity = (state.pending?.length ? 'claude waits for your answer' : state.busy ? 'claude is working…' : 'ready') + background;
-  if (state.running) chatStatus(activity + (state.session ? ` · session ${state.session.slice(0, 8)}` : '') + cost);
+  const model = state.model ? ` · ${state.model}` : '';
+  if (state.running) chatStatus(activity + model + (state.session ? ` · session ${state.session.slice(0, 8)}` : '') + cost);
   else if (state.error) chatStatus('not running: ' + state.error);
   else chatStatus(state.stopped ? 'stopped; a question from the page waits until your next message here starts the review session'
                                 : 'not running; your first message starts the review session');
   $('#constat').classList.toggle('spin', !!state.busy);
+  // Above the message box: a sent message until claude takes it, then a working line until claude's turn ends.
+  // The status line at the top is easy to miss, and the log shows a message only once claude echoes it.
+  const waiting = (state.waiting || []).map(text => `<div class="m user"><div class="who">You · sent, waiting for claude</div>${esc(text)}</div>`).join('');
+  const working = CHAT.sending ? '<div class="cnote spin">sending</div>'
+    : state.busy && !state.pending?.length ? '<div class="cnote spin">claude is working</div>' : '';
+  // Writing the same markup again would restart the ● animation of .spin.
+  if (CHAT.workHtml !== waiting + working) $('#chatwork').innerHTML = CHAT.workHtml = waiting + working;
 }
 const chatSlug = text => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
 function chatLinks(root){
@@ -13022,6 +13412,9 @@ function chatLinks(root){
     const anchored = lead.tagName === 'P' && listItem.tagName === 'LI' && lead === listItem.firstElementChild ? listItem : lead;
     if (!anchored.hasAttribute('data-anchor')) anchored.setAttribute('data-anchor', chatSlug(bold.textContent));
   }
+  // A link that leaves the page opens in a new tab: following it here would lose the review page. A relative link,
+  // such as [calc.py](calc.py), leaves it too.
+  for (const link of root.querySelectorAll('a[href]:not([href^="#"])')) { link.target = '_blank'; link.rel = 'noopener noreferrer'; }
   for (const link of root.querySelectorAll('a[href^="#goto="]')) {
     const place = parseGoto(link.getAttribute('href'));
     link.removeAttribute('href');
@@ -13045,8 +13438,21 @@ function chatAnchorJump(link, target){
   if (!found) return navNote(`The chat has no point “${target}”`, null, 4000);
   chatFlash(found, 'center');
 }
+function chatScrollLogTo(point, block){
+  // Only #chatlog scrolls: scrollIntoView() would scroll the window too, and the diff would move under the sticky
+  // panel. In a narrow window the panel sits below the diff, and log.scrollIntoView() then scrolls the window to the log.
+  const log = $('#chatlog'), view = log.getBoundingClientRect(), pointRect = point.getBoundingClientRect();
+  log.scrollTop += pointRect.top - view.top - (block === 'center' ? (log.clientHeight - pointRect.height) / 2 : 0);
+  log.scrollIntoView({block: 'nearest'});
+}
 function chatFlash(point, block){
-  point.scrollIntoView({block});
+  chatScrollLogTo(point, block);
+  chatRecordLogEnd();
+  // chatRecordLogEnd() finds a point jumped to in the last screenful at the log's end; leftAtEnd false keeps claude's
+  // next block from scrolling the point away.
+  CHAT.leftAtEnd = false;
+  CHAT.jumped = point;
+  CHAT.jumpedAt = Date.now();
   point.classList.add('flash');
   setTimeout(() => point.classList.remove('flash'), 1500);
 }
@@ -13071,7 +13477,14 @@ function chatOutline(){
 }
 async function chatSend(){
   const input = $('#chatin'), text = input.value;
-  if (!text.trim() || $('#chatsend').disabled) return;
+  if (!text.trim()) return;
+  // Enter on a disabled Send says why: a permission card may sit far up the log, out of sight.
+  if ($('#chatsend').disabled) {
+    if (!CHAT.sending) { chatBox('Not sent yet', $('#chatsend').title || 'claude cannot take a message now'); CHAT.notSent = true; }
+    const card = document.querySelector('#chatlog .cperm:not(.done)');
+    if (card) { chatScrollLogTo(card, 'center'); chatRecordLogEnd(); }
+    return;
+  }
   CHAT.sending = true;
   chatState();
   chatStatus('sending…');
@@ -13080,6 +13493,11 @@ async function chatSend(){
   finally { CHAT.sending = false; chatState(); }
   if (input.value === text) clearComposer(input);
   chatBoxHide();
+  // The reader may have scrolled up or followed a link to an earlier point. The sent message and claude's reply
+  // land at the end of #chatlog, so chatSend() shows the end.
+  const log = $('#chatlog');
+  log.scrollTop = log.scrollHeight;
+  chatRecordLogEnd();
   chatPoll();
 }
 async function chatAction(action, confirmText, wasRunning){
@@ -13109,11 +13527,12 @@ $('#defpop').addEventListener('click', e => {
   if (link) { $('#defpop').hidden = true; chatPlaceJump(e, S.conPlaces[+link.dataset.conplace]); }
 });
 document.addEventListener('click', async e => {
-  // A page question's answer comes from the review session, whose links point at the chat panel's points. The
-  // page keeps its view in location.hash, so a plain jump would lose the view and find nothing.
+  // A page question's answer from the review session links to the chat panel's points; a separate claude's answer
+  // has no panel to point at. The page keeps its view in location.hash, so a plain jump would lose the view.
   const link = e.target.closest('.msgs .md a[href^="#"]:not([href^="#goto="]):not([data-symlink])');
   if (!link || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
+  if (!link.closest('.rsanswer')) return navNote('The link points at no place on this page', null, 4000);
   if (!S.meta?.chat) return navNote('The chat panel is off: start prv with --with-ai-console', null, 4000);
   const target = chatLinkTarget(link);
   if (!chatPanelOpen()) toggleConsole(true);
@@ -13122,6 +13541,27 @@ document.addEventListener('click', async e => {
   await Promise.race([CHAT.fresh, new Promise(res => setTimeout(res, 5000))]);
   chatAnchorJump(link, target);
 });
+// chatRecordLogEnd() notes whether #chatlog is at its end, after a scroll by the reader or by the page.
+// A closed log has no sizes: chatRecordLogEnd() and the ResizeObserver skip it.
+function chatRecordLogEnd(){
+  const log = $('#chatlog');
+  if (!log.getClientRects().length) return;
+  CHAT.leftAtEnd = chatLogAtEnd(log);
+  CHAT.recordedScrollTop = log.scrollTop;
+}
+// The page sets CHAT.recordedScrollTop right after its own scrolls, mostly through chatRecordLogEnd(). The browser
+// fires their scroll event at the next frame, and a reply applied in between may have grown the log: a record then
+// would mark the log off its end. So the listener skips an event whose scrollTop matches recordedScrollTop.
+$('#chatlog').addEventListener('scroll', () => { if ($('#chatlog').scrollTop !== CHAT.recordedScrollTop) chatRecordLogEnd(); });
+// A <details> the reader unfolds at the end, such as a tool call, grows the log with no scroll: a stale leftAtEnd
+// would move the reader to the end at the next change of the log's size. Captured: toggle does not bubble.
+$('#chatlog').addEventListener('toggle', chatRecordLogEnd, true);
+// The log's height changes when the panel opens, the sent-message box or the working line shows, or the message
+// box grows. scrollTop stays put then, so the ResizeObserver moves a log the reader left at its end back there.
+new ResizeObserver(() => {
+  const log = $('#chatlog');
+  if (CHAT.leftAtEnd && log.getClientRects().length) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
+}).observe($('#chatlog'));
 $('#chatlog').addEventListener('click', e => {
   if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
   const place = e.target.closest('a[data-chatplace]');
