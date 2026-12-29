@@ -3691,10 +3691,25 @@ def node_json(name, *args, deps=()):
 def page_source(names):
     """The source of the page's top-level functions and consts named in names, in that order."""
     # One-line functions first: the multi-line pattern would run on to the next function's closing brace.
-    return "".join(re.search(rf"^((?:async )?function {re.escape(name)}\([^\n]*}}\n"
-                             rf"|(?:async )?function {re.escape(name)}\(.*?\n}}\n|const {re.escape(name)} = [^\n]*\n)",
-                             prv.PAGE, re.S | re.M).group(0)
-                   for name in names)
+    def source(name):
+        text = re.search(rf"^((?:async )?function {re.escape(name)}\([^\n]*}}\n"
+                         rf"|(?:async )?function {re.escape(name)}\(.*?\n}}\n|const {re.escape(name)} = [^\n]*\n)",
+                         prv.PAGE, re.S | re.M).group(0)
+        # A comment after a one-line function's brace makes the multi-line pattern take the next function too, which
+        # then replaces the test's stub of that function.
+        assert len(re.findall(r"^(?:async )?function ", text, re.M)) <= 1, f"{name}: move the trailing comment above it"
+        return text
+    return "".join(source(name) for name in names)
+
+
+# The scroll listener of the page's #chatlog, chatScrolled() and its registration, for tests that drive it with a stub log.
+CHAT_SCROLL_LISTENER = re.search(r"^function chatScrolled\(\)\{\n.*?^\}\n\$\('#chatlog'\)\.addEventListener\('scroll', chatScrolled\);\n",
+                                 prv.PAGE, re.S | re.M).group(0)
+# The ResizeObserver of the page's #chatlog, for tests that call its callback with a stub log.
+CHAT_RESIZE_OBSERVER = re.search(r"^new ResizeObserver\(\(\) => \{\n.*?^\}\)\.observe\(\$\('#chatlog'\)\);\n", prv.PAGE, re.S | re.M).group(0)
+# The toggle listener of the page's #chatlog, for tests that fire it on a stub log.
+CHAT_TOGGLE_LISTENER = re.search(r"^\$\('#chatlog'\)\.addEventListener\('toggle', \(\) => \{\n.*?^\}, true\);\n",
+                                 prv.PAGE, re.S | re.M).group(0)
 
 
 def discussion_text(threads, conversation):
@@ -4790,6 +4805,7 @@ function $(selector){
   if (selector === '#conv .thread.new') return thread;
   return {focus(){}};
 }
+const composerPart = (th, selector) => $(selector);
 """ % json.dumps(remembered)
         script = stubs + functions + (
             "openViewComposer(); const line = composerHtml(false, false, false, true);"
@@ -4814,6 +4830,7 @@ function $(selector){
 const S = {gh: {pr: {}}}, writes = [], handlers = {};
 const ls = {get(){ return null; }, set(key, value){ writes.push([key, value]); }};
 const document = {addEventListener(type, handler){ handlers[type] = handler; }};
+const inMarkdown = () => false;
 """ + box + listener + r"""
 // A checkbox as the browser builds it from scopeBox()'s markup, then checked by the reviewer.
 const target = html => ({checked: true, classList: {contains: name => name === 'scope'},
@@ -9836,6 +9853,7 @@ const log = [];
 const esc = text => String(text), renderMd = text => text, TOKEN = 'tok', S = {threads: {}, meta: {chat: true}};
 const DOC = {'#con': {hidden: false}};
 function $(sel, root){ return root ? root.parts[sel] : DOC[sel]; }
+const composerPart = (th, selector) => th.parts[selector];
 function withScope(th, body){ return body; }
 function adoptNewThread(th, t){ log.push('adopt:' + t.console_state); }
 function rerenderThread(t){ log.push('rerender'); }
@@ -9848,7 +9866,7 @@ async function fetch(url, opts){ log.push(['fetch', url, JSON.parse(opts.body)])
 function composer(question){
   const row = {insertAdjacentHTML(where, html){ log.push(['warn', where, html]); }};
   return {classList: {contains: cls => cls === 'new'}, _anchor: {view: 'all'},
-          parts: {'textarea': {value: question}, '.ask': {disabled: false}, '.composer .row': row, '.connotready': null}};
+          parts: {'textarea': {value: question}, '.ask': {disabled: false}, '.row': row, '.connotready': null}};
 }
 """
     NAMES = ["CONSOLE_STATES", "msgHtml", "msgsHtml", "threadAnswering", "threadBusy", "chatPanelOpen",
@@ -9951,11 +9969,167 @@ function composer(question){
 
 
 @unittest.skipUnless(shutil.which("node"), "needs node")
+class RenderedMarkdownControlsTest(unittest.TestCase):
+    """Page controls ignore markup in rendered Markdown that carries their class, data attribute or id, and a thread
+    reads its own composer."""
+
+    def test_the_status_card_preview_range_diff_and_viewed_controls_ignore_markup_in_rendered_markdown(self):
+        # Markup that slips past DOMPurify, such as a bot's report in the status card, could carry data-statusrefresh,
+        # data-previewtoggle, data-rdview or data-viewed.
+        hooks = ("'[data-statusrefresh]'", "'[data-previewtoggle]'", "'[data-rdview]'", "dataset.viewed")
+        # Each top-level click or change listener of the page, on one line or ending at a `});` line.
+        listeners = [found.group(0) for found in re.finditer(
+            r"^(?:\$\('[^']+'\)|document)\.addEventListener\('(?:click|change)', e => \{(?:[^\n]*\}\);\n|\n.*?^\}\);\n)",
+            prv.PAGE, re.S | re.M) if any(hook in found.group(0) for hook in hooks)]
+        self.assertEqual(len(listeners), 4, listeners)
+        script = r"""
+const handlers = [], actions = [];
+const page = {addEventListener: (type, listener) => handlers.push(listener)};
+const $ = (selector, root) => root ? {focus(){}} : page, document = page;
+const S = {meta: {commits: [{sha: 'abc1234'}]}};
+function refreshGitHub(){ actions.push('refresh'); }
+function previewOpen(){ return false; }
+function setPreview(){ actions.push('preview'); }
+function growTextarea(){}
+function setView(view){ actions.push('view'); }
+function setViewed(){ actions.push('viewed'); }
+""" + page_source(["inMarkdown"]) + "".join(listeners) + r"""
+const box = {};
+const targets = {'[data-statusrefresh]': {}, '[data-previewtoggle]': {closest: () => box}, '[data-rdview]': {dataset: {rdview: 'abc1234'}}};
+const event = inside => ({preventDefault(){}, target: {dataset: {viewed: 'k'}, classList: {contains: () => false},
+  closest: selector => selector === '.md' ? (inside ? {} : null) : targets[selector] || null}});
+const run = inside => { actions.length = 0; handlers.forEach(handler => handler(event(inside))); return [...actions].sort(); };
+process.stdout.write(JSON.stringify({outside: run(false), inside: run(true)}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"outside": ["preview", "refresh", "view", "viewed"], "inside": []})
+
+    def test_a_thread_reads_and_sets_its_own_composer_not_matching_controls_in_an_answer(self):
+        # Markup that slips past DOMPurify could carry class="queue" or class="ask": a disabled one kept Add to batch
+        # from sending, and the redraw after an answer set the injected buttons instead of the composer's.
+        script = r"""
+const element = () => ({disabled: false, hidden: false, value: '', checked: false, html: [],
+  insertAdjacentHTML(where, html){ this.html.push(html); }, remove(){ this.removed = true; }});
+const parts = ['textarea', '.ask', '.queue', '.stop', '.model', '.edits', '.row', '.connotready'];
+const injected = Object.fromEntries(parts.map(part => [part, element()]));
+const own = Object.fromEntries(parts.map(part => [part, element()]));
+injected['.queue'].disabled = injected['.ask'].disabled = true;
+own['textarea'].value = 'Why sum?';
+const OWN = ':scope > .composer ';  // composerPart()'s prefix
+// querySelector: a first match finds the injected copy, which the answer puts before the composer.
+const th = {classList: {contains: () => false, toggle(){}}, dataset: {id: 't1'}, _anchor: {},
+  querySelector(selector){ return selector.startsWith(OWN) ? own[selector.slice(OWN.length)] : injected[selector] || injected[selector.split(' ').pop()]; }};
+const document = {getElementById: () => th}, grown = [], sent = [];
+const S = {threads: {}};
+function msgsHtml(){ return ''; }
+function growTextarea(ta){ grown.push(ta); }
+function withScope(th, body){ return body; }
+function adoptNewThread(){}
+function clearComposer(ta){ ta.value = ''; }
+function renderSide(){}
+function loadBatch(){}
+function alert(text){ sent.push('alert:' + text); }
+async function api(url, opts){ sent.push(JSON.parse(opts.body).question); return {thread: {id: 't1', queued: true}}; }
+async function fetch(url, opts){ sent.push(JSON.parse(opts.body).question);
+  return {ok: false, json: async () => ({console_not_ready: 'claude is working'})}; }
+const esc = text => String(text), TOKEN = 'tok', FOLD_SHOW = 'show', FOLD_HIDE = 'hide';
+// querySelector() without composerPart()'s prefix returns injected[...], the first match. .msgs and .fold come
+// before the answers, so their first match is the thread's own.
+injected['.msgs'] = {}; injected['.fold'] = element();
+""" + page_source(["$", "composerPart", "threadAnswering", "threadBusy", "rerenderThread", "foldThread", "queueQuestion",
+                   "askConsole"]) + r"""
+(async () => {
+  rerenderThread({id: 't1', running: true});
+  const redraw = {ownAsk: own['.ask'].disabled, ownQueue: own['.queue'].disabled, ownStopShown: !own['.stop'].hidden,
+                  injectedAsk: injected['.ask'].disabled, injectedStopHidden: injected['.stop'].hidden};
+  own['.ask'].disabled = own['.queue'].disabled = false;
+  foldThread(th, false);
+  await queueQuestion(th);
+  own['textarea'].value = 'And the lock?'; own['.ask'].disabled = false;
+  await askConsole(th, 'now');
+  process.stdout.write(JSON.stringify({redraw, grownOwn: grown[0] === own['textarea'], sent,
+    warnedIn: own['.row'].html.length ? 'composer' : injected['.row'].html.length ? 'answer' : 'nowhere'}));
+})();
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"redraw": {"ownAsk": True, "ownQueue": True, "ownStopShown": True,
+                                          "injectedAsk": True, "injectedStopHidden": False},
+                               "grownOwn": True, "sent": ["Why sum?", "And the lock?"], "warnedIn": "composer"})
+
+    def test_an_id_lookup_finds_the_pages_own_control_before_markup_that_carries_its_id(self):
+        # #chatlog comes before the chat box: a first-match lookup of #chatin found a box in a reply's markup, and
+        # Enter sent that box's text to the review session.
+        script = """
+// The parent of a reply's markup sits in .md; the parent of a page element does not.
+const markdownChild = {parentElement: {closest: selector => selector === '.md' ? {} : null}};
+const pageChild = {parentElement: {closest: () => null}};
+const own = {...pageChild, id: 'chatin', isConnected: true, name: 'own'}, injected = {...markdownChild, name: 'injected'};
+const replacement = {...pageChild, name: 'replacement'}, thread = {...pageChild, name: 'thread'};
+// The page's markup at load holds the chat box; later, the first match for #chatin is a reply's box.
+const matches = {'[id]': [own], '#chatin': [injected, replacement], '#t-1': [thread]};
+const document = {querySelectorAll: selector => matches[selector] || [], querySelector: selector => (matches[selector] || [])[0] || null};
+""" + page_source(["PAGE_IDS", "$"]) + """
+const found = $('#chatin').name, other = $('#t-1').name, missing = $('#none');
+own.isConnected = false;  // the page replaced its own element
+process.stdout.write(JSON.stringify({found, other, missing, replaced: $('#chatin').name}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"found": "own", "other": "thread", "missing": None, "replaced": "replacement"})
+
+    def test_an_id_lookup_of_a_card_the_page_adds_later_skips_markup_that_carries_its_id(self):
+        # The status card's bot reports come before #main: a first-match lookup of #commitcard found an element in a
+        # report's markup, and Commit read that element's Amend box and message.
+        script = """
+const own = {name: 'own', parentElement: {closest: () => null}};
+const injected = {name: 'injected', parentElement: {closest: selector => selector === '.md' ? {} : null}};
+const matches = {'[id]': [], '#commitcard': [injected, own]};
+const document = {querySelectorAll: selector => matches[selector] || [], querySelector: selector => (matches[selector] || [])[0] || null};
+""" + page_source(["PAGE_IDS", "$"]) + """
+process.stdout.write(JSON.stringify($('#commitcard').name));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, "own")
+
+    def test_the_scope_and_model_choices_ignore_a_change_in_rendered_markdown(self):
+        # A checkbox or select in markup that slipped past DOMPurify set the remembered scope or model.
+        scope = re.search(r"^document\.addEventListener\('change', e => \{ if \(e\.target\.classList\.contains\('scope'\).*\n", prv.PAGE, re.M).group(0)
+        model = re.search(r"^\$\('#main'\)\.addEventListener\('change', e => \{ if \(e\.target\.classList\.contains\('model'\).*\n", prv.PAGE, re.M).group(0)
+        script = """
+const writes = [], handlers = [];
+const ls = {set(key, value){ writes.push(key); }};
+const document = {addEventListener(type, handler){ handlers.push(handler); }}, $ = () => document;
+const inMarkdown = e => e.inMarkdown;
+""" + scope + model + """
+const event = (fromMarkdown, name) => ({inMarkdown: fromMarkdown, target: {checked: true, value: 'opus', dataset: {}, classList: {contains: wanted => wanted === name}}});
+handlers[0](event(true, 'scope')); handlers[1](event(true, 'model'));
+const writesFromMarkdown = writes.length;
+handlers[0](event(false, 'scope')); handlers[1](event(false, 'model'));
+process.stdout.write(JSON.stringify({writesFromMarkdown, fromThePage: writes}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"writesFromMarkdown": 0, "fromThePage": ["prv:askscope", "prv:model"]})
+
+    def test_a_click_on_a_label_in_rendered_markdown_does_not_click_its_control(self):
+        # <label for=pull> in markup that slipped past DOMPurify clicked #pull, which sits outside .md.
+        listener = re.search(r"^document\.addEventListener\('click', e => \{ if \(e\.target\.closest\?\.\('\.md label'\)\).*\n", prv.PAGE, re.M).group(0)
+        script = """
+let handler;
+const document = {addEventListener: (type, listener, capture) => { handler = listener; }};
+""" + listener + """
+const click = inMarkdown => { const event = {prevented: false, preventDefault(){ this.prevented = true; },
+  target: {closest: selector => selector === '.md label' && inMarkdown ? {} : null}}; handler(event); return event.prevented; };
+process.stdout.write(JSON.stringify({inMarkdown: click(true), elsewhere: click(false)}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"inMarkdown": True, "elsewhere": False})
+
+
+@unittest.skipUnless(shutil.which("node"), "needs node")
 class ChatPanelPageTest(unittest.TestCase):
     """The chat panel's anchors, back-links and place links, with the page's functions in node on a small DOM."""
 
     def run_js(self, body):
-        names = ("chatSlug", "chatLinks", "chatAnchorJump", "chatScrollLogTo", "chatFlash", "parseGoto", "navLabel", "esc", "chatPermHtml")
+        names = ("chatSlug", "chatLinks", "chatAnchorJump", "chatRepliesEnd", "chatScrollLogTo", "chatFlash", "parseGoto", "navLabel", "esc", "chatPermHtml")
         functions = ""
         for name in names:
             found = re.search(rf"^const {name} = [^\n]*\n|^(?:async )?function {name}\(.*?\n}}\n", prv.PAGE, re.S | re.M)
@@ -9986,6 +10160,11 @@ class Node_ { constructor(tag, text){ this.tagName = tag; this.children = []; th
   // chatScrollLogTo() measures the point it scrolls #chatlog to (ROOT here): SCROLLED lists those points.
   getBoundingClientRect(){ if (this !== ROOT) SCROLLED.push(this); return {top: 0, height: 0}; }
   scrollIntoView(){}
+  closest(selector){
+    if (selector !== 'details:not([open])') throw new Error('closest ' + selector);
+    for (let element = this; element; element = element.parentElement) if (element.tagName === 'DETAILS' && !element.open) return element;
+    return null;
+  }
 }
 const node = (tag, ...children) => new Node_(tag).append(...children.map(child => typeof child === 'string' ? new Node_(null, child) : child));
 const SCROLLED = [], NOTES = [], CHAT = {};
@@ -9995,6 +10174,8 @@ function $(selector){ return ROOT; }
 function navNote(text){ NOTES.push(text); }
 function setTimeout(){}
 function chatRecordLogEnd(){}
+const innerHeight = 800;
+function chatSetEndSpace(){}
 """ + functions + "(() => { const out = (() => {" + body + "})(); process.stdout.write(JSON.stringify(out)); })();"
         return json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
 
@@ -10041,6 +10222,18 @@ function chatRecordLogEnd(){}
           return SCROLLED.pop() === second;""")
         self.assertTrue(out)
 
+    def test_a_link_to_a_point_in_nested_folded_details_unfolds_each_block_around_it(self):
+        # A reply's <details> folded the point: the jump scrolled to the folded block and the flashed point stayed hidden.
+        out = self.run_js("""
+          const point = node('P', 'Problem 4'); point.setAttribute('data-anchor', 'problem-4');
+          const inner = node('DETAILS', node('SUMMARY', 'Inner'), point), outer = node('DETAILS', node('SUMMARY', 'More'), inner);
+          const openDetails = node('DETAILS', node('SUMMARY', 'Shown'), outer); openDetails.open = true;
+          const link = node('A', 'problem 4');
+          ROOT = node('DIV', openDetails, node('P', link));
+          chatAnchorJump(link, 'problem-4');
+          return [SCROLLED.pop() === point, !!inner.open, !!outer.open];""")
+        self.assertEqual(out, [True, True, True])
+
     def test_a_permission_card_offers_allow_only_for_an_input_it_shows_whole(self):
         out = self.run_js("""
           const card = cut => chatPermHtml({request_id: 'r1', seq: 1, tool: 'Bash', detail: 'rm', input: '{}', input_cut: cut});
@@ -10060,13 +10253,13 @@ function chatRecordLogEnd(){}
 const control = tag => ({tag, disabled: false});
 const card = {dataset: {requestId: 'r1'}, classList: {contains: () => false, add(){}}, controls: [control('BUTTON'), control('INPUT'), control('TEXTAREA')],
   querySelectorAll(selector){ const tags = selector.split(',').map(part => part.trim().toUpperCase()); return this.controls.filter(one => tags.includes(one.tag)); },
-  querySelector: () => ({textContent: ''})};
+  querySelector: () => ({textContent: ''}), closest: () => null};
 const document = {querySelectorAll: selector => selector === '#chatlog .cperm' ? [card] : []};
 const element = () => ({disabled: false, title: '', classList: {toggle(){}}});
 const elements = {}, $ = selector => (elements[selector] ||= element());
 const CHAT = {state: {running: true, pending: []}};
 function chatStatus(){}
-""" + page_source(["chatState"]) + """
+""" + page_source(["chatCards", "chatState"]) + """
 chatState();
 process.stdout.write(JSON.stringify(card.controls.map(one => [one.tag, one.disabled])));
 """
@@ -10082,7 +10275,7 @@ const elements = {}, $ = selector => (elements[selector] ||= element());
 const esc = text => String(text).replace(/</g, '&lt;');
 const CHAT = {state: null}, statuses = [];
 function chatStatus(text){ statuses.push(text); }
-""" + page_source(["chatState"]) + """
+""" + page_source(["chatCards", "chatState"]) + """
 const shown = [];
 for (const [sending, state] of [[true, {running: true}],
     [false, {running: true, busy: true, waiting: ['why <b>?'], model: 'claude-opus-5-5', session: 'abcdef1234'}],
@@ -10109,35 +10302,60 @@ process.stdout.write(JSON.stringify({shown, status: statuses[1]}));
         # chatSend() records its scroll to the card. With no card, the "Not sent yet" box shrinks #chatlog and nothing
         # scrolled the log: a record then would stop the log from following claude.
         # card.scrollIntoView() also scrolled the window, and the diff moved under the sticky panel.
+        # A card at the log's end got the blank space of a jump, and the log stopped following claude.
         script = """
 let cardShown = true, records = 0, windowScrolled = false;
-const card = {getBoundingClientRect: () => ({top: 900, height: 20}), scrollIntoView(){ windowScrolled = true; }};
-const document = {querySelector: selector => selector === '#chatlog .cperm:not(.done)' && cardShown ? card : null};
-const log = {scrollTop: 0, clientHeight: 400, getBoundingClientRect: () => ({top: 100}), scrollIntoView(){}};
+const card = {getBoundingClientRect: () => ({top: 900, height: 20}), scrollIntoView(){ windowScrolled = true; }, closest: () => null};
+const document = {querySelectorAll: selector => selector === '#chatlog .cperm:not(.done)' && cardShown ? [card] : []};
+const log = {scrollTop: 0, scrollHeight: 1100, clientHeight: 400, getBoundingClientRect: () => ({top: 100}), scrollIntoView(){}};
 const elements = {'#chatin': {value: 'go on'}, '#chatsend': {disabled: true, title: 'Answer claude first'}, '#chatlog': log};
 const $ = selector => elements[selector];
-const CHAT = {sending: false}, boxes = [];
+const CHAT = {sending: false, endSpace: 0}, boxes = [], spaces = [];
 function chatBox(heading, message){ boxes.push([heading, message]); }
 function chatRecordLogEnd(){ records++; }
+const innerHeight = 800;
+function chatSetEndSpace(px){ spaces.push(px); }
 async function api(){ throw new Error('sent'); }
-""" + page_source(["chatScrollLogTo", "chatSend"]) + """
+""" + page_source(["chatRepliesEnd", "chatScrollLogTo", "chatCards", "chatSend"]) + """
 (async () => {
   await chatSend();
   const withCard = records;
   cardShown = false;
   await chatSend();
   process.stdout.write(JSON.stringify({boxes, logScrollTop: log.scrollTop, windowScrolled, text: elements['#chatin'].value,
-                                       records: {withCard, withoutCard: records - withCard}}));
+                                       records: {withCard, withoutCard: records - withCard}, spaces}));
 })();
 """
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         # The card's middle at the log's middle: 900 - 100 - (400 - 20) / 2.
         self.assertEqual(out, {"boxes": [["Not sent yet", "Answer claude first"]] * 2, "logScrollTop": 610,
-                               "windowScrolled": False, "text": "go on", "records": {"withCard": 1, "withoutCard": 0}})
+                               "windowScrolled": False, "text": "go on", "records": {"withCard": 1, "withoutCard": 0},
+                               "spaces": [0]})
 
-    def test_a_reset_shows_the_new_list_from_its_end_after_the_reader_scrolled_up(self):
-        # Emptying a log at scrollTop 0 fires no scroll event, and a closed log records nothing: the new
-        # conversation's replies did not follow, also after the panel opened.
+    def test_a_not_sent_scroll_to_a_card_at_the_end_drops_the_blank_space_an_earlier_jump_left(self):
+        # The space of an earlier jump stayed under the card: the card reached the log's middle with the log off its
+        # end, and claude's replies after the answer did not follow.
+        script = """
+const log = {repliesHeight: 3000, space: 300, clientHeight: 500, top: 2500,
+  style: {setProperty(name, value){ log.space = parseInt(value); }},  // the ::after block
+  get scrollHeight(){ return this.repliesHeight + this.space; }, getBoundingClientRect: () => ({top: 100}), scrollIntoView(){},
+  get scrollTop(){ return this.top; }, set scrollTop(value){ this.top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); }};
+const card = {getBoundingClientRect: () => ({top: 2900 - log.scrollTop + 100, height: 60}), closest: () => null};  // the last block in the log
+const document = {querySelectorAll: () => [card]};
+const elements = {'#chatin': {value: 'go on'}, '#chatsend': {disabled: true, title: 'Answer claude first'}, '#chatlog': log};
+const $ = selector => elements[selector];
+const CHAT = {sending: false, endSpace: 300}, innerHeight = 800;
+function chatBox(){}
+function chatRecordLogEnd(){ CHAT.leftAtEnd = chatLogAtEnd(log); }
+""" + page_source(["chatLogAtEnd", "chatSetEndSpace", "chatRepliesEnd", "chatScrollLogTo", "chatCards", "chatSend"]) + """
+chatSend().then(() => process.stdout.write(JSON.stringify({space: CHAT.endSpace, following: CHAT.leftAtEnd})));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"space": 0, "following": True})
+
+    def test_a_reset_shows_the_log_from_its_end_after_a_scroll_up_and_in_a_closed_panel(self):
+        # Emptying a log at scrollTop 0 fires no scroll event, and a closed log records nothing: the replies after
+        # a reset did not follow, also after the panel opened.
         script = """
 const log = {height: 0, top: 0, clientHeight: 500, shown: true,
   get scrollHeight(){ return Math.max(this.height, this.clientHeight); },
@@ -10148,51 +10366,506 @@ const outline = {hidden: true}, $ = selector => selector === '#chatlog' ? log : 
 const CHAT = {gen: 'g1', seq: 3, leftAtEnd: false, tools: new Map()};
 function chatItem(){ log.height += 3000; }
 function chatState(){}
-function chatLogAtEnd(){ return log.scrollHeight - log.scrollTop - log.clientHeight < 60; }
+function chatLogAtEnd(){ return log.scrollHeight - log.scrollTop - log.clientHeight < 2; }
 function chatRecordLogEnd(){ if (log.getClientRects().length) CHAT.leftAtEnd = chatLogAtEnd(); }
-""" + page_source(["chatApply"]) + """
-const reply = {kind: 'text', turn: 1, seq: 1};
+function chatSetEndSpace(){}
+function chatUpdateEndButton(){}
+function chatScrolled(){}
+""" + page_source(["chatShowEnd", "chatFollowEnd", "chatRepliesEnd", "chatApply"]) + """
+const item = {kind: 'text', turn: 1, seq: 1};
 log.height = 6000;  // the reader scrolled to the top of the old conversation
 chatApply({gen: 'g2', reset: true, items: [], state: {}});
-chatApply({gen: 'g2', items: [reply], state: {}});
-const openDistance = log.scrollHeight - log.scrollTop - log.clientHeight;
+chatApply({gen: 'g2', items: [item], state: {}});
+const distanceFromEndWhileOpen = log.scrollHeight - log.scrollTop - log.clientHeight;
 CHAT.leftAtEnd = false; log.shown = false;  // a reset that reaches a closed panel
-chatApply({gen: 'g3', reset: true, items: [reply], state: {}});
-process.stdout.write(JSON.stringify({openDistance, closedLeftAtEnd: CHAT.leftAtEnd}));
+chatApply({gen: 'g3', reset: true, items: [item], state: {}});
+process.stdout.write(JSON.stringify({distanceFromEndWhileOpen, closedLeftAtEnd: CHAT.leftAtEnd}));
 """
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         # toggleConsole() scrolls a log with leftAtEnd to its end when the panel opens.
-        self.assertEqual(out, {"openDistance": 0, "closedLeftAtEnd": True})
+        self.assertEqual(out, {"distanceFromEndWhileOpen": 0, "closedLeftAtEnd": True})
 
-    def test_a_diagram_drawn_above_a_jumped_point_in_the_last_screenful_keeps_the_log_from_following(self):
-        # setMermaidBoxHtml() recorded the log's end after keeping the jumped point in place: the log was still at its
-        # end, so claude's next block scrolled the point away.
+    def test_a_jump_near_the_end_puts_blank_space_under_the_replies_and_keeps_the_log_off_its_end(self):
+        # A point in the last screenful could not reach its place: the log sat at its end and claude's next block
+        # scrolled the point away. The Outline closing or the "claude is working" line hiding also brought the log back
+        # to its end.
         script = """
-// Positions inside #chatlog: the box, then the point a link jumps to, then a short tail.
+const innerHeight = 800;
+const log = {scrollHeight: 3000, clientHeight: 500, top: 0,
+  style: {setProperty(name, value){ this.cssEndspace = value; log.scrollHeight = 3000 + parseInt(value); }},  // the ::after block
+  getBoundingClientRect: () => ({top: 100}), scrollIntoView(){},
+  get scrollTop(){ return this.top; }, set scrollTop(value){ this.top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); }};
+const $ = () => log, CHAT = {endSpace: 0};
+const point = top => ({getBoundingClientRect: () => ({top: top - log.scrollTop + 100, height: 20})});
+""" + page_source(["chatLogAtEnd", "chatSetEndSpace", "chatRepliesEnd", "chatScrollLogTo"]) + """
+log.scrollTop = 2500;
+chatScrollLogTo(point(1000), 'start', true);
+const far = {space: CHAT.endSpace, top: log.scrollTop};
+chatScrollLogTo(point(2900), 'start', true);
+const near = {space: CHAT.endSpace, cssEndspace: log.style.cssEndspace, top: log.scrollTop, atEnd: chatLogAtEnd(log)};
+log.clientHeight += 350;  // the Outline closes
+process.stdout.write(JSON.stringify({far, near, atEndAfterOutline: chatLogAtEnd(log)}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"far": {"space": 0, "top": 1000},
+                               "near": {"space": 800, "cssEndspace": "800px", "top": 2900, "atEnd": False},
+                               "atEndAfterOutline": False})
+
+    def test_a_scroll_down_into_the_blank_space_stops_at_the_replies_end_and_the_log_follows_again(self):
+        # The space was cut to the part in view after the scroll: a scrollbar drag or End to the bottom, or a wheel
+        # notch from a point whose reply ended in view, left a log of nothing but blank space.
+        script = """
+let handler;
+// The replies end at 3000 px under a jump's 800 px of blank space. scrollTop reads back clamped, as in a browser.
+const log = {scrollHeight: 3800, clientHeight: 500, top: 0, getClientRects: () => [{}],
+  style: {setProperty(name, value){ log.scrollHeight = 3000 + parseInt(value); }},
+  addEventListener: (type, listener) => { handler = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {};
+function chatJumpedTop(){ return null; }  // no jumped point: every scroll is the reader's
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank", "chatShowEnd", "chatFollowEnd"]) + CHAT_SCROLL_LISTENER + """
+const start = top => { chatSetEndSpace(800); Object.assign(CHAT, {leftAtEnd: false, recordedScrollTop: top, newBelow: true}); log.top = top; };
+const scroll = top => { log.top = top; handler(); return {space: CHAT.endSpace, following: CHAT.leftAtEnd, top: log.scrollTop}; };
+start(2300);  // the replies end 200 px below the view
+const up = scroll(2200), downShort = scroll(2400), downPastTheEnd = scroll(2600);
+const button = {...elements['#chatend']};  // #chatend right after the scroll that reached the replies' end
+start(2600);  // the replies end 100 px above the view's bottom
+const notchFromEndInView = scroll(2700);
+start(1000);
+const dragToBottom = scroll(3300);
+process.stdout.write(JSON.stringify({up, downShort, downPastTheEnd, button, notchFromEndInView, dragToBottom}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # notchFromEndInView keeps the blank space in view before the notch: 2600 + 500 - 3000.
+        self.assertEqual(out, {"up": {"space": 800, "following": False, "top": 2200},
+                               "downShort": {"space": 800, "following": False, "top": 2400},
+                               "downPastTheEnd": {"space": 0, "following": True, "top": 2500},
+                               "button": {"hidden": True, "textContent": "To the end"},
+                               "notchFromEndInView": {"space": 100, "following": True, "top": 2600},
+                               "dragToBottom": {"space": 0, "following": True, "top": 2500}})
+
+    def test_a_scroll_that_keeps_the_jumped_point_in_place_is_scroll_anchoring_and_keeps_the_log_off_its_end(self):
+        # With the replies' end in view after a jump, scroll anchoring for content grown above the view counted as a
+        # scroll down by the reader: the blank space went and the log followed claude.
+        script = """
+let handler, jumpedTop = 0;
+const log = {scrollHeight: 3800, clientHeight: 500, top: 0, getClientRects: () => [{}],
+  style: {setProperty(name, value){ log.scrollHeight = log.repliesHeight + parseInt(value); }}, repliesHeight: 3000,
+  addEventListener: (type, listener) => { handler = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {};
+function chatJumpedTop(){ return jumpedTop; }
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank", "chatShowEnd", "chatFollowEnd"]) + CHAT_SCROLL_LISTENER + """
+chatSetEndSpace(800); log.top = 2600; chatRecordLogEnd();  // the jumped point at the top, the replies' end in view
+log.repliesHeight += 300; chatSetEndSpace(800); log.top = 2900; handler();  // a tool's output grew above the view
+const anchored = {space: CHAT.endSpace, following: CHAT.leftAtEnd};
+jumpedTop = -100; log.top = 3000; handler();  // the reader scrolls down
+process.stdout.write(JSON.stringify({anchored, reader: {space: CHAT.endSpace, following: CHAT.leftAtEnd}}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # The reader's scroll keeps the blank space in view before it: 2900 + 500 - 3300.
+        self.assertEqual(out, {"anchored": {"space": 800, "following": False}, "reader": {"space": 100, "following": True}})
+
+    def test_new_replies_below_shows_only_for_replies_that_grow_the_log_below_the_view(self):
+        # A tool's output for a call higher up, a decided card or a turn's end also set "New replies below", and so did
+        # a reply that landed in view above a jump's blank space.
+        script = """
+const button = {hidden: true, textContent: ''};
+const log = {scrollHeight: 3000, scrollTop: 1000, clientHeight: 500, rects: [{}], getClientRects(){ return this.rects; }};
+const elements = {'#chatlog': log, '#chatend': button, '#chatoutline': {hidden: true}}, $ = selector => elements[selector];
+const CHAT = {gen: 'g1', seq: 0, leftAtEnd: false, newBelow: false, endSpace: 0};
+let grow = () => {};
+function chatItem(){ grow(); }
+function chatState(){}
+function chatShowEnd(){}
+function chatRecordLogEnd(){}
+function chatScrolled(){}
+""" + page_source(["chatUpdateEndButton", "chatRepliesEnd", "chatApply"]) + """
+const apply = growth => { grow = growth; CHAT.newBelow = false; chatApply({gen: 'g1', items: [{seq: 1}], state: {}}); return CHAT.newBelow; };
+const above = apply(() => { log.scrollHeight += 200; log.scrollTop += 200; });  // scroll anchoring keeps the view
+const nothing = apply(() => {});
+const below = apply(() => { log.scrollHeight += 200; });
+// After a jump near the end, the replies end 100 px above the view's bottom, over 800 px of blank space.
+Object.assign(CHAT, {endSpace: 800}); Object.assign(log, {scrollHeight: 3800, scrollTop: 2600});
+const inView = apply(() => { log.scrollHeight += 50; }), pastView = apply(() => { log.scrollHeight += 100; });
+log.rects = [];
+const closed = apply(() => {});
+process.stdout.write(JSON.stringify({above, nothing, below, inView, pastView, closed, button}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"above": False, "nothing": False, "below": True, "inView": False, "pastView": True, "closed": True,
+                               "button": {"hidden": False, "textContent": "New replies below"}})
+
+    def test_a_reply_that_grows_a_block_above_the_jumped_point_in_view_keeps_scroll_anchoring_from_counting_as_a_scroll_down(self):
+        # A tool's output in an open block in view moved the jumped point down with no scroll. Scroll anchoring for a
+        # block above the view then left the point lower than the record from the jump, so the scroll listener took the
+        # anchoring for a scroll down by the reader: the blank space went and claude's next block scrolled the point away.
+        script = """
+let handler;
+// The point a link jumped to sits pointTop px into the replies; the view's top is 100 px down the page.
+const layout = {repliesHeight: 3000, pointTop: 2900};
+const log = {clientHeight: 500, top: 0, getClientRects: () => [{}], getBoundingClientRect: () => ({top: 100}), contains: () => true,
+  get scrollHeight(){ return layout.repliesHeight + CHAT.endSpace; }, style: {setProperty(){}},
+  addEventListener: (type, listener) => { handler = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const point = {isConnected: true, getClientRects: () => [{}], getBoundingClientRect: () => ({top: layout.pointTop - log.scrollTop + 100})};
+const elements = {'#chatlog': log, '#chatend': {}, '#chatoutline': {hidden: true}}, $ = selector => elements[selector];
+const CHAT = {gen: 'g1', seq: 1, endSpace: 0, leftAtEnd: false, newBelow: false, tools: new Map()};
+function chatItem(){ layout.pointTop += 150; layout.repliesHeight += 150; }  // a tool's output, in view above the point
+function chatState(){}
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatJumpedTop", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank",
+                   "chatShowEnd", "chatFollowEnd", "chatApply"]) + CHAT_SCROLL_LISTENER + """
+chatSetEndSpace(800); log.top = 2900; CHAT.jumped = point; chatRecordLogEnd();  // the jump: the point at the top
+chatApply({gen: 'g1', items: [{kind: 'tool_result', seq: 2}], state: {}});
+// Scroll anchoring: a block above the view grows by 300 px and scrollTop follows, so the point keeps its place.
+layout.pointTop += 300; layout.repliesHeight += 300; log.top += 300; handler();
+process.stdout.write(JSON.stringify({space: CHAT.endSpace, following: CHAT.leftAtEnd,
+                                     pointInView: point.getBoundingClientRect().top - log.getBoundingClientRect().top}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"space": 800, "following": False, "pointInView": 150})
+
+    def test_a_diagram_drawn_in_view_above_the_jumped_point_keeps_scroll_anchoring_from_counting_as_a_scroll_down(self):
+        # A box in view above the point, drawn 10 s after the jump, grew downward with no record. Scroll anchoring for a
+        # block above the view then counted as a scroll down by the reader: the blank space went and the log followed.
+        script = """
+let handler, now = 0;
+// The box sits boxTop px into the replies and the point, last in them, 50 px below it. The view's top is 100 px down the page.
+const layout = {repliesHeight: 2800, boxTop: 2700, boxHeight: 20};
+const pointTop = () => layout.boxTop + layout.boxHeight + 50;
+const log = {clientHeight: 500, top: 0, getClientRects: () => [{}], getBoundingClientRect: () => ({top: 100, bottom: 600}), contains: () => true,
+  get scrollHeight(){ return layout.repliesHeight + CHAT.endSpace; }, style: {setProperty(){}},
+  addEventListener: (type, listener) => { handler = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const rect = (top, height) => ({top: top - log.scrollTop + 100, bottom: top + height - log.scrollTop + 100});
+const point = {isConnected: true, getClientRects: () => [{}], getBoundingClientRect: () => rect(pointTop(), 30)};
+const box = {closest: () => log, nextElementSibling: point, getBoundingClientRect: () => rect(layout.boxTop, layout.boxHeight),
+  compareDocumentPosition: () => Node.DOCUMENT_POSITION_FOLLOWING,
+  set innerHTML(markup){ layout.repliesHeight += 300; layout.boxHeight += 300; }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const Node = {DOCUMENT_POSITION_FOLLOWING: 4}, Date = {now: () => now}, CHAT = {endSpace: 0, leftAtEnd: false};
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatJumpedTop", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank",
+                   "chatShowEnd", "chatFollowEnd", "setMermaidBoxHtml"]) + CHAT_SCROLL_LISTENER + """
+chatSetEndSpace(800); log.top = 2650; Object.assign(CHAT, {jumped: point, jumpedAt: now}); chatRecordLogEnd();  // the jump
+now = 11000; setMermaidBoxHtml(box, '<img alt="diagram">');  // the box is in view, so it grows downward
+// Scroll anchoring: a block above the view grows by 200 px and scrollTop follows, so the point keeps its place.
+layout.boxTop += 200; layout.repliesHeight += 200; log.top += 200; handler();
+process.stdout.write(JSON.stringify({space: CHAT.endSpace, following: CHAT.leftAtEnd}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"space": 800, "following": False})
+
+    def test_a_narrower_log_keeps_later_scroll_anchoring_from_counting_as_a_scroll_down(self):
+        # A narrower panel reflowed the text in view and moved the jumped point down with no scroll. Scroll anchoring for
+        # a block above the view then counted as a scroll down by the reader: the blank space went and the log followed.
+        script = """
+let handler, callback;
+class ResizeObserver { constructor(observed){ callback = observed; } observe(){} }
+const layout = {repliesHeight: 3000, pointTop: 2900};
+const log = {clientHeight: 500, top: 0, getClientRects: () => [{}], getBoundingClientRect: () => ({top: 100}), contains: () => true,
+  get scrollHeight(){ return layout.repliesHeight + CHAT.endSpace; }, style: {setProperty(){}},
+  addEventListener: (type, listener) => { handler = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const point = {isConnected: true, getClientRects: () => [{}], getBoundingClientRect: () => ({top: layout.pointTop - log.scrollTop + 100})};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {endSpace: 0, leftAtEnd: false};
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatJumpedTop", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank",
+                   "chatShowEnd", "chatFollowEnd"]) + CHAT_SCROLL_LISTENER + CHAT_RESIZE_OBSERVER + """
+chatSetEndSpace(800); log.top = 2800; CHAT.jumped = point; chatRecordLogEnd();  // the jump: the point 100 px into the view
+layout.pointTop += 170; layout.repliesHeight += 170; callback();  // the text in view reflows taller
+// Scroll anchoring: a block above the view grows by 300 px and scrollTop follows, so the point keeps its place.
+layout.pointTop += 300; layout.repliesHeight += 300; log.top += 300; handler();
+process.stdout.write(JSON.stringify({space: CHAT.endSpace, following: CHAT.leftAtEnd}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"space": 800, "following": False})
+
+    def test_a_wider_log_that_leaves_only_blank_space_in_view_sends_the_log_to_its_end(self):
+        # A wider panel reflowed the replies shorter under a jump's blank space. The space kept scrollTop in range, so
+        # no scroll event came, and the log showed nothing but blank space until the reader scrolled.
+        script = """
+let callback;
+class ResizeObserver { constructor(observed){ callback = observed; } observe(){} }
+const log = {clientHeight: 500, top: 0, repliesHeight: 3000, getClientRects: () => [{}],
+  get scrollHeight(){ return this.repliesHeight + CHAT.endSpace; }, style: {setProperty(){}},
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {endSpace: 0, leftAtEnd: false};
+function chatJumpedTop(){ return null; }
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank", "chatShowEnd", "chatFollowEnd"]) + CHAT_RESIZE_OBSERVER + """
+chatSetEndSpace(800); log.top = 2600; chatRecordLogEnd();  // a jump: the replies' end in view, 400 px above its bottom
+callback();
+const unchanged = {space: CHAT.endSpace, top: log.scrollTop, following: CHAT.leftAtEnd};
+log.repliesHeight = 2500; callback();  // the log got wider: scrollTop 2600 stays in range, past the replies' end at 2500
+process.stdout.write(JSON.stringify({unchanged, wider: {space: CHAT.endSpace, top: log.scrollTop, following: CHAT.leftAtEnd}}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # wider: the end of the shorter replies, 2500 - 500.
+        self.assertEqual(out, {"unchanged": {"space": 800, "top": 2600, "following": False},
+                               "wider": {"space": 0, "top": 2000, "following": True}})
+
+    def test_a_scroll_down_past_a_short_reply_end_keeps_the_view_and_the_log_follows(self):
+        # One wheel step past the 95 px of replies under a jumped point showed only blank space, and the log went to its
+        # end: the content moved back by most of a view while the reader scrolled down.
+        script = """
+let handler;
+const log = {clientHeight: 500, top: 0, repliesHeight: 3000, getClientRects: () => [{}],
+  get scrollHeight(){ return this.repliesHeight + CHAT.endSpace; },
+  style: {setProperty(){}}, addEventListener: (type, listener) => { handler = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {endSpace: 0};
+function chatJumpedTop(){ return null; }
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank", "chatShowEnd"]) + CHAT_SCROLL_LISTENER + """
+chatSetEndSpace(800); log.top = 2905; chatRecordLogEnd();  // a jump: 95 px of replies under the point
+log.top = 3005; handler();  // one wheel step of 100 px
+process.stdout.write(JSON.stringify({space: CHAT.endSpace, top: log.scrollTop, following: CHAT.leftAtEnd}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # The blank space in view before the step stays: 2905 + 500 - 3000 = 405.
+        self.assertEqual(out, {"space": 405, "top": 2905, "following": True})
+
+    def test_a_following_log_uses_up_the_blank_space_left_under_the_replies_before_it_scrolls(self):
+        # A short reply or a taller message box dropped all the space a scroll down had left, and the view moved back by
+        # that space.
+        script = """
+const log = {clientHeight: 500, top: 0, repliesHeight: 3000, getClientRects: () => [{}], style: {setProperty(){}},
+  get scrollHeight(){ return this.repliesHeight + CHAT.endSpace; },
+  get scrollTop(){ return this.top; }, set scrollTop(value){ this.top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {endSpace: 0};
+function chatJumpedTop(){ return null; }
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatFollowEnd"]) + """
+chatSetEndSpace(400); log.top = 2900;  // the log follows, 400 px of blank space under the replies
+log.repliesHeight += 100; chatFollowEnd();  // a short reply
+const shortReply = {space: CHAT.endSpace, top: log.scrollTop};
+log.clientHeight -= 100; chatFollowEnd();  // the message box grows
+const shorterView = {space: CHAT.endSpace, top: log.scrollTop};
+log.repliesHeight += 700; chatFollowEnd();  // a long reply
+process.stdout.write(JSON.stringify({shortReply, shorterView, longReply: {space: CHAT.endSpace, top: log.scrollTop, following: CHAT.leftAtEnd}}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"shortReply": {"space": 300, "top": 2900}, "shorterView": {"space": 200, "top": 2900},
+                               "longReply": {"space": 0, "top": 3400, "following": True}})
+
+    def test_a_following_log_at_a_fractional_end_neither_grows_nor_strands_the_blank_space(self):
+        # Firefox put scrollTop 0.4 px past scrollHeight - clientHeight. Each chatFollowEnd() with no growth added 0.4 px
+        # of space, and each reply left 0.4 px unused: the space never reached 0, and To the end stayed shown.
+        script = """
+const log = {clientHeight: 500, top: 0, repliesHeight: 3000, getClientRects: () => [{}], style: {setProperty(){}},
+  get scrollHeight(){ return this.repliesHeight + CHAT.endSpace; },
+  get scrollTop(){ return this.top; }, set scrollTop(value){ this.top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight + 0.4)); }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {endSpace: 0};
+function chatJumpedTop(){ return null; }
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatFollowEnd"]) + """
+chatSetEndSpace(400); log.scrollTop = 1e9;  // the log follows at its end, 400 px of blank space under the replies
+for (let i = 0; i < 40; i++) chatFollowEnd();  // ResizeObserver callbacks with no growth
+const idle = CHAT.endSpace;
+log.repliesHeight += 100; chatFollowEnd();  // a short reply
+const shortReply = CHAT.endSpace;
+log.repliesHeight += 300; chatFollowEnd();  // a reply that fills the rest
+process.stdout.write(JSON.stringify({idle, shortReply, filled: CHAT.endSpace, button: elements['#chatend'].hidden}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"idle": 400, "shortReply": 300, "filled": 0, "button": True})
+
+    def test_a_fold_that_leaves_only_blank_space_in_view_sends_the_log_to_its_end(self):
+        # Folding the <details> a jump had opened shrank the replies under the blank space: the view showed no reply,
+        # and a wheel down was clamped back by the cut.
+        script = """
+let handler;
+const log = {clientHeight: 500, top: 0, repliesHeight: 3000, getClientRects: () => [{}],
+  get scrollHeight(){ return this.repliesHeight + CHAT.endSpace; },
+  style: {setProperty(){}}, addEventListener: (type, listener) => { handler = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {endSpace: 0};
+function chatJumpedTop(){ return null; }
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank", "chatShowEnd", "chatFollowEnd"]) + CHAT_SCROLL_LISTENER + """
+chatSetEndSpace(800); log.top = 2600; chatRecordLogEnd();  // a jump: the point at the top, the replies' end in view
+log.repliesHeight = 2000; handler();  // the fold: scrollTop is clamped to 2300, past the replies' end at 2000
+process.stdout.write(JSON.stringify({space: CHAT.endSpace, top: log.scrollTop, following: CHAT.leftAtEnd}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"space": 0, "top": 1500, "following": True})
+
+    def test_a_toggle_or_scroll_in_a_closed_log_keeps_the_blank_space_of_a_jump(self):
+        # A permission card's <details open> that reached a closed panel fired a toggle. The closed log read all its
+        # sizes as 0, so its view seemed to show only blank space: the jump's space went, and the reopened log moved.
+        script = """
+const handlers = {};
+const log = {clientHeight: 0, scrollHeight: 0, scrollTop: 0, getClientRects: () => [], style: {setProperty(){}},
+  addEventListener: (type, listener) => { handlers[type] = listener; }};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const CHAT = {endSpace: 800, leftAtEnd: false, recordedScrollTop: 2600};
+function chatJumpedTop(){ return null; }
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank", "chatShowEnd"]) + CHAT_SCROLL_LISTENER + CHAT_TOGGLE_LISTENER + """
+handlers.toggle();
+const afterToggle = CHAT.endSpace;
+handlers.scroll();
+process.stdout.write(JSON.stringify({afterToggle, afterScroll: CHAT.endSpace, following: CHAT.leftAtEnd}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"afterToggle": 800, "afterScroll": 800, "following": False})
+
+    def test_a_scroll_into_the_blank_space_counts_when_a_reply_toggle_or_diagram_records_the_log_before_its_event(self):
+        # A reply, a toggle or a drawn diagram that came between the reader's scroll and its event recorded the new
+        # scrollTop, and the scroll listener then skipped the event: the space stayed in view and the log did not follow.
+        script = """
+const handlers = {};
+// The replies end at 3000 px; scrollTop reads back clamped, as in a browser.
+const log = {clientHeight: 500, top: 0, repliesHeight: 3000, getClientRects: () => [{}], getBoundingClientRect: () => ({top: 100, bottom: 600}),
+  get scrollHeight(){ return this.repliesHeight + CHAT.endSpace; }, style: {setProperty(){}},
+  addEventListener: (type, listener) => { handlers[type] = listener; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+// A diagram box far above the view, with a block after it.
+const below = {getBoundingClientRect: () => ({top: -900 - log.scrollTop})};
+const box = {closest: () => log, nextElementSibling: below, getBoundingClientRect: () => ({top: -1000 - log.scrollTop, bottom: -950 - log.scrollTop}),
+  set innerHTML(markup){}};
+const elements = {'#chatlog': log, '#chatend': {}, '#chatoutline': {hidden: true}}, $ = selector => elements[selector];
+const CHAT = {gen: 'g1', seq: 1, endSpace: 0, tools: new Map()};
+function chatJumpedTop(){ return null; }
+function chatItem(){}
+function chatState(){}
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatRepliesEnd", "chatShowsOnlyBlank", "chatShowEnd",
+                   "chatFollowEnd", "chatApply", "setMermaidBoxHtml"]) + CHAT_SCROLL_LISTENER + CHAT_TOGGLE_LISTENER + """
+// A jump: the replies end 200 px below the view, over 800 px of blank space. Then the reader scrolls 400 px down, so the
+// view shows 300 px of blank space, and the page records the log before the scroll event.
+const scrollThen = record => { chatSetEndSpace(800); log.top = 2300; chatRecordLogEnd(); log.top = 2700; record();
+  return {space: CHAT.endSpace, following: CHAT.leftAtEnd, top: log.scrollTop}; };
+process.stdout.write(JSON.stringify({
+  reply: scrollThen(() => chatApply({gen: 'g1', items: [{kind: 'decided', seq: 2}], state: {}})),
+  toggle: scrollThen(() => handlers.toggle()),
+  diagram: scrollThen(() => setMermaidBoxHtml(box, '<img alt="diagram">'))}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        # The scroll stops at the replies' end, 3000 - 500, and the log follows claude.
+        stopped = {"space": 0, "following": True, "top": 2500}
+        self.assertEqual(out, {"reply": stopped, "toggle": stopped, "diagram": stopped})
+
+    def test_a_reopened_panel_uses_up_the_blank_space_with_the_replies_that_came_while_it_was_closed(self):
+        # A scroll down had left blank space under the replies of a following log. The panel opened at the very end,
+        # with that space in view under the replies that came while the panel was closed.
+        script = """
+const log = {clientHeight: 500, top: 0, repliesHeight: 3000, getClientRects: () => [{}], style: {setProperty(){}},
+  get scrollHeight(){ return this.repliesHeight + CHAT.endSpace; },
+  get scrollTop(){ return Math.min(this.top, this.scrollHeight - this.clientHeight); }, set scrollTop(value){ this.top = value; }};
+const panel = {hidden: false}, grip = {hidden: false};
+const elements = {'#chatlog': log, '#chatend': {}, '#con': panel, '#congrip': grip, '.layout': {classList: {toggle(){}}}, '#chatin': {focus(){}}};
+const $ = selector => elements[selector], ls = {set(){}}, CHAT = {endSpace: 0};
+function chatJumpedTop(){ return null; }
+function chatPoll(){}
+""" + page_source(["chatLogAtEnd", "chatUpdateEndButton", "chatSetEndSpace", "chatRecordLogEnd", "chatFollowEnd", "toggleConsole"]) + """
+chatSetEndSpace(400); log.top = 2900; chatRecordLogEnd();  // the log follows, 400 px of blank space under the replies
+toggleConsole(false);
+log.repliesHeight += 3000;  // a long reply while the panel is closed
+toggleConsole(true);
+process.stdout.write(JSON.stringify({space: CHAT.endSpace, blankInView: log.scrollTop + log.clientHeight - (log.scrollHeight - CHAT.endSpace),
+                                     following: CHAT.leftAtEnd}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"space": 0, "blankInView": 0, "following": True})
+
+    def test_a_jump_near_the_end_with_blank_space_left_over_still_keeps_the_log_off_its_end(self):
+        # A scroll down left part of the space, and the jump added none: the point reached the top only with the log
+        # at its end, and claude's next block scrolled the point away.
+        script = """
+const innerHeight = 800;
+const log = {scrollHeight: 3100, clientHeight: 500, top: 0, style: {setProperty(name, value){ log.scrollHeight = 3000 + parseInt(value); }},
+  getBoundingClientRect: () => ({top: 100}), scrollIntoView(){},
+  get scrollTop(){ return this.top; }, set scrollTop(value){ this.top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); }};
+const $ = () => log, CHAT = {endSpace: 100};
+const point = top => ({getBoundingClientRect: () => ({top: top - log.scrollTop + 100, height: 20})});
+""" + page_source(["chatLogAtEnd", "chatSetEndSpace", "chatRepliesEnd", "chatScrollLogTo"]) + """
+log.scrollTop = 2600;
+chatScrollLogTo(point(2600), 'start', true);
+process.stdout.write(JSON.stringify({space: CHAT.endSpace, top: log.scrollTop, atEnd: chatLogAtEnd(log)}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"space": 800, "top": 2600, "atEnd": False})
+
+    def test_a_diagram_drawn_above_a_jumped_point_near_the_end_keeps_the_point_in_place_and_the_log_off_its_end(self):
+        # setMermaidBoxHtml() records the log after keeping the jumped point in place. Without the jump's blank space
+        # the record found the log at its end, and claude's next block scrolled the point away.
+        script = """
+// Positions inside #chatlog: the box, then the point a link jumps to, then a short tail, then the blank space.
 const layout = {boxHeight: 20, scrollTop: 0, clientHeight: 500};
 const pointTop = () => 4000 + layout.boxHeight + 100;
 const log = {
-  get scrollHeight(){ return pointTop() + 30 + 100; }, get clientHeight(){ return layout.clientHeight; },
+  get scrollHeight(){ return pointTop() + 30 + 100 + CHAT.endSpace; }, get clientHeight(){ return layout.clientHeight; },
   get scrollTop(){ return layout.scrollTop; }, set scrollTop(value){ layout.scrollTop = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)); },
-  getClientRects(){ return [{}]; }, getBoundingClientRect(){ return {top: 0, bottom: layout.clientHeight}; },
+  style: {setProperty(){}}, getClientRects(){ return [{}]; }, getBoundingClientRect(){ return {top: 0, bottom: layout.clientHeight}; },
   contains(){ return true; }, scrollIntoView(){}};
 const rect = (top, height) => ({top: top - layout.scrollTop, bottom: top + height - layout.scrollTop, height});
-const point = {isConnected: true, classList: {add(){}, remove(){}}, getBoundingClientRect: () => rect(pointTop(), 30)};
+const point = {isConnected: true, getClientRects: () => [{}], classList: {add(){}, remove(){}}, closest: () => null, getBoundingClientRect: () => rect(pointTop(), 30)};
 const box = {closest: () => log, nextElementSibling: point, getBoundingClientRect: () => rect(4000, layout.boxHeight),
   compareDocumentPosition: () => Node.DOCUMENT_POSITION_FOLLOWING, set innerHTML(markup){ layout.boxHeight = 320; }};
-const Node = {DOCUMENT_POSITION_FOLLOWING: 4}, $ = () => log, CHAT = {leftAtEnd: true};
+const elements = {'#chatlog': log, '#chatend': {}}, $ = selector => elements[selector];
+const Node = {DOCUMENT_POSITION_FOLLOWING: 4}, CHAT = {leftAtEnd: true, endSpace: 0}, innerHeight = 800;
 function setTimeout(){}
-""" + page_source(["chatLogAtEnd", "chatRecordLogEnd", "chatScrollLogTo", "chatFlash", "setMermaidBoxHtml"]) + """
+function chatScrolled(){}
+""" + page_source(["chatLogAtEnd", "chatSetEndSpace", "chatJumpedTop", "chatUpdateEndButton", "chatRecordLogEnd", "chatRepliesEnd", "chatScrollLogTo",
+                   "chatFlash", "setMermaidBoxHtml"]) + """
 log.scrollTop = log.scrollHeight;
 chatFlash(point, 'center');
 const before = point.getBoundingClientRect().top, afterJump = CHAT.leftAtEnd;
 setMermaidBoxHtml(box, '<img alt="diagram">');
 process.stdout.write(JSON.stringify({afterJump, afterDraw: CHAT.leftAtEnd, moved: point.getBoundingClientRect().top - before,
-                                     scrollRecorded: CHAT.recordedScrollTop === log.scrollTop}));
+                                     scrollRecorded: CHAT.recordedScrollTop === log.scrollTop, jumpedTopRecorded: CHAT.recordedJumpedTop === before}));
 """
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-        # scrollRecorded: the #chatlog scroll listener skips the page's own scroll, which would record the end too.
-        self.assertEqual(out, {"afterJump": False, "afterDraw": False, "moved": 0, "scrollRecorded": True})
+        # scrollRecorded: the #chatlog scroll listener skips the page's own scroll. jumpedTopRecorded: a later scroll
+        # that keeps the point at that place is scroll anchoring, not the reader's.
+        self.assertEqual(out, {"afterJump": False, "afterDraw": False, "moved": 0, "scrollRecorded": True,
+                               "jumpedTopRecorded": True})
+
+    def test_the_end_button_stays_while_blank_space_is_left_under_the_replies(self):
+        # After a jump near the end and a scroll to the end, blank space filled most of the view, and the end button was
+        # hidden: only a send or new replies removed the space.
+        script = """
+const button = {hidden: true, textContent: ''}, $ = () => button;
+const CHAT = {leftAtEnd: true, newBelow: false, endSpace: 0};
+""" + page_source(["chatUpdateEndButton"]) + """
+const shown = [];
+for (const [leftAtEnd, endSpace] of [[true, 0], [true, 270], [false, 0], [false, 270]]) {
+  Object.assign(CHAT, {leftAtEnd, endSpace}); chatUpdateEndButton(); shown.push(!button.hidden);
+}
+process.stdout.write(JSON.stringify(shown));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, [False, True, True, True])
+
+    def test_a_card_class_in_rendered_markdown_is_not_one_of_the_pages_cards(self):
+        # chatState() walked every .cperm in #chatlog. A class="cperm" in a reply's markup had no .cdecided, so the
+        # walk threw and the poll loop stopped.
+        script = """
+const own = {name: 'own', closest: () => null}, injected = {name: 'injected', closest: selector => selector === '.md' ? {} : null};
+const document = {querySelectorAll: selector => selector.startsWith('#chatlog .cperm') ? [injected, own] : []};
+""" + page_source(["chatCards"]) + """
+process.stdout.write(JSON.stringify(chatCards(':not(.done)').map(card => card.name)));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, ["own"])
+
+    def test_a_reset_with_no_items_hides_the_end_button(self):
+        # The button kept saying "New replies below" over the emptied log, which no scroll event or reply corrected.
+        script = """
+const button = {hidden: false, textContent: 'New replies below'};
+const log = {innerHTML: '', style: {setProperty(){}}, insertAdjacentHTML(){}, getClientRects: () => [{}], scrollHeight: 0, scrollTop: 0, clientHeight: 0};
+const elements = {'#chatlog': log, '#chatend': button, '#chatoutline': {hidden: true}}, $ = selector => elements[selector];
+const CHAT = {gen: 'g1', seq: 3, leftAtEnd: false, newBelow: true, endSpace: 0, tools: new Map()};
+function chatItem(){}
+function chatState(){}
+function chatScrolled(){}
+""" + page_source(["chatUpdateEndButton", "chatSetEndSpace", "chatRepliesEnd", "chatApply"]) + """
+chatApply({gen: 'g2', reset: true, items: [], state: {}});
+process.stdout.write(JSON.stringify({button, following: CHAT.leftAtEnd, newBelow: CHAT.newBelow}));
+"""
+        out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(out, {"button": {"hidden": True, "textContent": "To the end"}, "following": True, "newBelow": False})
 
     def test_the_not_sent_box_goes_once_send_works_again_and_another_box_stays(self):
         # "Not sent yet: Answer claude first" stayed after the answer, naming a reason that was gone.
@@ -10204,7 +10877,7 @@ const elements = {}, $ = selector => (elements[selector] ||= element());
 const esc = text => String(text), CHAT = {state: {running: true, pending: ['r1']}, sending: false};
 function chatStatus(){}
 function chatRecordLogEnd(){}
-""" + page_source(["chatBox", "chatBoxHide", "chatState", "chatSend"]) + """
+""" + page_source(["chatBox", "chatBoxHide", "chatCards", "chatState", "chatSend"]) + """
 const hidden = [];
 (async () => {
   chatState(); $('#chatin').value = 'go on';
@@ -10219,6 +10892,22 @@ const hidden = [];
 """
         out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
         self.assertEqual(out, [False, False, True, False])
+
+    def test_a_drawn_diagram_keeps_the_viewbox_shape_after_its_image_loads(self):
+        # Firefox sized the loaded image by the SVG's intrinsic size, a few px taller than the width and height
+        # attributes. In the chat log the box then grew after setMermaidBoxHtml() had measured it to keep the text below
+        # in place.
+        script = """
+const root = {getAttribute: () => '0 0 452.5 1318'};
+class DOMParser { parseFromString(){ return {querySelector: () => root}; } }
+class XMLSerializer { serializeToString(){ return '<svg/>'; } }
+const esc = text => String(text);
+""" + page_source(["MERMAID_MAX_SVG", "mermaidImg"]) + """
+process.stdout.write(JSON.stringify(mermaidImg('<svg viewBox="0 0 452.5 1318"></svg>', 'graph TD').match(/<img [^>]*>/)[0]));
+"""
+        img = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+        self.assertIn('width="453" height="1318"', img)
+        self.assertIn('style="aspect-ratio:452.5/1318"', img)
 
     def test_a_mermaid_block_becomes_a_box_only_where_diagrams_are_asked_for(self):
         # The page draws each .mmd box when it shows (drawMermaidBox); the source shows as code until then, or when it
@@ -10314,7 +11003,7 @@ process.stdout.write(JSON.stringify({
         # leave <head>.
         script = """
 let mermaidReady = null;
-const MERMAID_VERSION = 'test', added = [];
+const MERMAID_VERSION = 'test', NONCE = 'nonce', added = [];
 const document = {createElement: () => ({remove(){ this.removed = true; }}), head: {append: element => added.push(element)}};
 """ + page_source(["loadMermaid"]) + """
 loadMermaid().catch(() => {});
@@ -10324,6 +11013,20 @@ process.stdout.write(JSON.stringify([added.length, !!added[0].removed, !!added[1
 """
         out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
         self.assertEqual(json.loads(out), [2, True, False])
+
+    def test_the_mermaid_script_carries_the_nonce_of_the_page_load(self):
+        # The page's CSP runs only scripts with the load's nonce: without it the Mermaid script never runs.
+        script = """
+let mermaidReady = null;
+const MERMAID_VERSION = 'test', NONCE = 'load-nonce', added = [];
+const document = {createElement: () => ({}), head: {append: element => added.push(element)}};
+""" + page_source(["loadMermaid"]) + """
+loadMermaid();
+process.stdout.write(JSON.stringify(added.map(element => element.nonce)));
+"""
+        out = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), ["load-nonce"])
+        self.assertIn("const NONCE = document.currentScript.nonce;", prv.PAGE)
 
     def test_mermaid_renders_take_a_task_boundary_after_each_render_and_none_before_the_skip_check(self):
         # A streaming answer replaces its boxes each frame: a timer before skip() let a frame in first, and a
@@ -10628,6 +11331,28 @@ class ServerTest(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(self.url + "/?t=%C3%A9")
         self.assertEqual(cm.exception.code, 403)
+
+    def test_the_page_policy_runs_only_its_own_scripts_and_loads_only_from_prv(self):
+        # A sanitizer bypass in Markdown or a diagram could run script in the page that holds the token.
+        nonces = []
+        for _ in range(2):
+            response = urllib.request.urlopen(self.url + "/?t=tok")
+            html, policy = response.read().decode(), response.headers["Content-Security-Policy"]
+            directives = dict(directive.split(" ", 1) for directive in policy.split("; "))
+            nonce = re.fullmatch(r"'nonce-([A-Za-z0-9_-]{24})'", directives.pop("script-src")).group(1)
+            # default-src 'self' keeps an injected stylesheet, font or prefetch on this host, so a referrer policy injected
+            # with it cannot make those requests send the page's URL, token included, to another host.
+            self.assertEqual(directives, {"default-src": "'self'", "style-src": "'self' 'unsafe-inline'",
+                                          "img-src": "'self' data:", "media-src": "'none'", "object-src": "'none'",
+                                          "frame-src": "'none'", "base-uri": "'none'", "form-action": "'none'"})
+            # The page's tags start their lines; "<script>" also shows inside a script's comments.
+            tags = re.findall(r"^<script\b[^>]*>", html, re.M)
+            # The theme script, highlight.js, marked, DOMPurify and the page script.
+            self.assertEqual(len(tags), 5)
+            self.assertTrue(all(f'nonce="{nonce}"' in tag for tag in tags), tags)
+            self.assertNotIn("__PRV_NONCE__", html)
+            nonces.append(nonce)
+        self.assertNotEqual(nonces[0], nonces[1])
 
     def test_truncated_only_past_max_commits(self):
         old = prv.MAX_COMMITS

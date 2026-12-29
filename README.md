@@ -440,14 +440,21 @@ in the box at the bottom; Enter sends, Shift+Enter starts a new line. Slash comm
 `/compact` or `/since`, work there too. While **Send** is disabled, Enter says why and scrolls to a
 permission card that waits for an answer. A message shows above the box until claude takes it, and a
 "claude is working" line stays there until claude's turn ends. While the log shows its end, it follows
-claude's replies; after you scroll up or follow a link, new replies stay below until you scroll back to
-the end, and a message you send brings the log to its end. The status line at the top names the model;
-`/model sonnet` in the box switches it from the next message on. A later resume keeps the new model only
-after the new model has sent a reply. Closing the panel or the tab does not stop claude. Stopping prv
-(Ctrl+C or `kill`) interrupts claude's turn and ends claude and its background tasks; prv prints a
-warning that names them. The next message resumes the conversation. If prv dies without its shutdown, as
-on SIGKILL, claude finishes its turn and its background tasks, then exits; a prv started meanwhile names
-that claude and does not start a second one.
+claude's replies. Any scroll up leaves the end, and new replies then stay below. A **To the end** button
+in the corner brings the log back to its end; the button reads **New replies below** once a reply arrives
+below the view. A scroll back to the end and a message you send also bring the log back. A link or an
+Outline row that goes to a point near the end puts blank space under the replies. The point then reaches
+its place: the middle of the log for a link, the top for an Outline row. The point stays there while
+claude adds replies. A scroll down stops at the end of the replies, and the log follows again. New replies
+then fill the blank space before the log scrolls. While blank space is left, **To the end** stays shown,
+and a click on it removes the space.
+
+The status line at the top names the model; `/model sonnet` in the box switches it from the next message
+on. A later resume keeps the new model only after the new model has sent a reply. Closing the panel or the
+tab does not stop claude. Stopping prv (Ctrl+C or `kill`) interrupts claude's turn and ends claude and its
+background tasks; prv prints a warning that names them. The next message resumes the conversation. If prv
+dies without its shutdown, as on SIGKILL, claude finishes its turn and its background tasks, then exits; a
+prv started meanwhile names that claude and does not start a second one.
 
 - **Review session:** the first message starts claude in the checkout. Its system prompt tells it about
   prv: `.git/prv/review-context.md` (the range, its commits and the PR, rewritten before each of your
@@ -505,7 +512,8 @@ that claude and does not start a second one.
 - **References:** the session is told to start each numbered point with a bold lead-in, such as
   `**Problem 3: mutex held across the wait.**`, and to write a reference to an earlier point as a link to
   its anchor: `[problem 3](#problem-3-mutex-held-across-the-wait)`. A link to the slug of the first words
-  also works: `[problem 3](#problem-3)`. A click scrolls the panel to the linked point and flashes it.
+  also works: `[problem 3](#problem-3)`. A click scrolls the panel to the linked point and flashes it;
+  a folded `<details>` block of a reply around the point unfolds.
   The panel looks for the nearest earlier point with that anchor, then the nearest earlier point whose
   anchor starts with the link's slug, then a later point. Such a link in the review session's answer to a
   page question opens the panel and goes to the latest point with that anchor. In a separate claude's
@@ -567,6 +575,17 @@ browser warns once per certificate: proceed if its SHA-256 fingerprint matches t
 makes a new certificate when an interface address or the hostname is one the certificate lacks, and 30
 days before it expires. Anyone with the URL can make the review session run commands, so share the URL
 with nobody. The https page is a new origin to the browser, with its own theme, layout and Viewed marks.
+
+The page runs only its own scripts: its Content-Security-Policy allows a script only with a random nonce
+that is new on each load. The policy allows stylesheets, fonts and prefetches only from prv. Markup that
+slips past the sanitizers, in a comment, a reply or a diagram, then cannot run a script, so it cannot read
+the token. Such markup also loads no script, style, font or image from another host. An element inside
+rendered Markdown that carries a page control's class or attribute, such as `class="ask"` or
+`data-ghpost`, triggers no page action when clicked. The page finds its fixed controls, such as the
+message box and Send, by id even when such markup carries the same id. The sanitizers stay the main guard.
+Such markup can still restyle the page's buttons. It can also navigate away, by a meta refresh or a link
+click, and so send the page's URL, token included, to another host.
+
 ### Review state for any session
 
 `prv context` prints the same review state for any Claude session in the checkout, or for you:

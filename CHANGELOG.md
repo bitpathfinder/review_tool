@@ -2,6 +2,28 @@
 
 User-facing changes, newest first. To upgrade: `git pull && ./install.sh --no-deps`, then restart prv.
 
+## 2026-12-29
+
+- The chat log follows claude's replies only while the log sits at its end. Any scroll up leaves the
+  end. A **To the end** button brings the log back to its end, and reads **New replies below** once a
+  reply arrives below the view. A scroll back to the end and a message you send also bring the log back.
+  A link or an Outline row that goes to a point near the end puts blank space under the replies. The
+  point then reaches its place: the middle of the log for a link, the top for an Outline row. The point
+  stays there while claude adds replies. A scroll down stops at the end of the replies, and the log
+  follows again. New replies then fill the blank space before the log scrolls. While blank space is
+  left, **To the end** stays shown, and a click on it removes the space. A link to a point inside a
+  folded `<details>` block of a reply unfolds the block.
+- The page runs only its own scripts: its Content-Security-Policy allows a script only with a random
+  nonce that is new on each load. An injected inline handler such as `onerror=` does not run. The policy
+  allows stylesheets, fonts and prefetches only from prv. Markup that slips past the sanitizers, in a
+  comment, a reply or a diagram, then cannot run a script, so it cannot read the URL token. Such markup
+  also loads no script, style, font or image from another host. An element inside rendered Markdown that
+  carries a page control's class or attribute, such as `class="ask"` or `data-ghpost`, triggers no page
+  action when clicked. The page finds its fixed controls, such as the message box and Send, by id even
+  when such markup carries the same id. Such markup can still restyle the page's buttons. It can also
+  navigate away, by a meta refresh or a link click, and so send the page's URL, token included, to
+  another host.
+
 ## 2026-12-27
 
 - Chat replies and Claude's answers in threads draw `mermaid` code blocks as diagrams; other Markdown,

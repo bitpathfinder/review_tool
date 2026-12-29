@@ -6467,15 +6467,22 @@ def make_handler(repo, store, runner, explainer, token, page, github=None, revie
             if u.path == "/":
                 if not _token_ok(q.get("t", [""])[0]):
                     return self._json({"error": "missing or wrong token; use the URL prv printed"}, 403)
-                body = page.encode()
+                nonce = secrets.token_urlsafe(18)
+                body = page.replace("__PRV_NONCE__", nonce).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
-                # Markdown from Claude can carry remote images; a prompt injection in the diff would leak data in their URLs.
+                # Markup that slips past the sanitizers runs no script: only scripts with this load's nonce run.
+                # default-src 'self' keeps stylesheets, fonts and prefetches on prv, so an injected <meta name=referrer>
+                # cannot make those requests send the URL and its token to another host. A navigation still can, by a
+                # link click or a meta refresh. img-src blocks remote images, whose URLs could carry data. base-uri
+                # 'none' stops an injected <base> from sending the relative /vendor script URLs to another host.
                 self.send_header("Content-Security-Policy",
-                                 "img-src 'self' data:; media-src 'none'; object-src 'none'; frame-src 'none'")
+                                 f"default-src 'self'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; "
+                                 "img-src 'self' data:; media-src 'none'; object-src 'none'; frame-src 'none'; "
+                                 "base-uri 'none'; form-action 'none'")
                 # Browsers resolve link hostnames on http pages before any click; that DNS lookup leaks too.
                 self.send_header("X-DNS-Prefetch-Control", "off")
                 self.end_headers()
@@ -9886,7 +9893,7 @@ PAGE = r"""<!doctype html>
 <title>prv review</title>
 <link rel="stylesheet" id="hl-light" media="(prefers-color-scheme: light)" href="/vendor/hl-light.css">
 <link rel="stylesheet" id="hl-dark" media="(prefers-color-scheme: dark)" href="/vendor/hl-dark.css">
-<script>
+<script nonce="__PRV_NONCE__">
 // Set before first paint, so a saved theme does not flash the default one.
 const THEMES = {auto:'Auto', light:'Light', dark:'Dark', dimmed:'Dimmed', 'cb-light':'Color-blind light', 'cb-dark':'Color-blind dark'};
 const DARK_THEMES = new Set(['dark', 'dimmed', 'cb-dark']);
@@ -9909,9 +9916,9 @@ for (const [v, k] of Object.entries(PANELS)) {
   if (/^[0-9]{2,4}px$/.test(w || '')) document.documentElement.style.setProperty(v, w);
 }
 </script>
-<script src="/vendor/highlight.min.js"></script>
-<script src="/vendor/marked.min.js"></script>
-<script src="/vendor/purify.min.js"></script>
+<script nonce="__PRV_NONCE__" src="/vendor/highlight.min.js"></script>
+<script nonce="__PRV_NONCE__" src="/vendor/marked.min.js"></script>
+<script nonce="__PRV_NONCE__" src="/vendor/purify.min.js"></script>
 <style>
 :root{color-scheme:light;--bg:#fff;--bg2:#f6f8fa;--fg:#1f2328;--muted:#59636e;--border:#d1d9e0;--accent:#0969da;--addfg:#1a7f37;
 --addbg:#dafbe1;--addno:#aceebb;--delbg:#ffebe9;--delno:#ffcecb;--hunk:#ddf4ff;--sel:#fff8c5;--thread:#f6f8fa;--err:#cf222e;--warn:#9a6700}
@@ -9970,7 +9977,10 @@ select,textarea{font:inherit;color:var(--fg);background:var(--bg);border:1px sol
 #con{position:sticky;top:45px;height:calc(100vh - 45px);display:flex;flex-direction:column;min-width:0;border-left:1px solid var(--border)}
 #con .cbar{display:flex;gap:6px;align-items:center;padding:4px 6px;font-size:12px;border-bottom:1px solid var(--border)}
 #con .cstat{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+#con .clogwrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
 #con .clog{flex:1;min-height:0;overflow:auto;font-size:13px}
+#con .clog::after{content:'';display:block;height:var(--endspace,0)}
+#con .cend{position:absolute;right:18px;bottom:10px;z-index:1;font-size:12px;border-radius:12px;box-shadow:0 1px 4px rgba(0,0,0,.3)}
 #con .cwork{flex:none;max-height:30%;overflow:auto;font-size:13px}
 #con .cwork .m.user{opacity:.6}
 #con .coutline{flex:none;max-height:40%;overflow:auto;padding:4px 8px;font-size:12px;border-bottom:1px solid var(--border);background:var(--bg2)}
@@ -10207,12 +10217,29 @@ body.xon .hunk{grid-template-columns:minmax(0,1fr)}.xcell{border-left:0;border-t
 <div class="defpop" id="defpop" hidden></div>
 <div class="srcpop" id="srcpop" hidden></div>
 <div class="navnote" id="navnote" hidden></div>
-<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the chat; double-click for its default width"></div><section id="con" hidden><div class="cbar"><span class="cstat" id="constat"></span><button id="chatoutlinebtn" title="Show or hide the list of messages and the points of the answers">Outline</button><button id="chatinterrupt" disabled title="End claude's current turn; the conversation stays open">Interrupt</button><button id="chatstop" disabled title="End the review session's claude; the page shows the command that resumes the conversation in a terminal, and your next message here resumes it too">Stop</button></div><div class="cerr" id="conerr" hidden><button id="conerrclose" title="Hide this message" aria-label="Hide this message">×</button><b></b><span></span><code hidden></code></div><div class="coutline" id="chatoutline" hidden></div><div class="clog" id="chatlog"></div><div class="cwork" id="chatwork" aria-live="polite"></div><div class="boxgrip" id="chatgrip" title="Drag to resize the message box; double-click for its default height"></div><div class="cinput"><textarea id="chatin" rows="3" placeholder="Message the review session. Enter sends, Shift+Enter starts a new line."></textarea><button class="primary" id="chatsend">Send</button></div></section></div>
-<script>
+<div class="layout"><aside id="side"></aside><div class="vgrip" id="sidegrip" title="Drag to resize the side panel; double-click for its default width"></div><main id="main"><div class="empty">Loading…</div></main><div class="vgrip" id="congrip" hidden title="Drag to resize the chat; double-click for its default width"></div><section id="con" hidden><div class="cbar"><span class="cstat" id="constat"></span><button id="chatoutlinebtn" title="Show or hide the list of messages and the points of the answers">Outline</button><button id="chatinterrupt" disabled title="End claude's current turn; the conversation stays open">Interrupt</button><button id="chatstop" disabled title="End the review session's claude; the page shows the command that resumes the conversation in a terminal, and your next message here resumes it too">Stop</button></div><div class="cerr" id="conerr" hidden><button id="conerrclose" title="Hide this message" aria-label="Hide this message">×</button><b></b><span></span><code hidden></code></div><div class="coutline" id="chatoutline" hidden></div><div class="clogwrap"><div class="clog" id="chatlog"></div><button class="cend" id="chatend" hidden title="Scroll the chat to its last reply; the log then follows claude again">To the end</button></div><div class="cwork" id="chatwork" aria-live="polite"></div><div class="boxgrip" id="chatgrip" title="Drag to resize the message box; double-click for its default height"></div><div class="cinput"><textarea id="chatin" rows="3" placeholder="Message the review session. Enter sends, Shift+Enter starts a new line."></textarea><button class="primary" id="chatsend">Send</button></div></section></div>
+<script nonce="__PRV_NONCE__">
 const TOKEN = __PRV_TOKEN__;
+// The page's CSP runs only scripts that carry this response's nonce, so a script the page adds needs it too.
+const NONCE = document.currentScript.nonce;
 const S = {meta:null, view:null, diff:null, threads:{}, sel:null, live:{}, x:null, back:[], fold:null};
 const SINCE = 'since:';
-const $ = (s, el=document) => el.querySelector(s);
+// The page's own elements with an id, taken before any Markdown renders. Markup that slips past the sanitizers can carry
+// the id of a page control, such as #chatin. Markup in #main or #chatlog comes before such a control in document order,
+// so a first-match lookup would find the markup.
+const PAGE_IDS = new Map([...document.querySelectorAll('[id]')].map(element => ['#' + element.id, element]));
+function $(selector, root = document){
+  if (root !== document || !/^#[\w-]+$/.test(selector)) return root.querySelector(selector);
+  const own = PAGE_IDS.get(selector);
+  if (own?.isConnected) return own;
+  // An element the page adds later, such as #commitcard or #conv, never sits in rendered Markdown. The .md box is the
+  // page's own; only markup inside it is untrusted.
+  return [...document.querySelectorAll(selector)].find(element => !element.parentElement?.closest('.md')) ?? null;
+}
+// Markup that slips past DOMPurify could carry the class or data attribute of a page control, such as class="ask" or
+// data-ghpost. The page puts no control inside rendered Markdown (.md), so each click or change handler that takes an
+// action ignores an event from .md.
+const inMarkdown = e => !!e.target.closest?.('.md');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ls = {get(k){try{return localStorage.getItem(k)}catch(e){return null}}, set(k,v){try{localStorage.setItem(k,v)}catch(e){}},
   del(k){try{localStorage.removeItem(k)}catch(e){}}};
@@ -10582,7 +10609,7 @@ function keepFoldedFileInView(file){
   const offset = file.getBoundingClientRect().top - $('header').getBoundingClientRect().bottom;
   if (offset < 0) scrollBy(0, offset);
 }
-$('#main').addEventListener('change', e => { if (e.target.dataset.viewed) setViewed(e.target); });
+$('#main').addEventListener('change', e => { if (e.target.dataset.viewed && !inMarkdown(e)) setViewed(e.target); });
 
 // The commits of an earlier tip against the current ones, from git range-diff.
 const RD_MARK = {'=': ['eq', '=', 'unchanged'], '!': ['ne', '≠', 'changed'], '>': ['new', '+', 'new'], '<': ['gone', '−', 'dropped']};
@@ -10619,10 +10646,10 @@ async function loadRange(v){
   if (el) el.outerHTML = rangeCard();
 }
 $('#main').addEventListener('click', e => {
-  const a = e.target.closest('[data-rdview]'); if (!a) return;
+  const viewLink = e.target.closest('[data-rdview]'); if (!viewLink || inMarkdown(e)) return;
   e.preventDefault();  // inside a <summary>, the click would also fold the patch
-  const c = S.meta.commits.find(c => c.sha.startsWith(a.dataset.rdview));
-  if (c) setView(c.sha);
+  const commit = S.meta.commits.find(candidate => candidate.sha.startsWith(viewLink.dataset.rdview));
+  if (commit) setView(commit.sha);
 });
 
 function insertTable(i){
@@ -10995,26 +11022,33 @@ function setPreview(box, on){
 const previewOpen = box => !!box && !!$('.mdpreview:not([hidden])', box);
 document.addEventListener('click', e => {
   const box = e.target.closest('[data-previewtoggle]')?.closest('.composer, .ghcomposer, #reviewcard');
-  if (!box) return;
+  if (!box || inMarkdown(e)) return;
   const on = !previewOpen(box);
   setPreview(box, on);
   if (!on) { $('textarea', box).focus(); growTextarea($('textarea', box)); }
 });
-document.addEventListener('change', e => { if (e.target.classList.contains('scope') && !('viewquestion' in e.target.dataset)) ls.set('prv:askscope', e.target.checked ? 'pr' : 'commit'); });
+document.addEventListener('change', e => { if (e.target.classList.contains('scope') && !('viewquestion' in e.target.dataset) && !inMarkdown(e)) ls.set('prv:askscope', e.target.checked ? 'pr' : 'commit'); });
+// A click on <label for=ID> clicks the control with that id, which sits outside .md. The page puts no label of its own
+// in rendered Markdown, so this capture listener cancels a click on any label in .md.
+document.addEventListener('click', e => { if (e.target.closest?.('.md label')) e.preventDefault(); }, true);
+// The thread's own composer, and a control in it. $(selector, th) could return a matching element from an answer's
+// markup, which comes before the composer in the thread.
+const ownComposer = th => th.querySelector(':scope > .composer');
+const composerPart = (th, selector) => th.querySelector(':scope > .composer ' + selector);
 function withScope(th, body){
   // The box exists only in a new thread of a commit view; the server ignores scope elsewhere.
-  const box = $('.scope', th);
+  const box = composerPart(th, '.scope');
   if (box) body.anchor = {...body.anchor, scope: box.checked ? 'pr' : null};
   return body;
 }
 const ASK_PH = 'Ask Claude… (Ctrl+Enter to send)', GH_PH = 'Write a GitHub comment… (Ctrl+Enter to save; Review in the header posts it)';
 function setMode(th, mode, remember){
   // Kept per browser: someone who comments on GitHub tends to write several comments in a row.
-  if (!$('.modes', th)) return;
+  if (!composerPart(th, '.modes')) return;
   th.classList.toggle('ghmode', mode === 'gh');
-  th.querySelectorAll('.mode').forEach(b => b.classList.toggle('on', b.dataset.mode === mode));
-  $('textarea', th).placeholder = mode === 'gh' ? GH_PH : ASK_PH;
-  if (mode !== 'gh') setPreview($('.composer', th), false);  // a question shows as plain text, not as Markdown
+  ownComposer(th).querySelectorAll('.mode').forEach(modeButton => modeButton.classList.toggle('on', modeButton.dataset.mode === mode));
+  composerPart(th, 'textarea').placeholder = mode === 'gh' ? GH_PH : ASK_PH;
+  if (mode !== 'gh') setPreview(ownComposer(th), false);  // a question shows as plain text, not as Markdown
   if (remember) ls.set('prv:linemode', mode);
 }
 
@@ -11066,7 +11100,7 @@ function markOpenMermaidFence(token){
 function renderMd(text, {github = false, links = true, diagrams = false} = {}){
   if (window.marked && window.DOMPurify) {
     // Markdown comes from Claude or an imported file: data-*, id and class would reach the page's own click handlers and selectors,
-    // a label's for= clicks a header button, a <style> element restyles the whole page, and a <textarea> is what submit() reads.
+    // a label's for= clicks a header button, a <style> element restyles the whole page, and a <textarea> would pass for a question box.
     let h;
     try { h = DOMPurify.sanitize(marked.parse(text, {breaks: github, walkTokens: markOpenMermaidFence}), {ALLOW_DATA_ATTR:false, FORBID_ATTR:['id', 'class', 'style', 'for'],
       FORBID_TAGS:['style', 'form', 'input', 'textarea', 'select', 'button']}); } catch(e){}
@@ -11297,12 +11331,12 @@ function threadHtml(t, detached){
 }
 function rerenderThread(t){
   // Leaves the composer in place, so its draft, focus and options survive streaming.
-  const el = document.getElementById('t-' + t.id); if (!el) return;
-  $('.msgs', el).innerHTML = msgsHtml(t);
-  $('.ask', el).disabled = $('.queue', el).disabled = threadBusy(t);
-  $('.stop', el).hidden = !t.running;
-  el.classList.toggle('running', threadAnswering(t));
-  el.classList.toggle('queued', !!t.queued);
+  const th = document.getElementById('t-' + t.id); if (!th) return;
+  $('.msgs', th).innerHTML = msgsHtml(t);
+  composerPart(th, '.ask').disabled = composerPart(th, '.queue').disabled = threadBusy(t);
+  composerPart(th, '.stop').hidden = !t.running;
+  th.classList.toggle('running', threadAnswering(t));
+  th.classList.toggle('queued', !!t.queued);
 }
 // Hidden threads, by id, kept per browser and repository: --port can serve two repositories on one origin.
 // loadThreads() drops the ids of deleted threads; S.threads may miss threads another tab made since.
@@ -11319,7 +11353,7 @@ function setFold(ids, on){
 const FOLD_HIDE = 'Shrink the thread to one line', FOLD_SHOW = 'Show the whole thread';
 function foldThread(th, on){
   th.classList.toggle('folded', on);
-  if (!on) growTextarea($('.composer textarea', th));  // the window may have narrowed while the thread was folded
+  if (!on) growTextarea(composerPart(th, 'textarea'));  // the window may have narrowed while the thread was folded
   $('.fold', th).textContent = on ? 'show' : 'hide';
   $('.fold', th).title = on ? FOLD_SHOW : FOLD_HIDE;
 }
@@ -11353,6 +11387,7 @@ function oncePerSecond(key){
 // Line selection: click a line number, shift-click to extend within one file.
 $('#main').addEventListener('click', e => {
   if ((e.ctrlKey || e.metaKey) && e.target.closest('tr.ln td.code')) { e.preventDefault(); return gotoDef(e); }
+  if (inMarkdown(e)) return;
   const xg = e.target.closest('[data-xgen]');
   if (xg) return genExplain(xg);
   const wb = e.target.closest('[data-whole]');
@@ -11399,8 +11434,8 @@ $('#main').addEventListener('click', e => {
   if (e.target.closest('.queue')) return queueQuestion(th);
   if (e.target.closest('.ghadd')) return addGhDraft(th);
   if (e.target.closest('.tocon')) return toConsole(th);
-  const md = e.target.closest('.mode');
-  if (md) { setMode(th, md.dataset.mode, true); return $('textarea', th).focus(); }
+  const modeButton = e.target.closest('.mode');
+  if (modeButton) { setMode(th, modeButton.dataset.mode, true); return composerPart(th, 'textarea').focus(); }
 });
 $('#main').addEventListener('keydown', e => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.tagName === 'TEXTAREA') {
@@ -11411,7 +11446,7 @@ $('#main').addEventListener('keydown', e => {
   }
   if (e.key === 'Escape' && e.target.closest('.thread.new')) clearSel();
 });
-$('#main').addEventListener('change', e => { if (e.target.classList.contains('model')) ls.set('prv:model', e.target.value); });
+$('#main').addEventListener('change', e => { if (e.target.classList.contains('model') && !inMarkdown(e)) ls.set('prv:model', e.target.value); });
 
 function clearSel(){
   document.querySelectorAll('td.sel').forEach(r => r.classList.remove('sel'));
@@ -11435,7 +11470,7 @@ function selectLine(fi, k, extend){
     <div class="thead"><span>${anchorLabel(anchor)}</span></div>${composerHtml(false, ghLines(), false, isCommit(S.view))}</div></td></tr>`);
   const th = $('.thread.new'); th._anchor = anchor;
   setMode(th, ls.get('prv:linemode') === 'gh' && ghLines() === true ? 'gh' : 'claude');
-  const ta = $('textarea', th); ta.value = draft; ta.focus(); growTextarea(ta);
+  const ta = composerPart(th, 'textarea'); ta.value = draft; ta.focus(); growTextarea(ta);
 }
 function ghLines(){
   // Lines that can take a GitHub comment: true, 'stale' when GitHub has another head, false outside a PR's lines.
@@ -11446,23 +11481,23 @@ function openViewComposer(){
   clearSel();
   const anchor = {view:S.view, path:null};
   $('#conv').insertAdjacentHTML('beforeend', `<div class="thread new"><div class="thead"><span>${esc(viewLabel(S.view))}</span></div>${composerHtml(false, false, false, isCommit(S.view) && 'view')}</div>`);
-  const th = $('#conv .thread.new'); th._anchor = anchor; th.scrollIntoView({block:'center'}); $('textarea', th).focus();
+  const th = $('#conv .thread.new'); th._anchor = anchor; th.scrollIntoView({block:'center'}); composerPart(th, 'textarea').focus();
   return th;
 }
 $('#askview').addEventListener('click', () => { if (S.diff) openViewComposer(); });
 
 // Commit: everything the "Uncommitted changes" view shows, as a new commit or into the last one.
 document.addEventListener('click', async e => {
-  const b = e.target.closest('#commitcard .cgo');
-  if (!b || b.disabled) return;
-  const c = $('#commitcard'), amend = $('.amend', c).checked, message = $('textarea', c).value.trim();
-  b.disabled = true; $('.err', c).textContent = '';
+  const commitButton = e.target.closest('#commitcard .cgo');
+  if (!commitButton || commitButton.disabled || inMarkdown(e)) return;
+  const card = $('#commitcard'), amend = $('.amend', card).checked, message = $('textarea', card).value.trim();
+  commitButton.disabled = true; $('.err', card).textContent = '';
   try {
     const r = await api('/api/commit', {method: 'POST', body: JSON.stringify({message, amend})});
     S.flash = `Committed ${r.head}. AI and Qodo reviews ran on the old HEAD; run them again for the new one.`;
     await loadMeta();
     setView('all');
-  } catch(err){ $('.err', c).textContent = err.message; b.disabled = false; }
+  } catch(err){ $('.err', card).textContent = err.message; commitButton.disabled = false; }
 });
 
 // Push, Pull and the status card sit at the same fixed place; showing one hides the other two.
@@ -11657,6 +11692,7 @@ function refreshGitHub(){
   return api('/api/github/refresh', {method:'POST', body:'{}'}).then(loadGitHub, err => alert(err.message));
 }
 $('#statuscard').addEventListener('click', e => {
+  if (inMarkdown(e)) return;  // the card shows the bots' reports, Markdown from any GitHub commenter
   if (e.target.closest('[data-statusclose]')) $('#statuscard').hidden = true;
   else if (e.target.closest('[data-statusrefresh]')) refreshGitHub();
 });
@@ -11889,12 +11925,12 @@ function openGhComposer(a, text, height, dragged){
   return c;
 }
 async function addGhDraft(th){
-  const body = $('textarea', th).value.trim(), b = $('.ghadd', th);
-  if (!body || b.disabled) return;  // a second click while the first saves would save the comment twice
+  const body = composerPart(th, 'textarea').value.trim(), saveButton = composerPart(th, '.ghadd');
+  if (!body || saveButton.disabled) return;  // a second click while the first saves would save the comment twice
   const anchor = {...th._anchor, head: S.meta.commits.at(-1)?.sha, base: S.meta.base};  // what this diff was drawn from
-  b.disabled = true;
+  saveButton.disabled = true;
   try { await api('/api/gh/draft', {method:'POST', body:JSON.stringify({body, anchor})}); }
-  catch(e){ b.disabled = false; return alert(e.message); }
+  catch(e){ saveButton.disabled = false; return alert(e.message); }
   clearSel();
   await loadGitHub();
 }
@@ -12137,6 +12173,7 @@ async function submitReview(b){
   if (!c.hidden) { $('#statuscard').hidden = true; openReview(!posted); $('.rout', c).innerHTML = res; }
 }
 document.addEventListener('click', async e => {
+  if (inMarkdown(e)) return;
   const del = e.target.closest('[data-ghdel]'), edit = e.target.closest('[data-ghedit]'), reply = e.target.closest('[data-ghreply]');
   if (del) {
     if (!confirm('Delete this pending GitHub comment?')) return;
@@ -12740,7 +12777,9 @@ function mermaidImg(svg, source){
   // A short source can draw a huge image (a 28-character packet diagram gave 3.9 MB, 470,000 px tall).
   if (width * height > MERMAID_MAX_AREA || svg.length > MERMAID_MAX_SVG) throw new Error('the drawn diagram is too large to show');
   const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(root));
-  return `<img alt="diagram" src="${url}" width="${Math.ceil(width)}" height="${Math.ceil(height)}">`
+  // aspect-ratio keeps the viewBox's shape after the image loads. Firefox otherwise sizes the loaded image by the SVG's
+  // intrinsic size, a few px taller, and the box grows after setMermaidBoxHtml() has measured it to keep the reader's place.
+  return `<img alt="diagram" src="${url}" width="${Math.ceil(width)}" height="${Math.ceil(height)}" style="aspect-ratio:${width}/${height}">`
     + `<details><summary>Source</summary><pre><code>${esc(source)}</code></pre></details>`;
 }
 function setMermaidBoxHtml(box, markup){
@@ -12752,6 +12791,8 @@ function setMermaidBoxHtml(box, markup){
   // A closed panel has no sizes to keep a place by. mermaidDrawNearChatView draws the box again, mostly from
   // mermaidDrawn, once the panel shows it.
   if (!log.getClientRects().length) { delete box.dataset.drawn; mermaidDrawNearChatView.observe(box); return; }
+  // Counts a reader scroll whose event has not fired yet; see chatScrolled().
+  chatScrolled();
   const view = log.getBoundingClientRect(), atEnd = CHAT.leftAtEnd;
   const shown = node => node.getBoundingClientRect().bottom > view.top && node.getBoundingClientRect().top < view.bottom;
   // A jumped point the reader scrolled out of view keeps nothing: a box in view then grows downward.
@@ -12766,13 +12807,11 @@ function setMermaidBoxHtml(box, markup){
   const anchorY = node => node === box ? box.getBoundingClientRect().bottom : node.getBoundingClientRect().top;
   const before = anchor && anchorY(anchor);
   box.innerHTML = markup;
-  if (atEnd) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
-  else if (anchor) {
-    log.scrollTop += anchorY(anchor) - before;
-    // leftAtEnd stays false: a record would find a point jumped to in the last screenful at the log's end, and
-    // claude's next block would scroll the point away. The scroll listener skips this scroll.
-    CHAT.recordedScrollTop = log.scrollTop;
-  }
+  if (atEnd) return chatFollowEnd();
+  if (anchor) log.scrollTop += anchorY(anchor) - before;
+  // chatRecordLogEnd() runs also when nothing scrolled, as when a box in view grows downward. The scroll listener
+  // compares the jumped point's place with this record to tell scroll anchoring from a scroll by the reader.
+  chatRecordLogEnd();
 }
 async function drawMermaidBox(box){
   // data-drawn names the theme: a box from a string renderMd() gave before a theme change gets drawn again.
@@ -12858,6 +12897,7 @@ function loadMermaid(){
   return mermaidReady ||= new Promise((ok, fail) => {
     const script = document.createElement('script');
     script.src = '/vendor/mermaid.min.js?v=' + MERMAID_VERSION;
+    script.nonce = NONCE;
     script.onload = () => ok(window.mermaid);
     // A box showing the error calls loadMermaid() again every MERMAID_LOAD_RETRY ms: onerror removes the failed
     // <script>, so failed <script> elements do not pile up in <head>.
@@ -13213,12 +13253,16 @@ const CHAT = {restored: false, gen: '', seq: 0, polling: false, sending: false, 
   tools: new Map(),  // tool_use id -> its <details>
   turnBody: null,  // the element that takes the current turn's items
   outlineTargets: [],  // the element each Outline row scrolls to
-  leftAtEnd: true,  // #chatlog follows claude: set by a scroll that ends at the log's end or a reset, cleared by a jump
-  recordedScrollTop: null,  // #chatlog's scrollTop after the page's last own scroll: the scroll listener skips its event
-  jumped: null, jumpedAt: 0,  // the point chatFlash() last scrolled to, and when: a diagram drawn above keeps it in view
+  leftAtEnd: true,  // #chatlog sits at its end and follows claude: chatRecordLogEnd() sets it from the log's place
+  recordedScrollTop: null,  // #chatlog's scrollTop at the last chatRecordLogEnd(): the scroll listener skips an event with this scrollTop
+  recordedJumpedTop: null,  // px from the top of #chatlog's view to CHAT.jumped, recorded with recordedScrollTop
+  endSpace: 0,  // px of blank space chatScrollLogTo() put under the replies, so a point near the end can reach its place
+  newBelow: false,  // a reply grew #chatlog below the view, or reached the closed panel, while the log did not follow
+  jumped: null, jumpedAt: 0,  // the point chatFlash() last scrolled to, and when: setMermaidBoxHtml() holds the point's place for 10 s; chatScrolled() compares the point's place to tell scroll anchoring from a reader scroll
   workHtml: ''};  // the markup chatState() last wrote into #chatwork: innerHTML reads back normalized
 function chatStatus(text){ $('#constat').textContent = text; $('#constat').title = text; }
-function chatLogAtEnd(log){ return log.scrollHeight - log.scrollTop - log.clientHeight < 60; }  // within 60 px of the end
+// At the end, within rounding.
+function chatLogAtEnd(log){ return log.scrollHeight - log.scrollTop - log.clientHeight < 2; }
 function chatBox(heading, message, command){
   // The box above the chat shows the latest error, or the resume command after Stop, until its × hides it.
   const box = $('#conerr');
@@ -13234,15 +13278,16 @@ function chatBoxHide(){ $('#conerr').hidden = true; }
 function toggleConsole(open){
   open = open ?? $('#con').hidden;
   // A closed log has no sizes, so a poll reply that lands then cannot keep the log at its end. On opening, the browser
-  // puts back the old scrollTop; the #chatlog scroll listener would then record a log no longer at its end, so
-  // toggleConsole() moves the log to its end first.
+  // puts back the old scrollTop and the scroll listener would record a log off its end, so toggleConsole() moves the
+  // log to its end first.
   const log = $('#chatlog'), wasOpen = !$('#con').hidden;
   if (!open && wasOpen) CHAT.leftAtEnd = chatLogAtEnd(log);
   $('#con').hidden = $('#congrip').hidden = !open;
   $('.layout').classList.toggle('con', open);
   ls.set('prv:con', open ? '1' : '');
   if (open) {
-    if (!wasOpen && CHAT.leftAtEnd) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
+    // chatFollowEnd(): replies that came while the panel was closed first use up the blank space a scroll down left.
+    if (!wasOpen && CHAT.leftAtEnd) chatFollowEnd();
     chatPoll();
     $('#chatin').focus();
   }
@@ -13279,12 +13324,23 @@ async function chatPoll(){
 function chatApply(reply){
   // atEnd comes from CHAT.leftAtEnd: a state-only reply grows #chatwork and shrinks #chatlog, and until the
   // ResizeObserver scrolls #chatlog back, chatLogAtEnd(log) would report the log off its end.
-  const log = $('#chatlog');
+  const log = $('#chatlog'), logShown = log.getClientRects().length > 0;
+  // Counts a reader scroll whose event has not fired yet; see chatScrolled(). A drag into the blank space would stay
+  // there otherwise.
+  if (logShown) chatScrolled();
   let atEnd = CHAT.leftAtEnd;
+  // A tool's output or a decided card changes a block higher up, and after a jump a reply can land in view above the
+  // blank space: only replies that grow the log below the view are new.
+  const repliesBelowView = () => Math.max(0, chatRepliesEnd(log) - log.scrollTop - log.clientHeight);
+  const repliesBelowBefore = repliesBelowView();
   if (reply.reset || reply.gen !== CHAT.gen) {
-    // A new list shows from its end. Emptying a log at scrollTop 0 fires no scroll event, and a closed log records
-    // none, so a leftAtEnd left false would keep the log from following the new conversation.
+    // A reset reply resends the whole item list, as after claude restarts, and #chatlog shows it from its end.
+    // Emptying a log at scrollTop 0 fires no scroll event and a closed log records none: a stale false leftAtEnd
+    // would stop the log from following.
     atEnd = CHAT.leftAtEnd = true;
+    CHAT.newBelow = false;
+    chatSetEndSpace(0);
+    chatUpdateEndButton();
     log.innerHTML = '';
     CHAT.tools.clear();
     CHAT.turnBody = null;
@@ -13297,7 +13353,14 @@ function chatApply(reply){
   for (const item of reply.items) { chatItem(item); CHAT.seq = item.seq; }
   CHAT.state = reply.state;
   chatState();
-  if (reply.items.length && atEnd) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
+  if (reply.items.length && atEnd) chatFollowEnd();
+  else if (reply.items.length) {
+    // A closed panel has no layout to measure, so any reply there counts as new.
+    if (!logShown || repliesBelowView() > repliesBelowBefore + 1) { CHAT.newBelow = true; chatUpdateEndButton(); }
+    // A reply can grow a block in view above the jumped point with no scroll event. The new record keeps the scroll
+    // listener from taking later scroll anchoring for a scroll down by the reader.
+    chatRecordLogEnd();
+  }
   if (reply.items.length && !$('#chatoutline').hidden) chatOutline();
 }
 function chatTurn(turn, userHtml = ''){
@@ -13322,7 +13385,7 @@ function chatItem(item){
     body.insertAdjacentHTML('beforeend', chatPermHtml(item));
     body.lastElementChild._questions = item.questions;
   } else if (item.kind === 'decided') {
-    const card = document.querySelector(`#chatlog .cperm[data-request-id="${CSS.escape(item.request_id)}"]`);
+    const [card] = chatCards(`[data-request-id="${CSS.escape(item.request_id)}"]`);
     if (card) { card.querySelector('.cdecided').textContent = item.text; card.classList.add('done'); }
   } else if (item.kind === 'end') {
     if (item.error) body.insertAdjacentHTML('beforeend', `<div class="m asst"><div class="err">${esc(item.error)}</div></div>`);
@@ -13331,6 +13394,11 @@ function chatItem(item){
   } else if (item.kind === 'note') {
     body.insertAdjacentHTML('beforeend', `<div class="cnote${item.error ? ' err' : ''}${item.interrupted ? ' cinterrupted' : ''}">${esc(item.text)}</div>`);
   }
+}
+// The page's permission and question cards. Markup that slips past DOMPurify could carry class="cperm" in a reply
+// (.md): chatState() would throw on its missing .cdecided, and the poll loop would stop.
+function chatCards(cardFilter = ''){
+  return [...document.querySelectorAll('#chatlog .cperm' + cardFilter)].filter(card => !card.closest('.md'));
 }
 function chatPermHtml(item){
   const questions = item.questions;
@@ -13376,7 +13444,7 @@ function chatState(){
   $('#chatsend').disabled = !!(CHAT.sending || sendBlocker);
   $('#chatsend').title = sendBlocker;
   if (CHAT.notSent && !sendBlocker) { CHAT.notSent = false; chatBoxHide(); }  // the blocker the box named is gone
-  for (const card of document.querySelectorAll('#chatlog .cperm')) {
+  for (const card of chatCards()) {
     if ((state.pending || []).includes(card.dataset.requestId)) continue;
     card.querySelectorAll('button, input, textarea').forEach(control => { control.disabled = true; });
     if (!card.classList.contains('done')) { card.classList.add('done'); card.querySelector('.cdecided').textContent = 'no longer waiting for an answer'; }
@@ -13438,21 +13506,27 @@ function chatAnchorJump(link, target){
   if (!found) return navNote(`The chat has no point “${target}”`, null, 4000);
   chatFlash(found, 'center');
 }
-function chatScrollLogTo(point, block){
-  // Only #chatlog scrolls: scrollIntoView() would scroll the window too, and the diff would move under the sticky
-  // panel. In a narrow window the panel sits below the diff, and log.scrollIntoView() then scrolls the window to the log.
+function chatScrollLogTo(point, block, makeRoom){
+  // Sets #chatlog's scrollTop: point.scrollIntoView() would also scroll the window and move the diff under the sticky
+  // panel. log.scrollIntoView() moves the window only when the page is narrow and the panel sits below the diff.
   const log = $('#chatlog'), view = log.getBoundingClientRect(), pointRect = point.getBoundingClientRect();
-  log.scrollTop += pointRect.top - view.top - (block === 'center' ? (log.clientHeight - pointRect.height) / 2 : 0);
+  const targetScrollTop = log.scrollTop + pointRect.top - view.top - (block === 'center' ? (log.clientHeight - pointRect.height) / 2 : 0);
+  // makeRoom, for a jump: a point near the end cannot scroll to the top or center of the view, because the log stops at
+  // its end and follows claude. Blank space of one window height lets the point get there and keeps the log off its end
+  // while replies grow it. Nearness counts from the replies' end, because a scroll down may have left some space.
+  if (makeRoom && chatRepliesEnd(log) - log.clientHeight - targetScrollTop < innerHeight) chatSetEndSpace(innerHeight);
+  log.scrollTop = targetScrollTop;
   log.scrollIntoView({block: 'nearest'});
 }
 function chatFlash(point, block){
-  chatScrollLogTo(point, block);
-  chatRecordLogEnd();
-  // chatRecordLogEnd() finds a point jumped to in the last screenful at the log's end; leftAtEnd false keeps claude's
-  // next block from scrolling the point away.
-  CHAT.leftAtEnd = false;
+  // A point inside a closed <details> of a reply has no box to scroll to: chatFlash() opens each closed <details> around it.
+  let folded = point.closest('details:not([open])');
+  while (folded) { folded.open = true; folded = folded.parentElement.closest('details:not([open])'); }
+  chatScrollLogTo(point, block, true);
   CHAT.jumped = point;
   CHAT.jumpedAt = Date.now();
+  // After CHAT.jumped: the record holds the point's place for the scroll listener.
+  chatRecordLogEnd();
   point.classList.add('flash');
   setTimeout(() => point.classList.remove('flash'), 1500);
 }
@@ -13481,8 +13555,10 @@ async function chatSend(){
   // Enter on a disabled Send says why: a permission card may sit far up the log, out of sight.
   if ($('#chatsend').disabled) {
     if (!CHAT.sending) { chatBox('Not sent yet', $('#chatsend').title || 'claude cannot take a message now'); CHAT.notSent = true; }
-    const card = document.querySelector('#chatlog .cperm:not(.done)');
-    if (card) { chatScrollLogTo(card, 'center'); chatRecordLogEnd(); }
+    const [card] = chatCards(':not(.done)');
+    // chatSend() drops any blank space left by an earlier jump and adds none: with the card at the log's end, the log
+    // keeps following claude after the answer.
+    if (card) { chatSetEndSpace(0); chatScrollLogTo(card, 'center'); chatRecordLogEnd(); }
     return;
   }
   CHAT.sending = true;
@@ -13495,9 +13571,7 @@ async function chatSend(){
   chatBoxHide();
   // The reader may have scrolled up or followed a link to an earlier point. The sent message and claude's reply
   // land at the end of #chatlog, so chatSend() shows the end.
-  const log = $('#chatlog');
-  log.scrollTop = log.scrollHeight;
-  chatRecordLogEnd();
+  chatShowEnd();
   chatPoll();
 }
 async function chatAction(action, confirmText, wasRunning){
@@ -13541,26 +13615,107 @@ document.addEventListener('click', async e => {
   await Promise.race([CHAT.fresh, new Promise(res => setTimeout(res, 5000))]);
   chatAnchorJump(link, target);
 });
-// chatRecordLogEnd() notes whether #chatlog is at its end, after a scroll by the reader or by the page.
+// chatRecordLogEnd() notes whether #chatlog is at its end, and the places of the log and the jumped point. It runs after
+// a scroll by the reader or the page, and after a layout change with no scroll. It also updates #chatend.
 // A closed log has no sizes: chatRecordLogEnd() and the ResizeObserver skip it.
 function chatRecordLogEnd(){
   const log = $('#chatlog');
   if (!log.getClientRects().length) return;
   CHAT.leftAtEnd = chatLogAtEnd(log);
   CHAT.recordedScrollTop = log.scrollTop;
+  CHAT.recordedJumpedTop = chatJumpedTop();
+  if (CHAT.leftAtEnd) CHAT.newBelow = false;
+  chatUpdateEndButton();
 }
-// The page sets CHAT.recordedScrollTop right after its own scrolls, mostly through chatRecordLogEnd(). The browser
-// fires their scroll event at the next frame, and a reply applied in between may have grown the log: a record then
-// would mark the log off its end. So the listener skips an event whose scrollTop matches recordedScrollTop.
-$('#chatlog').addEventListener('scroll', () => { if ($('#chatlog').scrollTop !== CHAT.recordedScrollTop) chatRecordLogEnd(); });
-// A <details> the reader unfolds at the end, such as a tool call, grows the log with no scroll: a stale leftAtEnd
-// would move the reader to the end at the next change of the log's size. Captured: toggle does not bubble.
-$('#chatlog').addEventListener('toggle', chatRecordLogEnd, true);
+// True when #chatlog's view shows only the blank space, as after a fold or a block that shrinks near the end.
+// A closed log reads all sizes as 0, and a card's <details open> fires a toggle there: chatShowsOnlyBlank() returns
+// false for a closed log, so the reopened panel keeps the jump's space.
+function chatShowsOnlyBlank(log){
+  return CHAT.endSpace > 0 && log.getClientRects().length > 0 && log.scrollTop >= chatRepliesEnd(log);
+}
+// Offset of the replies' end from the top of #chatlog's content, in px: scrollHeight without the blank space.
+function chatRepliesEnd(log){ return log.scrollHeight - CHAT.endSpace; }
+// px from the top of #chatlog's view to CHAT.jumped, or null when the jumped point is gone or outside the log.
+function chatJumpedTop(){
+  const log = $('#chatlog');
+  // A point in a folded <details> has no box: its rect would read 0 whatever the scroll.
+  const shown = CHAT.jumped?.isConnected && log.contains(CHAT.jumped) && CHAT.jumped.getClientRects().length;
+  return shown ? CHAT.jumped.getBoundingClientRect().top - log.getBoundingClientRect().top : null;
+}
+// The button stays while blank space is left under the replies, even at the end: To the end removes the space.
+function chatUpdateEndButton(){
+  $('#chatend').hidden = CHAT.leftAtEnd && !CHAT.endSpace;
+  $('#chatend').textContent = CHAT.newBelow ? 'New replies below' : 'To the end';
+}
+// The blank space under the replies is #chatlog's ::after block, so it stays last whatever chatApply() appends.
+// padding-bottom would grow the log itself, a flex item, and change its clientHeight.
+function chatSetEndSpace(px){
+  CHAT.endSpace = px;
+  $('#chatlog').style.setProperty('--endspace', px + 'px');
+}
+// Drops all blank space and scrolls #chatlog to its end: To the end, a send, or a view of blank space alone.
+function chatShowEnd(){
+  const log = $('#chatlog');
+  chatSetEndSpace(0);
+  log.scrollTop = log.scrollHeight;
+  chatRecordLogEnd();
+}
+// Scrolls #chatlog to its end while the log follows claude. A reply or a shorter view first uses up the blank space a
+// scroll down left under the replies, so the view does not move back by that space.
+function chatFollowEnd(){
+  const log = $('#chatlog');
+  // Firefox keeps a fractional scrollTop, so a log at its end can read up to a px past it and give a negative growth.
+  // Math.max keeps a negative growth from adding to the space; Math.round keeps a reply from leaving the fraction.
+  const growth = Math.max(0, Math.round(log.scrollHeight - log.scrollTop - log.clientHeight));
+  if (CHAT.endSpace) chatSetEndSpace(Math.max(0, CHAT.endSpace - growth));
+  log.scrollTop = log.scrollHeight;
+  chatRecordLogEnd();
+}
+// The browser fires the scroll event of the page's own scroll at the next frame. A reply applied in between may have
+// grown the log, and chatRecordLogEnd() would then mark the log off its end. chatScrolled() skips an event whose
+// scrollTop equals CHAT.recordedScrollTop, which the page sets right after its own scrolls. Code that records the log
+// outside a scroll event calls chatScrolled() first, so a reader scroll whose event has not fired yet still counts.
+function chatScrolled(){
+  const log = $('#chatlog');
+  if (log.scrollTop === CHAT.recordedScrollTop) return;
+  // Scroll anchoring moves scrollTop when content above the view grows, such as a tool's output, and the jumped point
+  // keeps its place in the view. The reader did not scroll down then, and the log stays off its end.
+  const jumpedTop = chatJumpedTop();
+  const anchored = CHAT.endSpace && jumpedTop !== null && CHAT.recordedJumpedTop !== null
+    && Math.abs(jumpedTop - CHAT.recordedJumpedTop) < 1;
+  if (anchored) return chatRecordLogEnd();
+  // A scroll down that reaches the blank space under the replies cuts the space to the part in view before the scroll.
+  // The scroll stops at the replies' end, or where it started if the replies ended in view, and the log follows
+  // claude again. Cutting the space after the scroll would leave a view of blank space alone after a drag or End.
+  const repliesEnd = chatRepliesEnd(log), scrollTopBefore = CHAT.recordedScrollTop ?? 0;
+  if (CHAT.endSpace && log.scrollTop > scrollTopBefore && log.scrollTop + log.clientHeight >= repliesEnd)
+    chatSetEndSpace(Math.max(0, Math.ceil(scrollTopBefore + log.clientHeight - repliesEnd)));
+  // A fold, a block that shrank near the end, or a scroll down from a view with no reply can leave only blank space in
+  // view: chatShowEnd() then moves the log to its end.
+  if (chatShowsOnlyBlank(log)) return chatShowEnd();
+  chatRecordLogEnd();
+}
+$('#chatlog').addEventListener('scroll', chatScrolled);
+// A <details> the reader unfolds at the end grows the log with no scroll: a stale leftAtEnd would move the reader to
+// the end at the next size change. A fold that leaves only blank space in view sends the log to its end. Captured:
+// toggle does not bubble.
+$('#chatlog').addEventListener('toggle', () => {
+  // Counts a reader scroll whose event has not fired yet; see chatScrolled().
+  chatScrolled();
+  if (chatShowsOnlyBlank($('#chatlog'))) chatShowEnd();
+  else chatRecordLogEnd();
+}, true);
+$('#chatend').addEventListener('click', chatShowEnd);
 // The log's height changes when the panel opens, the sent-message box or the working line shows, or the message
 // box grows. scrollTop stays put then, so the ResizeObserver moves a log the reader left at its end back there.
 new ResizeObserver(() => {
   const log = $('#chatlog');
-  if (CHAT.leftAtEnd && log.getClientRects().length) { log.scrollTop = log.scrollHeight; chatRecordLogEnd(); }
+  if (!log.getClientRects().length) return;
+  // A wider panel reflowed the replies shorter, with no scroll event.
+  if (chatShowsOnlyBlank(log)) chatShowEnd();
+  else if (CHAT.leftAtEnd) chatFollowEnd();
+  // The reflow moved the jumped point with no scroll: the new record holds its place for the scroll listener.
+  else chatRecordLogEnd();
 }).observe($('#chatlog'));
 $('#chatlog').addEventListener('click', e => {
   if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
@@ -13573,7 +13728,7 @@ $('#chatlog').addEventListener('click', e => {
     return chatAnchorJump(link, chatLinkTarget(link));
   }
   const perm = e.target.closest('[data-perm]'), card = perm?.closest('.cperm');
-  if (card && !perm.disabled) chatAnswer(card, perm.dataset.perm);
+  if (card && !perm.disabled && !inMarkdown(e)) chatAnswer(card, perm.dataset.perm);
 });
 $('#chatoutline').addEventListener('click', e => {
   const row = e.target.closest('[data-target]'), point = row && CHAT.outlineTargets[+row.dataset.target];
@@ -13593,7 +13748,7 @@ $('#chatoutlinebtn').addEventListener('click', () => { const outline = $('#chato
 // To chat shows only while the panel is closed: with the panel open, Ask sends the question to the review session.
 function toConsole(th){
   toggleConsole(true);
-  $('textarea', th).focus();
+  composerPart(th, 'textarea').focus();
 }
 $('#console').addEventListener('click', () => toggleConsole());
 $('#conerrclose').addEventListener('click', chatBoxHide);
@@ -13618,15 +13773,15 @@ function adoptNewThread(th, t){
   foldLabel();
 }
 async function queueQuestion(th){
-  const ta = $('textarea', th), question = ta.value.trim();
-  if (!question || $('.queue', th).disabled) return;
-  const body = {question, model: $('.model', th).value, edits: $('.edits', th).checked, queue: true};
+  const ta = composerPart(th, 'textarea'), question = ta.value.trim();
+  if (!question || composerPart(th, '.queue').disabled) return;
+  const body = {question, model: composerPart(th, '.model').value, edits: composerPart(th, '.edits').checked, queue: true};
   const isNew = th.classList.contains('new');
   if (isNew) withScope(th, Object.assign(body, {anchor: th._anchor})); else body.id = th.dataset.id;
-  $('.queue', th).disabled = true;
+  composerPart(th, '.queue').disabled = true;
   let t;
   try { t = (await api('/api/ask', {method:'POST', body:JSON.stringify(body)})).thread; }
-  catch(e){ $('.queue', th).disabled = false; return alert(e.message); }
+  catch(e){ composerPart(th, '.queue').disabled = false; return alert(e.message); }
   S.threads[t.id] = t;
   if (isNew) adoptNewThread(th, t);
   else { clearComposer(ta); rerenderThread(t); }
@@ -13661,13 +13816,13 @@ $('#batch').addEventListener('click', async () => {
 function chatPanelOpen(){ return !!S.meta?.chat && !$('#con').hidden; }
 // when: "now" only if the review session can take the question now, "wait" to send it once it can.
 async function askConsole(th, when){
-  const ta = $('textarea', th), question = ta.value.trim();
-  if (!question || $('.ask', th).disabled) return;
-  $('.connotready', th)?.remove();  // the warning survives a rerender with the composer; its buttons would act on this new question
+  const ta = composerPart(th, 'textarea'), question = ta.value.trim();
+  if (!question || composerPart(th, '.ask').disabled) return;
+  composerPart(th, '.connotready')?.remove();  // the warning survives a rerender with the composer; its buttons would act on this new question
   const body = {question, console_when: when};
   const isNew = th.classList.contains('new');
   if (isNew) withScope(th, Object.assign(body, {anchor: th._anchor})); else body.id = th.dataset.id;
-  $('.ask', th).disabled = true;
+  composerPart(th, '.ask').disabled = true;
   let reply;
   try {
     // fetch, not api(): api() throws on the 409 that carries console_not_ready.
@@ -13675,9 +13830,9 @@ async function askConsole(th, when){
     reply = await response.json().catch(() => ({}));
     if (!response.ok && !reply.console_not_ready) throw new Error(reply.error || response.statusText);
   } catch(e){ return alert(e.message); }
-  finally { $('.ask', th).disabled = false; }
+  finally { composerPart(th, '.ask').disabled = false; }
   if (reply.console_not_ready) {
-    $('.composer .row', th).insertAdjacentHTML('beforebegin', `<div class="connotready">The review session cannot take the question now: ${esc(reply.console_not_ready)}. <button data-conask="wait" title="prv sends the question once the review session is idle">Send when it is ready</button> <button data-conask="separate" title="Ask a claude of its own, as with the chat panel closed">Ask in a separate session</button></div>`);
+    composerPart(th, '.row').insertAdjacentHTML('beforebegin', `<div class="connotready">The review session cannot take the question now: ${esc(reply.console_not_ready)}. <button data-conask="wait" title="prv sends the question once the review session is idle">Send when it is ready</button> <button data-conask="separate" title="Ask a claude of its own, as with the chat panel closed">Ask in a separate session</button></div>`);
     return;
   }
   const t = reply.thread;
@@ -13697,14 +13852,14 @@ async function cancelConsoleQuestion(th){
 async function submit(th, separate){
   if (!th) return;
   if (!separate && chatPanelOpen()) return askConsole(th, 'now');
-  const ta = $('textarea', th), question = ta.value.trim();
-  if (!question || $('.ask', th).disabled) return;
-  $('.connotready', th)?.remove();  // a review session warning from before the panel closed
-  const model = $('.model', th).value, edits = $('.edits', th).checked;
+  const ta = composerPart(th, 'textarea'), question = ta.value.trim();
+  if (!question || composerPart(th, '.ask').disabled) return;
+  composerPart(th, '.connotready')?.remove();  // a review session warning from before the panel closed
+  const model = composerPart(th, '.model').value, edits = composerPart(th, '.edits').checked;
   const body = {question, model, edits};
   const isNew = th.classList.contains('new');
   if (isNew) withScope(th, Object.assign(body, {anchor: th._anchor})); else body.id = th.dataset.id;
-  $('.ask', th).disabled = true;
+  composerPart(th, '.ask').disabled = true;
   let t = null;
   try {
     const r = await fetch('/api/ask', {method:'POST', headers:{'X-Prv-Token':TOKEN,'Content-Type':'application/json'}, body:JSON.stringify(body)});
@@ -13743,7 +13898,7 @@ async function submit(th, separate){
       }
     }
   } catch(e) {
-    if (!t) { $('.ask', th).disabled = false; alert(e.message); return; }
+    if (!t) { composerPart(th, '.ask').disabled = false; alert(e.message); return; }
     const m = t.messages[t.messages.length - 1]; m.error = 'connection lost: ' + e.message;
   }
   if (t) {
